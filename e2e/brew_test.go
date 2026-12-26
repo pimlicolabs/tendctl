@@ -149,7 +149,8 @@ func brewSetup(h *host) *brewHost {
 		put(b.tap+"/"+name, strings.ReplaceAll(content, "%DIR%", b.dir))
 	}
 	fmt.Fprintf(&script, "cd %s && chmod +x tend-test.app/Contents/MacOS/tend-test && zip -qr tend-app.zip tend-test.app\n", b.dir)
-	script.WriteString("pkgbuild --nopayload --identifier dev.tend.e2e.brew --version 1.0 tend-pkg.pkg >/dev/null\n")
+	script.WriteString("mkdir payload && echo installed >payload/tend-file && pkgbuild --root payload --install-location " + b.dir +
+		"/installed --identifier dev.tend.e2e.brew --version 1.0 tend-pkg.pkg >/dev/null\n")
 	fmt.Fprintf(&script, "ln -s ../Formula/tend-lib.rb %s/Aliases/tend-alias && chown -R %s %s\n", b.tap, b.owner, b.dir)
 	h.sh("set -e\n" + script.String())
 	b.asSh("git init -q -b main " + b.tap)
@@ -557,9 +558,10 @@ func TestBrewPackageRenamed(t *testing.T) {
 		}
 		b.applies(renamed, "")
 		b.wantCellar("tend-new")
-		b.applies("", "brew_package.tend-old:delete")
+		// The new name was there before the config had it: adopted.
+		b.undecided(b.graph(""), "brew_package.tend-old")
+		b.applies(removed("brew_package.tend-old", "delete"), "brew_package.tend-old:delete")
 		b.wantCellar("")
-		t.Log(b.sh("ls -la " + b.prefix + "/opt " + b.prefix + "/Cellar | grep tend || true"))
 		b.fails(cfg, `the formula tend/e2e/tend-old is called tend/e2e/tend-new now: write name = "tend/e2e/tend-new"`)
 	})
 }
@@ -616,7 +618,7 @@ func TestBrewCaskAdoptsAnApp(t *testing.T) {
 		if v := b.sh("/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/tend-test.app/Contents/Info.plist"); v != "0.9\n" {
 			t.Fatalf("the app that was there is now %s", v)
 		}
-		b.applies(brewed("brew_cask", "tend/e2e/tend-test", "absent = true"), "")
+		b.apply(b.graph(brewed("brew_cask", "tend/e2e/tend-test", "absent = true"))) // it stays
 		b.wantCaskroom("tend-test.app")
 		b.sh("rm -rf /Applications/tend-test.app")
 		b.apply(b.graph(""))
@@ -671,6 +673,9 @@ func TestBrewCaskInstaller(t *testing.T) {
 		b := brewSetup(h)
 		b.tapped()
 		b.applies(brewed("brew_cask", "tend/e2e/tend-pkg", ""), "brew_cask.tend-pkg:create")
+		if got := b.sh("cat " + b.dir + "/installed/tend-file && stat -c %U " + b.dir + "/installed/tend-file"); got != "installed\nroot\n" {
+			t.Fatalf("installed: %q", got)
+		}
 		b.sh("pkgutil --pkg-info dev.tend.e2e.brew")
 		b.applies("", "brew_cask.tend-pkg:delete")
 		if out, err := b.try("pkgutil --pkg-info dev.tend.e2e.brew"); err == nil {
@@ -687,7 +692,7 @@ func TestBrewCaskFailures(t *testing.T) {
 		b.tapped()
 		b.fails(cask("tend-none"), "tend-none")
 		b.fails(cask("tend/e2e/tend-none"), "tend-none", "tend does not update a tap that is on the host")
-		b.fails(cask("tend/e2e/tend-bad"), "SHA-256 mismatch")
+		b.fails(cask("tend/e2e/tend-bad"), "reports different checksum")
 		b.wantCaskroom("")
 	})
 }
@@ -725,7 +730,8 @@ func TestBrewCaskRenamed(t *testing.T) {
 			t.Fatalf("log: %s", log)
 		}
 		b.applies(renamed, "")
-		b.applies("", "brew_cask.tend-was:delete")
+		b.undecided(b.graph(""), "brew_cask.tend-was")
+		b.applies(removed("brew_cask.tend-was", "delete"), "brew_cask.tend-was:delete")
 		b.wantCaskroom("")
 		b.fails(cfg, `the cask tend/e2e/tend-was is called tend/e2e/tend-is now: write name = "tend/e2e/tend-is"`)
 	})
