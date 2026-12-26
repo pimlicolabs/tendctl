@@ -739,3 +739,14 @@ func TestSwapsRace(t *testing.T) {
 		}
 	}
 }
+
+// An error names the path of the config, not that of the temporary file.
+func TestTemporaryFileInNoError(t *testing.T) {
+	f := filepath.Join(t.TempDir(), strings.Repeat("n", 250))
+	_, err := editFile(f, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o600}, "", func([]byte) ([]byte, error) { return []byte("x"), nil })
+	for _, err := range []error{err, writeFile(f, []byte("x"), myMeta(t, "0600"), nil, "")} {
+		if want := "open " + f + ": file name too long"; err == nil || err.Error() != want {
+			t.Errorf("err = %v, want %s", err, want)
+		}
+	}
+}

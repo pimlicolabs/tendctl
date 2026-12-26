@@ -113,8 +113,11 @@ func (e *entry) create() (*os.File, error) {
 func (e *entry) temp() (f *os.File, tmp *entry, err error) {
 	for {
 		tmp = e.beside("." + e.name + ".tend-" + rand.Text()[:10])
-		if f, err = tmp.createAlone(); !errors.Is(err, fs.ErrExist) {
-			return f, tmp, err
+		if f, err = tmp.createAlone(); err == nil {
+			return f, tmp, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, nil, named(err, e.path) // nobody knows the temporary name
 		}
 	}
 }
