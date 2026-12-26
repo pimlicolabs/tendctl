@@ -70,6 +70,11 @@ type Ctx struct {
 	// Forgotten holds the keys of Declared that a forgotten record alone
 	// has: what it describes stays on the host, and no apply changes it.
 	Forgotten map[string]bool
+	// Removing maps "<type> <id>" of every record whose removal deletes what it
+	// describes to the decoded spec of its last apply. No resource in the config
+	// has it, and what looks for such things (Surveyor) leaves it to that
+	// removal.
+	Removing map[string]any
 	// RemovedLast holds "<type> <id>" of every record the plan deletes only
 	// once the resources in the config are applied, such as the old one of a
 	// replaced resource: its removal finds them on the host, as
@@ -112,7 +117,9 @@ type Ctx struct {
 	// know what it wants must look here: an earlier resource of the run can
 	// have changed that, as by making a file or upgrading an interpreter. What
 	// else differs from the spec by then, an earlier resource of the run
-	// changed, or, since Update's current was read, someone else.
+	// changed, or, since Update's current was read, someone else. The Read and
+	// Survey of a Surveyor find it too, always: what stays because its attribute is
+	// ignored can keep something that another attribute lists.
 	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
@@ -464,6 +471,18 @@ type RemovalCheck struct {
 	Takes []string
 }
 
+// Surveyor is implemented by types whose Read looks for things on the host that
+// no resource in the config declares (Ctx.Declared), other than by their paths,
+// as homebrew does for packages.
+//
+// Survey returns what a person should know of those that an apply leaves there,
+// a line each: the plan shows them as notes, which are no change. The drift of
+// such a type is read with the resources that the last apply had: one that has
+// left the config since is no change outside tend.
+type Surveyor[S any] interface {
+	Survey(c *Ctx, s *S) ([]string, error)
+}
+
 // SecretKeeper is implemented by types whose spec can hide part of a file's
 // content from plans, such as file_block's sensitive.
 //
@@ -584,6 +603,8 @@ type Type struct {
 	triggerActions []TriggerAction
 	retired        map[string]string
 	preview        func(c *Ctx, spec any) (Preview, error)
+	// survey is set for Surveyor types.
+	survey func(c *Ctx, spec any) ([]string, error)
 	// setting is set for Setting types, match and claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
 	// absent is set for Absenter types.
@@ -692,6 +713,10 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
 		s := spec.(*S)
+		if len(settled) > 0 {
+			c.Ignored = settled
+			defer func() { c.Ignored = nil }()
+		}
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
 			return err
@@ -703,8 +728,6 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			if o, err = settle(o, settled); err != nil {
 				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
 			}
-			c.Ignored = settled
-			defer func() { c.Ignored = nil }()
 		}
 		var d D
 		if len(data) > 0 {
@@ -754,6 +777,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if pv, ok := impl.(Previewer[S]); ok {
 		t.preview = func(c *Ctx, spec any) (Preview, error) { return pv.Preview(c, spec.(*S)) }
+	}
+	if sv, ok := impl.(Surveyor[S]); ok {
+		t.survey = func(c *Ctx, spec any) ([]string, error) { return sv.Survey(c, spec.(*S)) }
 	}
 	if tr, ok := impl.(Triggered[S]); ok {
 		t.triggered = true
@@ -847,6 +873,17 @@ func (t *Type) Preview(c *Ctx, spec any) (Preview, error) {
 		return Preview{}, nil
 	}
 	return t.preview(c, spec)
+}
+
+// Surveys reports whether the type is a Surveyor.
+func (t *Type) Surveys() bool { return t.survey != nil }
+
+// Survey returns the notes of a Surveyor type, nil for the others.
+func (t *Type) Survey(c *Ctx, spec any) ([]string, error) {
+	if t.survey == nil {
+		return nil, nil
+	}
+	return t.survey(c, spec)
 }
 
 // Stored returns raw, a spec from the config, as the state keeps it.

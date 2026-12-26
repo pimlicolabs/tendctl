@@ -529,7 +529,11 @@ func (s sight) same(now sight) bool {
 // was, or cannot be read: a next plan can find that nothing is left to do for it.
 func (e *Engine) oweForPart(c *resource.Ctx, st *state.State, pl *planned, it *item) error {
 	addr := it.res.Address()
-	if !pl.listed(st, addr, it.at+1) || (sight{it.live, it.exists, true}).same(seeSpec(c, it.typ, it.spec)) {
+	if !pl.listed(st, addr, it.at+1) {
+		return nil
+	}
+	defer it.surveying(c)()
+	if (sight{it.live, it.exists, true}).same(seeSpec(c, it.typ, it.spec)) {
 		return nil
 	}
 	owe(st, pl, addr, it.at+1)
@@ -745,7 +749,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 	// or the next plan would take the resource for one that was there before.
 	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
 	c.Context = context.WithoutCancel(c.Context)
-	live, ok, err := it.typ.Read(c, it.spec)
+	live, ok, err := it.read(c)
 	if err != nil {
 		err = fmt.Errorf("read after apply: %w", err)
 	} else if !ok {

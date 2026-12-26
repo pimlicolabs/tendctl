@@ -99,6 +99,11 @@ it, one in a variable or with a slash at its end, and a relative one unless `cd`
 before it, or the line `cd <directory> || exit`, with which `h.as` starts in the user's home. They
 also refuse to change or delete a user that is not `tend-...`. That catches slips, not everything:
 nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
+A test of Homebrew starts with `brewSetup` ([brew_test.go](brew_test.go)): it makes a tap of
+small packages, `b.brew` runs brew on those alone, and the test fails when anything else of
+Homebrew's changed.
+One that purges declares all that was there with `b.others`, and applies only through `b.careful`,
+which first fails when the plan names a package that is not the test's.
 `h.reboot`, `h.daemon` and `h.absent`, and `h.install` of anything else, are for Linux.
 
 ```sh

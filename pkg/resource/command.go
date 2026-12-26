@@ -46,6 +46,11 @@ type Command struct {
 	// Finish lets the command end by itself when the run is stopped while it
 	// runs, for one that leaves the host broken when it is interrupted.
 	Finish bool
+	// CtrlC also interrupts what the command runs on a terminal of its own, in
+	// another session, that it copies its standard input to, as brew does for a
+	// build: a Ctrl-C arrives there only as the character. The standard input
+	// then stays open and empty until the command ends: it excludes Stdin.
+	CtrlC bool
 	// Units is how many things the command does in one, such as the packages
 	// it installs, when that is more than one: interrupted, it has that many
 	// times as long to end by itself.
@@ -243,6 +248,15 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 		p.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	p.SysProcAttr.Setsid = true
+	var keyboard io.Writer
+	if cmd.CtrlC {
+		in, err := p.StdinPipe()
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		keyboard = in
+	}
 	p.WaitDelay = pipeDelay // for its standard input
 	outPipe, err := p.StdoutPipe()
 	if err != nil {
@@ -299,6 +313,9 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 			if !finish {
 				interrupted = true
 				signal(syscall.SIGINT)
+				if keyboard != nil {
+					keyboard.Write([]byte{3}) // an error is the command gone
+				}
 				patience, left = time.After(interruptWait*time.Duration(max(cmd.Units, 1))), exited
 			}
 		case <-left:
