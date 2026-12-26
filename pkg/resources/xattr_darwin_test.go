@@ -32,7 +32,7 @@ func TestACL(t *testing.T) {
 	}{
 		{entries: ""},
 		{entries: "everyone deny delete"},
-		{entries: "everyone deny read", denied: true},
+		{entries: "nobody deny read", denied: true},
 		{entries: "nobody allow list,search,readattr,readextattr,readsecurity"},
 		{entries: "nobody allow list,file_inherit", inherit: true},
 		{entries: "nobody allow add_file", change: true},
