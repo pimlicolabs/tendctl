@@ -49,6 +49,8 @@ type pkgObserved struct {
 	Version string `json:"version"`
 }
 
+func (p *pkgImpl) Systems() []string { return linuxAndMacOS }
+
 func (p *pkgImpl) ID(s *pkgSpec) string { return s.Name }
 
 func (p *pkgImpl) Read(_ *resource.Ctx, s *pkgSpec) (pkgObserved, bool, error) {
@@ -88,7 +90,7 @@ func newAbsentHost(t *testing.T) *absentHost {
 	must(t, os.Mkdir(h.dir, 0o755))
 	h.pkg = &pkgImpl{t: t, dir: h.dir, installed: map[string]string{}}
 	h.engine = &engine.Engine{
-		Registry: resource.NewRegistry(File, Directory, Symlink, SwapFile, FileLine,
+		Registry: resource.NewRegistry(File, Directory, Symlink, FileLine,
 			resource.Define[pkgSpec, pkgObserved, struct{}]("package", "", false, h.pkg)),
 		Store: state.Store{Dir: filepath.Join(h.dir, "lib/tend")},
 		OnEvent: func(ev engine.Event) {
@@ -415,8 +417,8 @@ func TestAbsentContradictions(t *testing.T) {
 	h.apply("file.data:delete", h.directory("d", "d", ""))
 
 	// What is absent itself, and a name that only starts like it, agree.
-	h.apply("directory.d:update file.f:create swap_file.s:create file.other:create",
-		h.absent("directory", "d", "d"), h.absent("file", "f", "d/keep/f"), h.absent("swap_file", "s", "d/swap"), h.file("other", "data"))
+	h.apply("directory.d:update file.f:create symlink.l:create file.other:create",
+		h.absent("directory", "d", "d"), h.absent("file", "f", "d/keep/f"), h.absent("symlink", "l", "d/link"), h.file("other", "data"))
 	h.has("data link real/")
 }
 
