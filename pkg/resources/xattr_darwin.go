@@ -155,6 +155,10 @@ func defaultACL(f *os.File) (bool, error) {
 	return a.has(func(_, flags, _ uint32) bool { return flags&aclInherit != 0 }), err
 }
 
+// refusedACL is what sealDir refuses, and what removes it. No mode limits an
+// ACL, so one of the directory's own counts too.
+const refusedACL = "an ACL that gives other users access to it, or to what root builds in it: remove it with chmod -N"
+
 // aclLetsChange reports whether an ACL lets somebody change the open directory
 // f or what is in it, which its mode does not show.
 func aclLetsChange(f *os.File) (bool, error) {

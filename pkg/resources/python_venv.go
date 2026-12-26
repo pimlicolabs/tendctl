@@ -407,17 +407,22 @@ func handOver(r *os.Root, a account) error {
 // is root's, before root builds in it: anything another user put in it
 // while the build runs could be run by it, such as a .pth file in
 // site-packages, which ensurepip's Python runs as root. Its group and
-// other users lose write, as venv's own mode leaves them without it; that
-// also masks the entries of an ACL. A default ACL, which would give them
-// what the build makes in it, is refused rather than removed: someone set
-// it on purpose.
+// other users lose write, as venv's own mode leaves them without it; on Linux
+// that also masks the entries of an ACL. An ACL that would still let them write
+// in it, as on macOS, or would give them what the build makes in it, is refused
+// rather than removed: someone set it on purpose. d is root's already, so nobody
+// whom no ACL lets change it can give it one after this.
 func sealDir(d *os.File, path string) error {
-	acl, err := defaultACL(d)
+	inherited, err := defaultACL(d)
 	if err != nil {
 		return err
 	}
-	if acl {
-		return fmt.Errorf("%s has a default ACL, which would give other users write access to what root builds in it: remove it with setfacl -k, and its parent directory's, which a new directory inherits, or set user to the user the environment is for", path)
+	change, err := aclLetsChange(d)
+	if err != nil {
+		return err
+	}
+	if inherited || change {
+		return fmt.Errorf("%s has "+refusedACL+", and its parent directory's, which a new directory inherits, or set user to the user the environment is for", path)
 	}
 	fi, err := d.Stat()
 	if err != nil || fi.Mode()&0o022 == 0 {

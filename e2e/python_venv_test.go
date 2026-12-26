@@ -549,6 +549,32 @@ exec python3 "$@"
 	})
 }
 
+// TestPythonVenvMacACL: root does not build where an ACL, which no mode limits on
+// macOS, lets a user swap what root would run. It says how to remove it, and
+// leaves it.
+func TestPythonVenvMacACL(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		venv := h.scratch("venv-acl") + "/venv"
+		g := pvVenv(h, venv, "root", false)
+		for _, inherited := range []string{"", ",file_inherit,directory_inherit"} {
+			h.sh("mkdir " + venv + " && chmod 755 " + venv + " && chmod +a 'tend-tester allow list,add_file,search,add_subdirectory,delete_child" + inherited + "' " + venv)
+			err := pvApplyErr(h, g)
+			if err == nil || !strings.Contains(err.Error(), venv+" has an ACL that gives other users access to it, or to what root builds in it: remove it with chmod -N, ") {
+				t.Fatalf("%q: err = %v", inherited, err)
+			}
+			if got := h.sh("ls -A " + venv + " && ls -lde " + venv); !strings.Contains(got, "user:tend-tester") || strings.Contains(got, "pyvenv.cfg") {
+				t.Fatalf("%q: left %s", inherited, got)
+			}
+			h.sh("chmod -N " + venv)
+			if got := summary(h.apply(g)); got != "python_venv.app:create" {
+				t.Fatalf("%q: got %s", inherited, got)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
 // pvVenv is a python_venv "app" at path for user, on python3.
 func pvVenv(h *host, path, user string, systemSite bool) *graph.Graph {
 	return h.graph(fmt.Sprintf(`
