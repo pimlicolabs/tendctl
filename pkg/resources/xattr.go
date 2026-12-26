@@ -16,15 +16,14 @@ func setXattr(f *os.File, name, value string) error {
 
 // getXattr reads an extended attribute of f; a missing one is empty.
 func getXattr(f *os.File, name string) (string, error) {
-	buf := make([]byte, 4096)
-	n, err := unix.Fgetxattr(int(f.Fd()), name, buf)
+	v, err := xattrBuf(func(b []byte) (int, error) { return unix.Fgetxattr(int(f.Fd()), name, b) })
 	if errors.Is(err, errNoXattr) {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("read %s of %s: %w", name, f.Name(), err)
 	}
-	return string(buf[:n]), nil
+	return string(v), nil
 }
 
 // createdXattr marks a file tend created, as long as the file lives: every

@@ -25,8 +25,8 @@ type ignoredAttr struct {
 // ignoredPairs has, for each two of attrs, a resource of typ that ignores the
 // first and whose config then changes the second. The first is changed by hand
 // before, and must stay as it was made, while the second is changed and the
-// others stay.
-func ignoredPairs(h *host, dir, typ string, attrs []ignoredAttr) {
+// others stay. A plan can show those of along too: they change with one of attrs.
+func ignoredPairs(h *host, dir, typ string, attrs []ignoredAttr, along ...string) {
 	h.t.Helper()
 	cfg := func(changed bool) *graph.Graph {
 		var src strings.Builder
@@ -77,7 +77,7 @@ func ignoredPairs(h *host, dir, typ string, attrs []ignoredAttr) {
 	p := h.apply(cfg(true))
 	diffs := map[string][]engine.FieldDiff{}
 	for _, ch := range p.Changes {
-		diffs[ch.Address] = ch.Diff
+		diffs[ch.Address] = slices.DeleteFunc(ch.Diff, func(d engine.FieldDiff) bool { return slices.Contains(along, d.Attr) })
 	}
 	for i, a := range attrs {
 		for j, b := range attrs {
@@ -302,7 +302,7 @@ func TestDownloadKeepsIgnoredAttributes(t *testing.T) {
   sha256 = "` + sum + `"`
 		}
 		ignoredPairs(h, dir, "download", append(ignoredMeta(h, 0), ignoredAttr{"sha256",
-			pin("0.56.3", "776c61c0d4299b9d446712311701295af037adbde7a5d0629ab4cf088cd83b95"), pin("0.57.0", "126e36a3402a6e66e8c5d0abfb8e54fad781f50acc7ad17c8c028e2510f8fa32"), "printf hand > $p", "sha256sum < $p"}))
+			pin("0.56.3", "776c61c0d4299b9d446712311701295af037adbde7a5d0629ab4cf088cd83b95"), pin("0.57.0", "126e36a3402a6e66e8c5d0abfb8e54fad781f50acc7ad17c8c028e2510f8fa32"), "printf hand > $p", "sha256sum < $p"}), "url")
 
 		// Without a hash, the content is known by where it came from, which a
 		// file put there by hand does not say.
