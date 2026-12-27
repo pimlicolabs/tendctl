@@ -102,7 +102,8 @@ file "env" {
 ```
 
 The two files of `proxy/` are [further down](#read-the-fleet-from-a-config). To
-follow along, copy them now: a directory that the fleet file names must exist.
+follow along, copy them now: a directory that the fleet file names must exist, and
+have a `*.hcl` file in it.
 
 ## See what each host gets
 
@@ -490,10 +491,13 @@ Fleet: 2 hosts to change, 1 matches its config.
 
 What `all` and the host's own `config` gave it stays. Deleting the `host` block
 removes nothing on that host: tend no longer goes there. To remove everything that
-tend created there, delete the block, then apply an empty directory to the host once:
+tend created there, delete the block, then apply an empty config to the host once. Its
+directory has one empty file: a directory without any `*.hcl` file is an error, so that
+naming the wrong one deletes nothing.
 
 ```sh
 mkdir empty
+touch empty/main.hcl
 tend apply -c empty/ --host deploy@203.0.113.12
 ```
 

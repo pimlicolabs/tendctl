@@ -171,8 +171,9 @@ loaded as one config, as [layers](/docs/guides/writing-configs/#layer-directorie
 are with a repeated `-c`.
 
 A directory is a path that starts with `./` or `../`, relative to the fleet file.
-The fleet file itself can't be in one, since it would be read as a config. A host
-that gets no directory at all is an error.
+The fleet file itself can't be in one, since it would be read as a config. A
+directory without `*.hcl` files is an error, and so is a host that gets no directory
+at all.
 
 ## The values of a host
 

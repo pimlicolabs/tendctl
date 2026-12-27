@@ -1007,6 +1007,49 @@ func TestAnyValue(t *testing.T) {
 	}
 }
 
+// TestDirectoryWithoutFiles: only a file that somebody wrote says that a config
+// is empty. That a directory has none is an error, also of one layer.
+func TestDirectoryWithoutFiles(t *testing.T) {
+	dir := write(t, map[string]string{
+		"full/main.hcl":       "file \"x\" {\n path = \"/x\"\n content = \"\"\n}",
+		"backup/main.hcl.bak": "",
+		"parent/sub/main.hcl": "",
+		"empty/main.hcl":      "",
+		"comment/main.hcl":    "# nothing yet\n",
+		"hidden/.main.hcl":    "",
+	})
+	if err := os.Mkdir(filepath.Join(dir, "none"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	for _, facts := range []*facts.Facts{testFacts, nil} {
+		for _, c := range []struct {
+			dirs    []string
+			refused string
+		}{
+			{[]string{"none"}, "none"},
+			{[]string{"backup"}, "backup"},
+			{[]string{"parent"}, "parent"},
+			{[]string{"."}, "."},
+			{[]string{"full", "./none/"}, "./none/"},
+			{[]string{"none", "full"}, "none"},
+			{[]string{"empty"}, ""},
+			{[]string{"comment"}, ""},
+			{[]string{"hidden"}, ""},
+			{[]string{"empty", "comment"}, ""},
+		} {
+			g, errs := load(t, Options{Dirs: c.dirs, Facts: facts})
+			if c.refused != "" {
+				if want := "config directory " + c.refused + ": it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it"; !strings.Contains(errs, want) || strings.Contains(errs, "\n") {
+					t.Errorf("%q: %q, want %q", c.dirs, errs, want)
+				}
+			} else if errs != "" || len(g.Resources) != 0 {
+				t.Errorf("%q: %q, %v", c.dirs, errs, g)
+			}
+		}
+	}
+}
+
 // TestDefaultGroup: no Mac has a group root, and a reference sees the default.
 func TestDefaultGroup(t *testing.T) {
 	dir := write(t, map[string]string{"main.hcl": `

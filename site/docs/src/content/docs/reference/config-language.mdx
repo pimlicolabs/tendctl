@@ -6,6 +6,10 @@ description: The blocks and expressions a config is made of.
 A config is one or more directories of `*.hcl` files, read as one. The syntax is
 [HCL](https://github.com/hashicorp/hcl/blob/main/hclsyntax/spec.md).
 
+A directory without such a file is an error, so that a wrong path is not read as an
+empty config: applying that deletes what tend created. A config that is meant to be
+empty has one empty file.
+
 ## Blocks
 
 ```hcl

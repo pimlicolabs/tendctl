@@ -50,12 +50,15 @@ func TestTestAgentBinary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("DIR", dir)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if _, _, err := runTend(t, "test"); err == nil || !strings.Contains(err.Error(), "--agent-binary linux/riscv64=") {
+	if _, _, err := runTend(t, "test", "-c", dir); err == nil || !strings.Contains(err.Error(), "--agent-binary linux/riscv64=") {
 		t.Errorf("without a tend for the container: %v", err)
 	}
-	if _, _, err := runTend(t, "test", "--agent-binary", "linux/riscv64="+dir+"/agent"); err == nil || !strings.Contains(err.Error(), "this is the agent") {
+	if _, _, err := runTend(t, "test", "-c", dir, "--agent-binary", "linux/riscv64="+dir+"/agent"); err == nil || !strings.Contains(err.Error(), "this is the agent") {
 		t.Errorf("with one: %v", err)
 	}
 }

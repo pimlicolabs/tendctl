@@ -178,6 +178,9 @@ func TestSSHOptionsHidden(t *testing.T) {
 	if err := os.Mkdir("config", 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile("config/main.hcl", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	onTerminal(t, true)
 	for _, options := range []string{`["-o", sensitive("HostName=Secret-Host.Example"), "-i", "~/.ssh/other"]`, `["-i", env("KEY")]`} {
 		if err := os.WriteFile("fleet.hcl", []byte("host \"web-1\" {\n ssh = \"me@h\"\n config = [\"./config\"]\n ssh_options = "+options+"\n}\n"), 0o600); err != nil {

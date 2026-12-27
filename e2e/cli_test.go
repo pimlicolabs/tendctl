@@ -108,3 +108,35 @@ file "` + name + `" {
 		}
 	})
 }
+
+// A directory without a config, such as the wrong one, must not be applied as an
+// empty config: that would delete what the right one made. One with an empty file
+// is an empty config.
+func TestConfigDirectoryWithoutFiles(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("no-config")
+		configs := writeTree(t, map[string]string{
+			"app/main.hcl":        "file \"app\" {\n  path    = \"" + dir + "/app\"\n  content = \"x\"\n}\n",
+			"backup/main.hcl.bak": "",
+			"empty/main.hcl":      "",
+		})
+		r := h.route()
+		run := func(want int, command, config string, more ...string) string {
+			t.Helper()
+			out, stderr, code := tend(t, r.env, slices.Concat([]string{command, "-c", filepath.Join(configs, config)}, more, r.flags)...)
+			if code != want {
+				t.Fatalf("%s of %s: exit %d: %s%s", command, config, code, out, stderr)
+			}
+			return out + stderr
+		}
+		run(0, "apply", "app", "-y")
+		for _, more := range [][]string{{"-y"}, {"-y", "-c", filepath.Join(configs, "app")}} {
+			has(t, run(1, "apply", "backup", more...), "Error: config directory "+configs+"/backup: it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it\n")
+		}
+		has(t, run(0, "plan", "app", "--detailed-exitcode"), "No changes")
+		has(t, run(0, "apply", "empty", "-y"), "- file.app ("+dir+"/app)")
+		if h.exists(dir + "/app") {
+			t.Fatal("not deleted")
+		}
+	})
+}

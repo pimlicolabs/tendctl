@@ -314,7 +314,7 @@ output "x" { value = file.x }
 		"source is no string": {"module \"m\" {\n source = 1\n a = 1\n}", main + `2,11-12: the source of a module must be`},
 		"no such directory":   {"module \"m\" {\n source = \"./nope\"\n a = 1\n}", main + `2,11-19: the source of module.m: lstat config/nope: no such file or directory`},
 		"a file":              {"module \"m\" {\n source = \"./main.hcl\"\n a = 1\n}", main + `2,11-23: the source of module.m: `},
-		"no config files":     {"module \"m\" {\n source = \"./empty\"\n a = 1\n}", main + `2,11-20: the source of module.m: config/empty has no *.hcl files`},
+		"no config files":     {"module \"m\" {\n source = \"./empty\"\n a = 1\n}", main + `2,11-20: the source of module.m: it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it`},
 		"unknown variable":    {"module \"m\" {\n source = \"./m\"\n a = 1\n aa = 2\n}", main + `4,2-4: module.m has no variable "aa": its variables are a, b`},
 		"provider":            {"module \"m\" {\n source = \"./m\"\n a = 1\n provider = 2\n}", main + `4,2-10: module.m has no variable "provider"`},
 		"missing variable":    {"module \"m\" {\n source = \"./m\"\n}", main + `1,1-11: module.m must set the variable "a", which has no default`},
