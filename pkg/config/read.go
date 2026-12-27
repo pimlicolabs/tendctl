@@ -116,6 +116,7 @@ func (l *loader) readModule(dirs []*directory, newFunctions func(*directory) map
 	}
 	for _, f := range m.files {
 		l.fail(NumberTexts(f.File)...)
+		l.fail(RepeatedKeys(f.File)...)
 	}
 	m.schema = topLevel(m.types)
 	return m

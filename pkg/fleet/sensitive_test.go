@@ -74,6 +74,9 @@ func TestSensitiveWhereTendPrints(t *testing.T) {
 		"host \"a\" {\n vars = { a = [for x in toset([local.s]) : file(x)] }\n}": "details are not shown",
 		"host \"a\" {\n vars = { a = local.s + 1 }\n}":                           "details are not shown",
 		"host \"a\" {\n vars = { a = jsondecode(sensitive(\"{h2x\")) }\n}":       "an argument is sensitive",
+
+		"host \"a\" {\n vars = { (local.s) = 1, (local.s) = 2 }\n}":                       "this key is the same as the one at",
+		"locals {\n a = sensitive({ \"" + hunter + "\" = 1, \"" + hunter + "\" = 2 })\n}": "this key is the same as the one at",
 	} {
 		_, got := load(t, "locals {\n s = sensitive(\""+hunter+"\")\n}\n"+src)
 		if !strings.Contains(got, want) || strings.Contains(got, hunter) || strings.Contains(got, "h2x") {

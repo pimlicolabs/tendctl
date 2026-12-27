@@ -253,6 +253,14 @@ number written differently from how it reads, such as `3.10` (which is 3.1),
 `0644` or `1.0`, is an error, because only the number would be kept. Quote it:
 `version = "3.10"`.
 
+## Keys of a map
+
+A map that is written with a key twice is an error, because only the last value would
+be kept. That goes for a `for_each`, an argument such as `env`, and a map in another
+one. Keys that are expressions count by their value: `{ (each.key) = 1, web = 2 }` is
+an error for the instance `web`. To replace values of a map, use
+[`merge`](/docs/reference/functions/#merge).
+
 ## Paths
 
 Functions that read files, such as `file` and `fileset`, take paths relative to

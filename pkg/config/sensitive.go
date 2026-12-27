@@ -284,7 +284,7 @@ var quotesNoValue = map[string]bool{
 }
 
 // Evaluate returns the value of expr in ctx, with errors that show nothing
-// sensitive.
+// sensitive. That a map is written with a key twice is one of them.
 func Evaluate(expr hcl.Expression, ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
 	picks, restore := watch(expr)
 	v, diags := expr.Value(ctx)
@@ -302,11 +302,16 @@ func Evaluate(expr hcl.Expression, ctx *hcl.EvalContext) (cty.Value, hcl.Diagnos
 // for expression goes through a collection that has its marks further in, and those
 // of its keys when what it makes has them. And picks says whether something was
 // taken out of another value by a sensitive key: what is taken tells the key.
+//
+// It also makes the keys of a map that is written out fail when two are the same
+// (writtenKey), since HCL drops the first one's value.
+//
 // restore undoes this, since HCL finds no variables in an expression of another
 // package.
 func watch(expr hcl.Expression) (picks *bool, restore func()) {
 	picks = new(bool)
 	loops, indexes := map[*hclsyntax.ForExpr]*collection{}, map[*hclsyntax.IndexExpr]*indexKey{}
+	var objects []*hclsyntax.ObjectConsExpr
 	if node, ok := expr.(hclsyntax.Node); ok {
 		hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics {
 			switch n := n.(type) {
@@ -318,6 +323,8 @@ func watch(expr hcl.Expression) (picks *bool, restore func()) {
 				}
 			case *hclsyntax.IndexExpr:
 				indexes[n] = &indexKey{Expression: n.Key, picks: picks}
+			case *hclsyntax.ObjectConsExpr:
+				objects = append(objects, n)
 			}
 			return nil
 		})
@@ -343,12 +350,25 @@ func watch(expr hcl.Expression) (picks *bool, restore func()) {
 	for index, k := range indexes {
 		index.Key = k
 	}
+	for _, object := range objects {
+		seen := keysSeen{}
+		for i := range object.Items {
+			item := &object.Items[i]
+			item.KeyExpr = &writtenKey{Expression: item.KeyExpr, seen: seen, first: i == 0}
+		}
+	}
 	return picks, func() {
 		for loop, c := range loops {
 			loop.CollExpr = c.Expression
 		}
 		for index, k := range indexes {
 			index.Key = k.Expression
+		}
+		for _, object := range objects {
+			for i := range object.Items {
+				item := &object.Items[i]
+				item.KeyExpr = item.KeyExpr.(*writtenKey).Expression
+			}
 		}
 	}
 }
@@ -691,7 +711,7 @@ func (l *loader) shownFiles() map[string]*hcl.File {
 // text without its quotes is a name for HCL, and its error quotes it.
 func hideSource(diags hcl.Diagnostics, sources, files map[string]*hcl.File) {
 	for _, d := range diags {
-		if d.Subject == nil || files[d.Subject.Filename] == nil {
+		if d.Subject == nil || files[d.Subject.Filename] == nil || d.Extra == (quotesNothing{}) {
 			continue
 		}
 		clear, shown := sources[d.Subject.Filename].Bytes, files[d.Subject.Filename].Bytes
@@ -726,6 +746,10 @@ func hideSource(diags hcl.Diagnostics, sources, files map[string]*hcl.File) {
 
 // numberLiteral is the Extra of an error that quotes a number as it is written.
 type numberLiteral struct{}
+
+// quotesNothing is the Extra of an error whose text has nothing of the file in
+// it, though a short secret can look like a part of it.
+type quotesNothing struct{}
 
 // typeError says that v does not fit an attribute or a variable of a type, for
 // the reason err, which can quote a key of it.
