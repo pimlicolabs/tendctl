@@ -1178,7 +1178,7 @@ func npmScripts(h *host) {
 func npmRefuses(h *host, g *graph.Graph, pkg string) {
 	h.t.Helper()
 	err := npmApplyErr(h, g)
-	if err == nil || !strings.Contains(err.Error(), " "+pkg+" (postinstall: ") || !strings.Contains(err.Error(), "set build_scripts = true to run those of the package and its dependencies") {
+	if err == nil || !strings.Contains(err.Error(), " "+pkg+" (") || !strings.Contains(err.Error(), "set build_scripts = true to run those of the package and its dependencies") {
 		h.t.Fatalf("err = %v, want one about %s", err, pkg)
 	}
 }
@@ -1253,9 +1253,10 @@ npm_package "p" {
 }
 
 // With npm 12: a user without a ~/.local, a tarball with commands in a directory,
-// which npm links when it builds the package again, and a package of a source that
+// which npm links when it builds the package again, a package of a source that
 // has another version, which a trigger builds again: there npm looks at the
-// scripts of every package in node_modules.
+// scripts of every package in node_modules; and a binding.gyp, which npm sees only
+// once it has unpacked the tarball.
 func TestNpmPackageNpm12(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		nodeInLocal(h)
@@ -1325,6 +1326,35 @@ npm_package "p" {
 		}
 		if npmPresent(h, post) || npmPresent(h, s.bin+"/tend-npm-post") || npmPresent(h, nm+"/tend-npm-esbuild") {
 			t.Fatal(s.run("ls -l " + s.bin + " " + nm))
+		}
+
+		// tend-npm-gyp has a binding.gyp from 2.0.0 on, which makes npm build it, and
+		// no script in its package.json. tend-npm-native depends on it. What npm
+		// did not build is not left there, also not by an update.
+		native := func(name, version string) *graph.Graph {
+			return h.graph(npm12 + `
+npm_package "p" {
+  name    = "` + name + `"
+  version = "` + version + `"
+  source  = "` + npmFiles + `/` + name + `-` + version + `.tgz"` + s.attr() + `
+}`)
+		}
+		h.sh(npmPack("tend-npm-gyp", "1.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "1.0.0", "") +
+			" && mkdir -p " + npmFiles + "/src/tend-npm-gyp-2.0.0/package && echo '{\"targets\":[]}' > " + npmFiles + "/src/tend-npm-gyp-2.0.0/package/binding.gyp" +
+			" && " + npmPack("tend-npm-gyp", "2.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "2.0.0", "") +
+			" && " + npmPack("tend-npm-native", "1.0.0", `{"tend-npm-native":"bin/cmd.js"}`, "1.0.0", `,"dependencies":{"tend-npm-gyp":"file:`+npmFiles+`/tend-npm-gyp-2.0.0.tgz"}`))
+		h.apply(native("tend-npm-gyp", "1.0.0"))
+		for _, p := range [][2]string{{"tend-npm-gyp", "2.0.0"}, {"tend-npm-native", "1.0.0"}} {
+			name, version := p[0], p[1]
+			refused := native(name, version)
+			npmRefuses(h, refused, "tend-npm-gyp@2.0.0")
+			if npmPresent(h, nm+"/"+name) || npmPresent(h, s.bin+"/"+name) {
+				t.Fatal(s.run("ls -l " + s.bin + " " + nm))
+			}
+			if got := summary(h.plan(refused)); got != "npm_package.p:create" {
+				t.Fatalf("%s, next plan: %s", name, got)
+			}
+			h.apply(h.graph(npm12))
 		}
 	})
 }

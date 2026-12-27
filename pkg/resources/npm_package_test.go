@@ -859,8 +859,8 @@ func TestNpmAllow(t *testing.T) {
 }
 
 // Install scripts with an npm that is 11 at first and then 12, whose
-// --strict-allow-scripts needs the prefix's lib, and at a rebuild looks at every
-// package that is there.
+// --strict-allow-scripts needs the prefix's lib, at a rebuild looks at every
+// package that is there, and sees x's binding.gyp only once x is unpacked.
 func TestNpmPackageBuildScripts(t *testing.T) {
 	home := realTempDir(t)
 	goFakeUser(t, goCurrentUser(t), home)
@@ -870,16 +870,24 @@ func TestNpmPackageBuildScripts(t *testing.T) {
 strict() {
 	case " $* " in *" --strict-allow-scripts "*) ;; *) return ;; esac
 	[ -d `+home+`/.local/lib ] || { echo 'npm error code ENOENT' >&2; exit 254; }
-	[ -e `+tools+`/refused ] || return
+	if [ -e `+tools+`/refused ]; then
+		scripts="$(cat `+tools+`/refused) (postinstall: node install.js)"
+	elif [ -e `+modules+`/x/binding.gyp ]; then
+		scripts='x@1.0.0 (install: node-gyp rebuild)'
+	else
+		return
+	fi
 	echo 'npm error code ESTRICTALLOWSCRIPTS' >&2
-	echo "npm error   $(cat `+tools+`/refused) (postinstall: node install.js)" >&2
+	echo "npm error   $scripts" >&2
 	exit 1
 }
 case $1 in
 --version) cat `+tools+`/version ;;
 install)
 	strict "$@"
+	case " $* " in *" --dry-run "*) exit 0 ;; esac
 	mkdir -p `+modules+`/x
+	[ ! -e `+tools+`/gyp ] || echo '{}' > `+modules+`/x/binding.gyp
 	echo '{"name":"x","version":"1.0.0"}' > `+modules+`/x/package.json ;;
 rebuild) strict "$@" ;;
 uninstall) rm -rf `+modules+`/x ;;
@@ -960,5 +968,41 @@ esac
 	}
 	if got := ran(); !slices.Equal(got, []string{"rebuild --dangerously-allow-all-scripts x"}) {
 		t.Fatalf("rebuild with build_scripts: %q", got)
+	}
+
+	// Nothing to run: npm is asked again once x is there.
+	if err := os.Remove(tools + "/refused"); err != nil {
+		t.Fatal(err)
+	}
+	const install, again = "install --strict-allow-scripts x@1.0.0", "install --strict-allow-scripts --dry-run --prefer-offline x@1.0.0"
+	pinned := &NpmPackageSpec{Name: "x", User: s.User, Version: "1.0.0"}
+	if err := g.Update(c, pinned, npmObserved{Version: "0.9.0"}, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(); !slices.Equal(got, []string{install, again}) {
+		t.Fatalf("without scripts: %q", got)
+	}
+	// A binding.gyp that npm meets only then. Neither an update nor a create
+	// leaves x, which would read as installed.
+	npmWriteFile(t, tools+"/gyp", "")
+	for what, apply := range map[string]func() error{
+		"update": func() error { return g.Update(c, pinned, npmObserved{Version: "0.9.0"}, struct{}{}) },
+		"create": func() error { _, err := g.Create(c, pinned, nil); return err },
+	} {
+		if err := os.RemoveAll(modules + "/x"); err != nil {
+			t.Fatal(err)
+		}
+		if what == "update" {
+			npmWriteFile(t, modules+"/x/package.json", `{"name":"x","version":"0.9.0"}`)
+		}
+		if err := apply(); err == nil || !strings.Contains(err.Error(), "x@1.0.0 (install: node-gyp rebuild)") || !strings.HasSuffix(err.Error(), hint) {
+			t.Fatalf("%s with a binding.gyp: %v", what, err)
+		}
+		if got := ran(); !slices.Equal(got, []string{install, again, "uninstall x"}) {
+			t.Fatalf("%s with a binding.gyp: %q", what, got)
+		}
+		if _, exists, err := g.Read(c, pinned); err != nil || exists {
+			t.Fatalf("%s with a binding.gyp: x is there: %v", what, err)
+		}
 	}
 }

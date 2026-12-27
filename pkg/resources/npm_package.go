@@ -426,8 +426,13 @@ func npmRun(c *resource.Ctx, sc scope, npm, sub string, args ...string) error {
 	return err
 }
 
-// npmRefusedScripts reports whether npm failed with err because of
-// --strict-allow-scripts, before it changed anything.
+// npmStrict is the flag with which npm 12 and later fail for a package whose
+// install scripts are not allowed. Without it they leave the scripts out and
+// succeed.
+const npmStrict = "--strict-allow-scripts"
+
+// npmRefusedScripts reports whether npm failed with err because of npmStrict,
+// which it does before it changes anything.
 func npmRefusedScripts(err error) bool {
 	return strings.Contains(resource.Printed(err), "ESTRICTALLOWSCRIPTS")
 }
@@ -440,8 +445,7 @@ func npmAllow(c *resource.Ctx, sc scope, npm, version string, s *NpmPackageSpec)
 	if !versionAtLeast(version, "12") {
 		return nil, nil
 	}
-	// Without either, npm leaves the scripts out and succeeds.
-	flags := []string{"--strict-allow-scripts"}
+	flags := []string{npmStrict}
 	if s.BuildScripts {
 		flags = []string{"--dangerously-allow-all-scripts"}
 	}
@@ -522,6 +526,16 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm npmProgram, s *NpmPackageSpec,
 		return npmUndo(c, pl, npm.path, s.Name, err)
 	case version != "" && p.Version != version:
 		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, version)
+	}
+	if slices.Contains(npm.allow, npmStrict) {
+		// A binding.gyp makes "node-gyp rebuild" an install script. When only the
+		// file says so, not what npm read about the package before it unpacked it,
+		// npm leaves that script out and succeeds: asked again, it finds the file.
+		check := slices.Concat(npm.allow, []string{"--dry-run", "--prefer-offline", target})
+		if err := npmRun(c, pl.sc, npm.path, "install", check...); err != nil {
+			// It reads as installed: the next plan would be empty.
+			return npmUndo(c, pl, npm.path, s.Name, err)
+		}
 	}
 	if len(p.BinFiles) > 0 && len(npmProblems(pl.bin, pl.dir, s.Name, p)) > 0 {
 		// npm 10 and later do not link a tarball's directories.bin when they
@@ -677,7 +691,7 @@ func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, npmProgram, error) 
 		return npmPlace{}, npmProgram{}, err
 	}
 	// npm makes it too, but fails without it when it looks for install scripts
-	// before that (--strict-allow-scripts).
+	// before that (npmStrict).
 	if _, err := c.Run(sc.command("mkdir", []string{"-p", "--", filepath.Join(sc.Prefix, "lib")})); err != nil {
 		return npmPlace{}, npmProgram{}, err
 	}
