@@ -1,5 +1,6 @@
 npm_package "pnpm" {
-  name = "pnpm"
+  name          = "pnpm"
+  build_scripts = true
 }
 
 pnpm_package "biome" {

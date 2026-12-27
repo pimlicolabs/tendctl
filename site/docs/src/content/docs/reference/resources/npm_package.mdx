@@ -64,7 +64,15 @@ Keep exactly this version installed, such as `"5.6.3"`. Omit it to accept any ve
 
 ### `source`
 
-Install from this instead of the registry: the absolute path of a tarball (.tgz, .tar.gz or .tar), such as npm pack makes or a download resource's path, or a URL npm accepts, such as `"git+https://github.com/org/tool.git#v1.2.0"`. It must hold the package named name. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`.
+Install from this instead of the registry: the absolute path of a tarball (.tgz, .tar.gz or .tar), such as npm pack makes or a download resource's path, or a URL npm accepts, such as `"git+https://github.com/org/tool.git#v1.2.0"`. It must hold the package named name. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`. npm 12 and later refuse a package whose own dependencies are git repositories or URLs, unless .npmrc has allow-git=all or allow-remote=all.
+
+</Attribute>
+
+<Attribute type="bool">
+
+### `build_scripts`
+
+Run the install scripts of the package and its dependencies, as native modules and packages that download a program need. Without it, npm 12 and later refuse a package with such scripts, unless .npmrc allows them, and the apply fails. npm 7 to 11 always run them. Nothing is recorded in npm's config. Only used when tend installs the package. Default false.
 
 </Attribute>
 

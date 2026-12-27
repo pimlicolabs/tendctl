@@ -22,7 +22,9 @@ type NpmPackageSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"Package name, such as \"typescript\" or \"@vue/cli\"."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running npm as them: in ~/.local/lib/node_modules, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root: in /usr/local/lib/node_modules, with its commands in /usr/local/bin."`
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.6.3\". Omit it to accept any version, so upgrades are not drift."`
-	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the registry: the absolute path of a tarball (.tgz, .tar.gz or .tar), such as npm pack makes or a download resource's path, or a URL npm accepts, such as \"git+https://github.com/org/tool.git#v1.2.0\". It must hold the package named name. Set version to its version, so that a new source is installed, or list what makes it in triggered_by."`
+	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the registry: the absolute path of a tarball (.tgz, .tar.gz or .tar), such as npm pack makes or a download resource's path, or a URL npm accepts, such as \"git+https://github.com/org/tool.git#v1.2.0\". It must hold the package named name. Set version to its version, so that a new source is installed, or list what makes it in triggered_by. npm 12 and later refuse a package whose own dependencies are git repositories or URLs, unless .npmrc has allow-git=all or allow-remote=all."`
+
+	BuildScripts bool `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a program need. Without it, npm 12 and later refuse a package with such scripts, unless .npmrc allows them, and the apply fails. npm 7 to 11 always run them. Nothing is recorded in npm's config. Only used when tend installs the package. Default false."`
 }
 
 var (
@@ -410,10 +412,54 @@ func npmTarget(s *NpmPackageSpec, installed string) string {
 // notices: nothing tend reads.
 var npmFlags = []string{"--no-fund", "--no-audit", "--no-update-notifier"}
 
-// npmRun runs npm with a subcommand and args in sc's prefix, as sc's owner.
+// npmCommand is npm with a subcommand and args in sc's prefix, as sc's owner.
+func npmCommand(sc scope, npm, sub string, args ...string) resource.Command {
+	return sc.command(npm, slices.Concat([]string{sub, "--global", "--prefix", sc.Prefix}, npmFlags, args))
+}
+
+// npmRun runs an npmCommand.
 func npmRun(c *resource.Ctx, sc scope, npm, sub string, args ...string) error {
-	_, err := c.Run(sc.command(npm, slices.Concat([]string{sub, "--global", "--prefix", sc.Prefix}, npmFlags, args)))
+	_, err := c.Run(npmCommand(sc, npm, sub, args...))
+	if npmRefusedScripts(err) {
+		return fmt.Errorf("%w\nnpm 12 and later run only the install scripts that are allowed: set build_scripts = true to run those of the package and its dependencies", err)
+	}
 	return err
+}
+
+// npmRefusedScripts reports whether npm failed with err because of
+// --strict-allow-scripts, before it changed anything.
+func npmRefusedScripts(err error) bool {
+	return strings.Contains(resource.Printed(err), "ESTRICTALLOWSCRIPTS")
+}
+
+// npmAllow are the flags with which npm, at version, does what s asks for and
+// npm 12 and later do only when they are told: run install scripts, and fetch
+// from git or a URL. Up to npm 11 there are none, for it does all that: the last
+// ones know the flags, and would refuse what they do without them.
+func npmAllow(c *resource.Ctx, sc scope, npm, version string, s *NpmPackageSpec) ([]string, error) {
+	if !versionAtLeast(version, "12") {
+		return nil, nil
+	}
+	// Without either, npm leaves the scripts out and succeeds.
+	flags := []string{"--strict-allow-scripts"}
+	if s.BuildScripts {
+		flags = []string{"--dangerously-allow-all-scripts"}
+	}
+	if !npmURL.MatchString(s.Source) {
+		return flags, nil
+	}
+	// "root" is the source alone, not what it depends on. A flag goes before
+	// .npmrc, which may allow the dependencies too: that stays.
+	out, err := c.Output(npmCommand(sc, npm, "config", "get", "allow-git", "allow-remote"))
+	if err != nil {
+		return nil, err
+	}
+	for line := range strings.Lines(out) {
+		if key, ok := strings.CutSuffix(strings.TrimSpace(line), "=none"); ok {
+			flags = append(flags, "--"+key+"=root")
+		}
+	}
+	return flags, nil
 }
 
 var npmTool = languageTool{Name: "npm", Linux: linuxPackages("npm", "nodejs"), Formula: "node"}
@@ -427,26 +473,19 @@ func findNpm(sc scope) (string, error) {
 	return npm, nil
 }
 
-// checkNpm finds npm and checks that it is 7 or later: npm
-// 6 runs install scripts as nobody under root.
-func checkNpm(c *resource.Ctx, sc scope) (string, error) {
-	npm, err := findNpm(sc)
-	if err != nil {
-		return "", err
+// checkNpm finds npm and its version, and checks that it is 7 or later: npm
+// 6 runs install scripts as nobody under root. It asks npm each time, since
+// the same run may have installed another, also with npm_package.
+func checkNpm(c *resource.Ctx, sc scope) (npm, version string, err error) {
+	if npm, err = findNpm(sc); err != nil {
+		return "", "", err
 	}
-	return npm, checkNpmVersion(c, sc, npm)
-}
-
-// checkNpmVersion runs npm --version as sc's owner, once per run for each
-// owner, and requires 7 or later.
-func checkNpmVersion(c *resource.Ctx, sc scope, npm string) error {
-	return c.Once("npm_package npm version as "+sc.Owner.Name, func() error {
-		out, err := c.Output(sc.command(npm, []string{"--version", "--no-update-notifier"}))
-		if err != nil {
-			return err
-		}
-		return requireVersion("npm", lastLine(out), "7", "npm_package")
-	})
+	out, err := c.Output(sc.command(npm, []string{"--version", "--no-update-notifier"}))
+	if err != nil {
+		return "", "", err
+	}
+	version = lastLine(out)
+	return npm, version, requireVersion("npm", version, "7", "npm_package")
 }
 
 // lastLine is the last line of out that is not blank, trimmed.
@@ -460,9 +499,9 @@ func lastLine(out string) string {
 // replaces what is at the package's directory, with its commands, and
 // itself puts that back when its install fails. npm 6 to 10 leave the links
 // to a failed version's commands: npmInstall removes those that dangle.
-func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, target, version string) error {
+func npmInstall(c *resource.Ctx, pl npmPlace, npm npmProgram, s *NpmPackageSpec, target, version string) error {
 	c.Logf("npm install %s", target)
-	if err := npmRun(c, pl.sc, npm, "install", target); err != nil {
+	if err := npmRun(c, pl.sc, npm.path, "install", slices.Concat(npm.allow, []string{target})...); err != nil {
 		if lerr := removeDeadLinks(pl.within, pl.bin, pl.dir); lerr != nil {
 			err = fmt.Errorf("%w\nremoving the links it left: %v", err, lerr)
 		}
@@ -480,14 +519,14 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, tar
 			err = fmt.Errorf("source %s holds package %s, not %s", s.Source, p.Name, s.Name)
 		}
 		// It reads as absent: no removal would find it.
-		return npmUndo(c, pl, npm, s.Name, err)
+		return npmUndo(c, pl, npm.path, s.Name, err)
 	case version != "" && p.Version != version:
 		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, version)
 	}
 	if len(p.BinFiles) > 0 && len(npmProblems(pl.bin, pl.dir, s.Name, p)) > 0 {
 		// npm 10 and later do not link a tarball's directories.bin when they
 		// install it, only when they build it again. Its scripts ran.
-		return npmRebuild(c, pl, npm, s.Name, "--ignore-scripts")
+		return npmRebuild(c, pl, npm.path, s.Name, "--ignore-scripts")
 	}
 	return npmLinked(pl, s.Name, p, "npm install "+target)
 }
@@ -593,7 +632,7 @@ func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved)
 		// A failed Create leaves none of its own, which the next plan would
 		// adopt: Read found no package of this name.
 		if _, installed, _ := pl.version(s.Name); installed || before == nil {
-			err = npmUndo(c, pl, npm, s.Name, err)
+			err = npmUndo(c, pl, npm.path, s.Name, err)
 		}
 	}
 	return struct{}{}, err
@@ -611,22 +650,38 @@ func (npmImpl) Trigger(c *resource.Ctx, s *NpmPackageSpec) error {
 	return npmReinstall(c, s, npmObserved{Version: s.Version})
 }
 
+// npmProgram is npm as it installs a package: its path, and the flags npmAllow
+// gives.
+type npmProgram struct {
+	path  string
+	allow []string
+}
+
 // npmReady finds what an install of s needs: the package's place, cleaned
 // up, and npm.
-func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, string, error) {
+func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, npmProgram, error) {
 	sc, err := needScope(c, s.User)
 	if err != nil {
-		return npmPlace{}, "", err
+		return npmPlace{}, npmProgram{}, err
 	}
 	pl, err := npmLocate(sc, s.Name)
 	if err != nil {
-		return npmPlace{}, "", err
+		return npmPlace{}, npmProgram{}, err
 	}
-	npm, err := checkNpm(c, sc)
-	if err == nil {
-		err = pl.cleanUp()
+	npm, version, err := checkNpm(c, sc)
+	if err != nil {
+		return npmPlace{}, npmProgram{}, err
 	}
-	return pl, npm, err
+	allow, err := npmAllow(c, sc, npm, version, s)
+	if err != nil {
+		return npmPlace{}, npmProgram{}, err
+	}
+	// npm makes it too, but fails without it when it looks for install scripts
+	// before that (--strict-allow-scripts).
+	if _, err := c.Run(sc.command("mkdir", []string{"-p", "--", filepath.Join(sc.Prefix, "lib")})); err != nil {
+		return npmPlace{}, npmProgram{}, err
+	}
+	return pl, npmProgram{npm, allow}, pl.cleanUp()
 }
 
 // npmReinstall installs the package the spec names over what is there: the
@@ -659,7 +714,13 @@ func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, current npmObserved) (err 
 	case s.Source != "":
 		// The source holds another version than the one there, and the
 		// registry may hold another package of this name.
-		return npmRebuild(c, pl, npm, s.Name)
+		err := npmRebuild(c, pl, npm.path, s.Name, npm.allow...)
+		if npmRefusedScripts(err) && !strings.Contains(resource.Printed(err), " "+s.Name+"@") {
+			// npm looks at every package in node_modules, and refused the
+			// scripts of others, which it does not build.
+			return npmRebuild(c, pl, npm.path, s.Name)
+		}
+		return err
 	}
 	return npmInstall(c, pl, npm, s, s.Name+"@"+p.Version, p.Version)
 }

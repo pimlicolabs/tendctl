@@ -564,8 +564,6 @@ esac
 `)
 	onPath(t, tools)
 	c := &resource.Ctx{Context: context.Background()}
-	// Checked as root, which the test may not run as.
-	c.Once("npm_package npm version", func() error { return nil })
 	s := &NpmPackageSpec{Name: "x", User: goCurrentUser(t)}
 	g := npmImpl{}
 	uninstalls := func() int {
@@ -768,34 +766,199 @@ esac
 }
 
 func TestCheckNpm(t *testing.T) {
+	path := os.Getenv("PATH")
 	t.Setenv("PATH", t.TempDir())
 	c := &resource.Ctx{Context: context.Background()}
-	if _, err := checkNpm(c, everyUser); err == nil || err.Error() != npmTool.missing("root").Error() {
+	if _, _, err := checkNpm(c, everyUser); err == nil || err.Error() != npmTool.missing("root").Error() {
 		t.Errorf("no npm: %v", err)
 	}
-	if os.Getuid() != 0 {
-		t.Skip("npm --version runs as root")
+	// As the user running the test: only root runs a command as root.
+	t.Setenv("PATH", path)
+	home := realTempDir(t)
+	goFakeUser(t, goCurrentUser(t), home)
+	sc, _, err := toolScope(c, goCurrentUser(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for out, want := range map[string]string{
-		`printf '\n6.14.11\n'`:                "npm 6.14.11 is too old: npm_package needs 7 or later",
-		`echo 'npm warn x' >&2; echo 10.9.9`:  "",
-		`echo 7.0.0`:                          "",
-		`echo 'npm error broken' >&2; exit 1`: "npm: exit status 1\nnpm error broken",
+	path = os.Getenv("PATH")
+	for _, tc := range []struct{ out, version, want string }{
+		{`printf '\n6.14.11\n'`, "6.14.11", "npm 6.14.11 is too old: npm_package needs 7 or later"},
+		{`echo 'npm warn x' >&2; echo 10.9.9`, "10.9.9", ""},
+		{`echo 7.0.0`, "7.0.0", ""},
+		{`echo 'npm error broken' >&2; exit 1`, "", "npm: exit status 1\nnpm error broken"},
+		{`echo $((n + 10)).0.0`, "11.0.0", ""},
 	} {
 		dir := t.TempDir()
-		t.Setenv("PATH", dir+":/usr/bin:/bin")
-		fakeTool(t, dir, "npm", out)
+		t.Setenv("PATH", dir+":"+path)
+		fakeTool(t, dir, "npm", tc.out)
 		c := &resource.Ctx{Context: context.Background()}
-		npm, err := checkNpm(c, everyUser)
-		if npm != filepath.Join(dir, "npm") || (want == "") != (err == nil) || err != nil && !strings.HasSuffix(err.Error(), want) {
-			t.Errorf("%s: %q, %v; want %q", out, npm, err, want)
+		npm, version, err := checkNpm(c, sc)
+		if version != tc.version || (tc.want == "") != (err == nil) || err != nil && !strings.HasSuffix(err.Error(), tc.want) {
+			t.Errorf("%s: %q, %q, %v; want %q", tc.out, npm, version, err, tc.want)
+		}
+		if err == nil && npm != filepath.Join(dir, "npm") {
+			t.Errorf("%s: npm is %q", tc.out, npm)
 		}
 		if args := readLines(t, filepath.Join(dir, "npm.args")); !slices.Equal(args, []string{"--version --no-update-notifier"}) {
-			t.Errorf("%s: npm ran with %q", out, args)
+			t.Errorf("%s: npm ran with %q", tc.out, args)
 		}
-		// Kept for the run.
-		if _, err2 := checkNpm(c, everyUser); (err == nil) != (err2 == nil) || len(readLines(t, filepath.Join(dir, "npm.args"))) != 1 {
-			t.Errorf("%s: checked again: %v", out, err2)
+	}
+	// Asked again in the same run, which may have installed another npm.
+	if _, version, err := checkNpm(c, sc); err != nil || version != "12.0.0" {
+		t.Errorf("checked again: %q, %v", version, err)
+	}
+}
+
+// npm 12 runs no install script and fetches no URL unless it is allowed, and
+// up to 11 a flag that allows them could only take something away.
+func TestNpmAllow(t *testing.T) {
+	home := realTempDir(t)
+	goFakeUser(t, goCurrentUser(t), home)
+	c := &resource.Ctx{Context: context.Background()}
+	sc, _, err := toolScope(c, goCurrentUser(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	argsLog := fakeTool(t, dir, "npm", `printf 'allow-git=%s\nallow-remote=%s\n' $(cat `+dir+`/config)`)
+	const git, tarball = "git+https://h/o/r.git#v1", "https://h/t.tgz"
+	const strict, all = "--strict-allow-scripts", "--dangerously-allow-all-scripts"
+	const none = "none none"
+	for _, tc := range []struct {
+		version string
+		spec    NpmPackageSpec
+		config  string // .npmrc's allow-git and allow-remote; "" when npm is not asked
+		want    []string
+	}{
+		{"7.0.0", NpmPackageSpec{Name: "x"}, "", nil},
+		{"11.21.3", NpmPackageSpec{Name: "x"}, "", nil},
+		{"11.21.3", NpmPackageSpec{Name: "x", BuildScripts: true, Source: git}, "", nil},
+		{"12.0.0", NpmPackageSpec{Name: "x"}, "", []string{strict}},
+		{"12.2.3", NpmPackageSpec{Name: "x", BuildScripts: true}, "", []string{all}},
+		{"13.0.0", NpmPackageSpec{Name: "x", Source: "/var/tmp/t.tgz"}, "", []string{strict}},
+		{"12.2.3", NpmPackageSpec{Name: "x", Source: git}, none, []string{strict, "--allow-git=root", "--allow-remote=root"}},
+		{"12.2.3", NpmPackageSpec{Name: "x", Source: tarball, BuildScripts: true}, none, []string{all, "--allow-git=root", "--allow-remote=root"}},
+		// .npmrc allows the dependencies too.
+		{"12.2.3", NpmPackageSpec{Name: "x", Source: git}, "all none", []string{strict, "--allow-remote=root"}},
+		{"12.2.3", NpmPackageSpec{Name: "x", Source: git}, "root all", []string{strict}},
+	} {
+		os.Remove(argsLog)
+		npmWriteFile(t, dir+"/config", tc.config)
+		got, err := npmAllow(c, sc, dir+"/npm", tc.version, &tc.spec)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("npm %s, %+v, %q: %q, %v; want %q", tc.version, tc.spec, tc.config, got, err, tc.want)
 		}
+		asked := ""
+		if tc.config != "" {
+			asked = "config --global --prefix " + home + "/.local --no-fund --no-audit --no-update-notifier get allow-git allow-remote\n"
+		}
+		if args, _ := os.ReadFile(argsLog); string(args) != asked {
+			t.Errorf("npm %s, %+v: npm ran with %q", tc.version, tc.spec, args)
+		}
+	}
+}
+
+// Install scripts with an npm that is 11 at first and then 12, whose
+// --strict-allow-scripts needs the prefix's lib, and at a rebuild looks at every
+// package that is there.
+func TestNpmPackageBuildScripts(t *testing.T) {
+	home := realTempDir(t)
+	goFakeUser(t, goCurrentUser(t), home)
+	modules := home + "/.local/lib/node_modules"
+	tools := t.TempDir()
+	argsLog := fakeTool(t, tools, "npm", `
+strict() {
+	case " $* " in *" --strict-allow-scripts "*) ;; *) return ;; esac
+	[ -d `+home+`/.local/lib ] || { echo 'npm error code ENOENT' >&2; exit 254; }
+	[ -e `+tools+`/refused ] || return
+	echo 'npm error code ESTRICTALLOWSCRIPTS' >&2
+	echo "npm error   $(cat `+tools+`/refused) (postinstall: node install.js)" >&2
+	exit 1
+}
+case $1 in
+--version) cat `+tools+`/version ;;
+install)
+	strict "$@"
+	mkdir -p `+modules+`/x
+	echo '{"name":"x","version":"1.0.0"}' > `+modules+`/x/package.json ;;
+rebuild) strict "$@" ;;
+uninstall) rm -rf `+modules+`/x ;;
+esac
+`)
+	onPath(t, tools)
+	version := func(v string) { npmWriteFile(t, tools+"/version", v) }
+	refuses := func(pkg string) { npmWriteFile(t, tools+"/refused", pkg) }
+	// ran are the subcommands that npm ran since the last call, each with its
+	// own flags.
+	ran := func() (cmds []string) {
+		t.Helper()
+		for _, l := range readLines(t, argsLog) {
+			if sub, rest, ok := strings.Cut(l, " --global --prefix "+home+"/.local --no-fund --no-audit --no-update-notifier "); ok {
+				cmds = append(cmds, sub+" "+rest)
+			}
+		}
+		os.Remove(argsLog)
+		return cmds
+	}
+	c := &resource.Ctx{Context: context.Background()}
+	g := npmImpl{}
+	s := &NpmPackageSpec{Name: "x", User: goCurrentUser(t)}
+	const hint = "npm 12 and later run only the install scripts that are allowed: set build_scripts = true to run those of the package and its dependencies"
+
+	// Up to 11 npm runs them, and is told nothing.
+	version("11.21.3")
+	refuses("x@1.0.0")
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(); !slices.Equal(got, []string{"install x"}) {
+		t.Fatalf("npm 11: %q", got)
+	}
+	if err := os.RemoveAll(home + "/.local"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another npm in the same run.
+	version("12.2.3")
+	if _, err := g.Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "x@1.0.0 (postinstall: node install.js)") || !strings.HasSuffix(err.Error(), hint) {
+		t.Fatalf("npm 12: %v", err)
+	}
+	if got := ran(); !slices.Equal(got, []string{"install --strict-allow-scripts x"}) {
+		t.Fatalf("npm 12: %q", got)
+	}
+	allowed := *s
+	allowed.BuildScripts = true
+	if _, err := g.Create(c, &allowed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(); !slices.Equal(got, []string{"install --dangerously-allow-all-scripts x"}) {
+		t.Fatalf("npm 12 with build_scripts: %q", got)
+	}
+
+	// A version that ignore_changes keeps, of a source that has another: built
+	// again.
+	kept := &NpmPackageSpec{Name: "x", User: s.User, Version: "2.0.0", Source: "/var/tmp/x.tgz"}
+	current := npmObserved{Version: "2.0.0"}
+	if err := g.Update(c, kept, current, struct{}{}); err == nil || !strings.HasSuffix(err.Error(), hint) {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if got := ran(); !slices.Equal(got, []string{"rebuild --strict-allow-scripts x"}) {
+		t.Fatalf("rebuild: %q", got)
+	}
+	// The scripts of another package, which npm does not build.
+	refuses("@s/x@1.0.0")
+	if err := g.Update(c, kept, current, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(); !slices.Equal(got, []string{"rebuild --strict-allow-scripts x", "rebuild x"}) {
+		t.Fatalf("rebuild beside another: %q", got)
+	}
+	keptAllowed := *kept
+	keptAllowed.BuildScripts = true
+	if err := g.Update(c, &keptAllowed, current, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(); !slices.Equal(got, []string{"rebuild --dangerously-allow-all-scripts x"}) {
+		t.Fatalf("rebuild with build_scripts: %q", got)
 	}
 }
