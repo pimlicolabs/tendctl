@@ -2663,6 +2663,44 @@ func TestDeleteSeesForgotten(t *testing.T) {
 	}
 }
 
+// kvRemoving is a setting with the file /x/<key>, or none when its value is
+// "bare". It logs the keys that each Create sees in c.Removing.
+type kvRemoving struct {
+	kvImpl
+	seen *[]string
+}
+
+func (kvRemoving) Setting(*resource.Ctx, *kvSpec) bool { return true }
+
+func (kvRemoving) OwnedFiles(_ *resource.Ctx, s *kvSpec) ([]string, error) {
+	if s.Value == "bare" {
+		return nil, nil
+	}
+	return []string{"/x/" + s.Key}, nil
+}
+
+func (k kvRemoving) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	*k.seen = append(*k.seen, s.Key+": "+strings.Join(slices.Sorted(maps.Keys(c.Removing)), ", "))
+	return k.kvImpl.Create(c, s, existing)
+}
+
+// TestCreateSeesRemoving: a resource knows which settings with a file this apply
+// removes, before it or after it, as a sysctl's drop-in goes; but not one that is
+// forgotten, whose file stays, nor one without a file, which keeps nothing.
+func TestCreateSeesRemoving(t *testing.T) {
+	f := newFixture(t)
+	var seen []string
+	f.use(false, kvRemoving{f.kv(), &seen})
+	forgotten := res(t, "b", "kb", "v")
+	forgotten.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.apply(res(t, "a", "ka", "v"), forgotten, res(t, "c", "kc", "bare"), res(t, "d", "kd", "v"))
+	seen = nil
+	f.apply(res(t, "a", "ka2", "v"))
+	if got, want := strings.Join(seen, "; "), "ka2: kv ka, kv kd"; got != want {
+		t.Fatalf("seen %q, want %q", got, want)
+	}
+}
+
 // settingOff makes the value "off" a setting.
 type settingOff struct{}
 

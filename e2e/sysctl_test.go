@@ -692,12 +692,15 @@ func TestSysctlEarlierLineAtBoot(t *testing.T) {
 }
 
 // A drop-in sorting after tend's that sets a key which changes the resource's,
-// by its name or a glob, wins at boot too: the apply fails.
+// by its name or a glob, or that takes tend's line back, wins at boot too: the
+// apply fails. So it does for the key itself where another sysctl of the config
+// changes it.
 func TestSysctlLaterRelatedKey(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const later = "/etc/sysctl.d/zz-tend-fixture.conf"
 		h.fixture("true", "rm -f "+later)
-		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects")
+		h.sh("modprobe nf_conntrack")
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv6/conf/all/disable_ipv6", "net/ipv6/conf/lo/disable_ipv6", "net/netfilter/nf_conntrack_max")
 		if got := live(h, "vm/dirty_bytes"); got != "0" {
 			t.Skipf("vm.dirty_bytes is %s", got)
 		}
@@ -708,21 +711,38 @@ func TestSysctlLaterRelatedKey(t *testing.T) {
 		} else if _, err := fmt.Sscanf(out, "systemd %d", &version); err != nil {
 			t.Fatal(err)
 		}
-		start := []string{"net/ipv4/ip_forward = 0", "vm/dirty_ratio = 20"}
+		start := []string{"net/ipv4/ip_forward = 0", "vm/dirty_ratio = 20", "net/ipv6/conf/all/disable_ipv6 = 0", "net/netfilter/nf_conntrack_max = 65536"}
+		const after = " and is applied after tend's drop-in at boot"
 		for _, tc := range []struct {
-			config, line   string
+			config         []string
+			line           string
 			key, want, got string // the path that a boot gives another value; "" when it does not
+			err            string // what the line does, as the error says it
 		}{
-			{"net.ipv4.ip_forward = 1", "net.ipv4.conf.all.forwarding = 0", "net/ipv4/ip_forward", "1", "0"},
-			{"net.ipv4.ip_forward = 1", "net.ipv4.conf.*.forwarding = 0", "net/ipv4/ip_forward", "1", "0"},
-			{"net.ipv4.ip_forward = 1", "net.ipv4.conf.all.forwarding = 1", "net/ipv4/ip_forward", "1", ""},
-			{"vm.dirty_bytes = 268435456", "vm.dirty_ratio = 15", "vm/dirty_bytes", "268435456", "0"},
-			{"vm.dirty_bytes = 268435456", "vm.dirty_ratio = 0", "vm/dirty_bytes", "268435456", ""},
+			{[]string{"net.ipv4.ip_forward = 1"}, "net.ipv4.conf.all.forwarding = 0", "net/ipv4/ip_forward", "1", "0",
+				`sets net.ipv4.conf.all.forwarding = "0" (which makes net.ipv4.ip_forward "0")` + after},
+			{[]string{"net.ipv4.ip_forward = 1"}, "net.ipv4.conf.*.forwarding = 0", "net/ipv4/ip_forward", "1", "0",
+				`sets net.ipv4.conf.*.forwarding = "0" (which makes net.ipv4.ip_forward "0")` + after},
+			{[]string{"net.ipv4.ip_forward = 1"}, "net.ipv4.conf.all.forwarding = 1", "net/ipv4/ip_forward", "1", "", ""},
+			{[]string{"net.ipv4.ip_forward = 1"}, "-net.ipv4.ip_forward", "net/ipv4/ip_forward", "1", "0",
+				"has the line -net.ipv4.ip_forward, which takes tend's drop-in out of what is applied at boot"},
+			{[]string{"vm.dirty_bytes = 268435456"}, "vm.dirty_ratio = 15", "vm/dirty_bytes", "268435456", "0",
+				`sets vm.dirty_ratio = "15" (which makes vm.dirty_bytes "0")` + after},
+			{[]string{"vm.dirty_bytes = 268435456"}, "vm.dirty_ratio = 0", "vm/dirty_bytes", "268435456", "", ""},
+			{[]string{"net.netfilter.nf_conntrack_max = 100000"}, "net.nf_conntrack_max = 70000", "net/netfilter/nf_conntrack_max", "100000", "70000",
+				`sets net.nf_conntrack_max = "70000" (which makes net.netfilter.nf_conntrack_max "70000")` + after},
+			{[]string{"net.ipv6.conf.lo.disable_ipv6 = 0", "net.ipv6.conf.all.disable_ipv6 = 1"}, "net.ipv6.conf.lo.disable_ipv6 = 1", "net/ipv6/conf/lo/disable_ipv6", "0", "1",
+				`sets net.ipv6.conf.lo.disable_ipv6 = "1"` + after},
 		} {
-			if strings.Contains(tc.line, "*") && version < 245 {
-				tc.got = "" // it reads no globs
+			if version < 245 {
+				if strings.HasPrefix(tc.line, "-") {
+					continue // it leaves the line out, and then fails
+				}
+				if strings.Contains(tc.line, "*") {
+					tc.got = "" // it reads no globs
+				}
 			}
-			g := sysctlConfigOf(h, tc.config)
+			g := sysctlConfigOf(h, tc.config...)
 			h.apply(g)
 			h.sh("echo '" + tc.line + "' > " + later)
 			bootSysctls(h, start...)
@@ -741,9 +761,7 @@ func TestSysctlLaterRelatedKey(t *testing.T) {
 			} else {
 				bootSysctls(h, start...) // as the file alone leaves it
 				before := live(h, tc.key)
-				key, value, _ := strings.Cut(tc.line, " = ")
-				want := fmt.Sprintf(`%s sets %s = %q (which makes %s %q) and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at %s`,
-					later, key, value, strings.ReplaceAll(tc.key, "/", "."), tc.got, later)
+				want := later + " " + tc.err + ": remove that line, or mask the file with a symlink to /dev/null at " + later
 				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("%s with %s: error %v, want %q", tc.config, tc.line, err, want)
 				}
@@ -756,6 +774,47 @@ func TestSysctlLaterRelatedKey(t *testing.T) {
 			h.apply(g)
 			h.apply(h.graph(""))
 		}
+	})
+}
+
+// The drop-in of a sysctl that is replaced is still there when the new one is
+// applied, and does not count. That of one that was forgotten stays on the host:
+// it undoes another at boot as any file does.
+func TestSysctlDropInOfAnother(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const forgotten = "/etc/sysctl.d/tend-vm.dirty_ratio.conf"
+		h.fixture("true", "rm -f "+forgotten)
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects")
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		keepLive(h, "vm/dirty_ratio")
+
+		h.apply(sysctlConfigOf(h, "net.ipv4.ip_forward = 0"))
+		g := sysctlConfigOf(h, "net.ipv4.conf.all.forwarding = 1")
+		if got := summary(h.apply(g)); got != "sysctl.k0:replace" {
+			t.Fatalf("plan: %s", got)
+		}
+		bootSysctls(h, "net/ipv4/ip_forward = 0")
+		wantLive(h, "net/ipv4/ip_forward", "1")
+		h.apply(h.graph(""))
+
+		h.apply(sysctlConfigOf(h, "vm.dirty_ratio = 15"))
+		h.apply(h.graph(`
+removed {
+  from      = sysctl.k0
+  on_remove = "forget"
+}`))
+		g = sysctlConfigOf(h, "vm.dirty_bytes = 268435456")
+		const want = forgotten + ` sets vm.dirty_ratio = "15" (which makes vm.dirty_bytes "0") and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at ` + forgotten
+		if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %v, want %q", err, want)
+		}
+		wantLive(h, "vm/dirty_bytes", "0")
+		h.sh("rm " + forgotten)
+		h.apply(g)
+		bootSysctls(h, "vm/dirty_ratio = 20")
+		wantLive(h, "vm/dirty_bytes", "268435456")
 	})
 }
 

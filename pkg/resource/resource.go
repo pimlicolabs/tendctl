@@ -82,9 +82,9 @@ type Ctx struct {
 	// has: what it describes stays on the host, and no apply changes it.
 	Forgotten map[string]bool
 	// Removing maps "<type> <id>" of every record whose removal deletes what it
-	// describes to the decoded spec of its last apply. No resource in the config
-	// has it, and what looks for such things (Surveyor) leaves it to that
-	// removal.
+	// describes, or the files of a setting (FileOwner), to the decoded spec of
+	// its last apply. No resource in the config has it, and what looks for such
+	// things (Surveyor) leaves it to that removal.
 	Removing map[string]any
 	// RemovedLast holds "<type> <id>" of every record the plan deletes only
 	// once the resources in the config are applied, such as the old one of a

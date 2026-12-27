@@ -141,19 +141,26 @@ type sysctlChange struct {
 	to func(value, cur string) string
 	// anew: only when the write gives by another value.
 	anew bool
-	// either: only one of the two can be set, and the other is 0.
-	either bool
+	// tied: the two cannot each have a value of their own. They are two names
+	// of one variable, or one of them is always 0.
+	tied bool
 }
 
-// sysctlChanges lists what the kernel was seen to change when each key under
-// /proc/sys that holds a number was written, on kernels 4.18 and 7.3. It leaves
-// out what hardly any file sets: the second names of vm.nr_hugepages and of the
-// net.*.neigh keys that also come in milliseconds or bytes, and the parts of
-// kernel.watchdog.
+// sysctlChanges lists what kernels 4.18 and 7.3 were seen to change when a key
+// was written. Each key that holds a number was tried, but for those whose write
+// does something or can harm the host, and those of modules other than
+// nf_conntrack, br_netfilter, ip_vs, vrf and 8021q; and so were a congestion
+// control and a stable_secret. Left out is what hardly any file sets: the second
+// names of vm.nr_hugepages, of net.mptcp.pm_type, of the limits of fanotify and
+// of xfs, and of the net.*.neigh keys that also come in milliseconds or bytes,
+// the parts of kernel.watchdog, and what kernel.latencytop and
+// net.netfilter.nf_conntrack_log_invalid turn on.
 var sysctlChanges = []sysctlChange{
+	{by: "fs.inotify.max_user_instances", key: "user.max_inotify_instances", to: sameValue, tied: true},
+	{by: "fs.inotify.max_user_watches", key: "user.max_inotify_watches", to: sameValue, tied: true},
 	{by: "net.ipv4.ip_forward", key: "net.ipv4.conf.*.forwarding", to: sameValue, anew: true},
 	{by: "net.ipv4.ip_forward", key: "net.ipv4.conf.all.accept_redirects", to: oppositeValue, anew: true},
-	{by: "net.ipv4.conf.all.forwarding", key: "net.ipv4.ip_forward", to: sameValue},
+	{by: "net.ipv4.conf.all.forwarding", key: "net.ipv4.ip_forward", to: sameValue, tied: true},
 	{by: "net.ipv4.conf.all.forwarding", key: "net.ipv4.conf.*.forwarding", to: sameValue, anew: true},
 	{by: "net.ipv4.conf.all.forwarding", key: "net.ipv4.conf.all.accept_redirects", to: oppositeValue, anew: true},
 	{by: "net.ipv4.tcp_congestion_control", key: "net.ipv4.tcp_allowed_congestion_control", to: joinedValue},
@@ -165,12 +172,16 @@ var sysctlChanges = []sysctlChange{
 	{by: "net.ipv6.conf.all.ignore_routes_with_linkdown", key: "net.ipv6.conf.*.ignore_routes_with_linkdown", to: sameValue},
 	{by: "net.ipv6.conf.default.stable_secret", key: "net.ipv6.conf.<if>.addr_gen_mode", to: stablePrivacy},
 	{by: "net.ipv6.conf.<if>.stable_secret", key: "net.ipv6.conf.<if>.addr_gen_mode", to: stablePrivacy},
-	{by: "vm.dirty_bytes", key: "vm.dirty_ratio", to: zeroValue, anew: true, either: true},
-	{by: "vm.dirty_ratio", key: "vm.dirty_bytes", to: zeroValue, anew: true, either: true},
-	{by: "vm.dirty_background_bytes", key: "vm.dirty_background_ratio", to: zeroValue, anew: true, either: true}, // it takes no 0
-	{by: "vm.dirty_background_ratio", key: "vm.dirty_background_bytes", to: zeroValue, either: true},
-	{by: "vm.overcommit_kbytes", key: "vm.overcommit_ratio", to: zeroValue, either: true},
-	{by: "vm.overcommit_ratio", key: "vm.overcommit_kbytes", to: zeroValue, either: true},
+	{by: "net.netfilter.nf_conntrack_max", key: "net.nf_conntrack_max", to: sameValue, tied: true},
+	{by: "net.nf_conntrack_max", key: "net.netfilter.nf_conntrack_max", to: sameValue, tied: true},
+	{by: "user.max_inotify_instances", key: "fs.inotify.max_user_instances", to: sameValue, tied: true},
+	{by: "user.max_inotify_watches", key: "fs.inotify.max_user_watches", to: sameValue, tied: true},
+	{by: "vm.dirty_bytes", key: "vm.dirty_ratio", to: zeroValue, anew: true, tied: true},
+	{by: "vm.dirty_ratio", key: "vm.dirty_bytes", to: zeroValue, anew: true, tied: true},
+	{by: "vm.dirty_background_bytes", key: "vm.dirty_background_ratio", to: zeroValue, anew: true, tied: true}, // it takes no 0
+	{by: "vm.dirty_background_ratio", key: "vm.dirty_background_bytes", to: zeroValue, tied: true},
+	{by: "vm.overcommit_kbytes", key: "vm.overcommit_ratio", to: zeroValue, tied: true},
+	{by: "vm.overcommit_ratio", key: "vm.overcommit_kbytes", to: zeroValue, tied: true},
 }
 
 func sameValue(value, _ string) string { return value }
@@ -226,7 +237,7 @@ func sysctlMatch(pattern, key string) (iface string, ok bool) {
 func setsOthers(key string) bool {
 	return slices.ContainsFunc(sysctlChanges, func(c sysctlChange) bool {
 		_, ok := sysctlMatch(c.by, key)
-		return ok && !c.either
+		return ok && !c.tied
 	})
 }
 
@@ -334,7 +345,7 @@ type sysctlImpl struct{}
 
 // Sysctl manages a kernel parameter.
 var Sysctl = resource.Define[SysctlSpec, sysctlObserved, struct{}]("sysctl",
-	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. For a key that makes the kernel change others, such as net.ipv4.ip_forward or net.ipv6.conf.all.disable_ipv6, it is tend-00-<key>.conf, so that a sysctl for one of those others wins at boot too. An apply fails when a file applied after the drop-in sets the key to another value, or sets a key that changes it, as net.ipv4.conf.all.forwarding does net.ipv4.ip_forward: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. It also fails when an earlier file sets the key to the same value and a key that changes it is set after that line: at boot only the first of two equal lines counts, not the drop-in. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. When setting the value makes the kernel change the key of another sysctl in the config, as net.ipv4.ip_forward does net.ipv4.conf.all.accept_redirects, that one is put back in the same apply. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
+	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. For a key that makes the kernel change others, such as net.ipv4.ip_forward or net.ipv6.conf.all.disable_ipv6, it is tend-00-<key>.conf, so that a sysctl for one of those others wins at boot too. An apply fails when a file applied after the drop-in sets the key to another value, or sets a key that changes it, as net.ipv4.conf.all.forwarding does net.ipv4.ip_forward: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. It also fails when an earlier file sets the key to the same value and a key that changes it is set after that line: at boot only the first of two equal lines counts, not the drop-in. It fails too when a later file has the line -<key>, without a value, which takes the drop-in out of what is applied at boot. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. When setting the value makes the kernel change the key of another sysctl in the config, as net.ipv4.ip_forward does net.ipv4.conf.all.accept_redirects, that one is put back in the same apply. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
 	false, sysctlImpl{})
 
 func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }
@@ -641,31 +652,30 @@ var sysctlConfDirs = []string{"/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/
 // gives the key other fields, or one for a key that changes it (sysctlChanges).
 // It follows what systemd-sysctl does at boot, then /etc/sysctl.conf where
 // tuned applies it last at each start, and ufw's sysctl file while ufw is
-// enabled, which ufw applies at each start. The config's sysctls whose keys s
-// changes are checked as well: they may have nothing to change themselves.
-// Every path is read under root.
+// enabled, which ufw applies at each start. It fails as well when the drop-in
+// undoes that of another sysctl of the config at boot, which may have nothing
+// to change itself. Every path is read under root.
 func sysctlGuard(c *resource.Ctx, root string, s *SysctlSpec) error {
-	all := append([]*SysctlSpec{s}, declaredSysctls(c, s)...)
-	lines, err := sysctlBootLines(root, all)
+	others := declaredSysctls(c, s)
+	lines, err := sysctlBootLines(c, root, append(others, s))
 	if err != nil {
 		return err
 	}
-	for _, o := range all {
-		if o != s && !slices.Contains(sysctlChangers(o.Key), s.Key) {
-			continue
-		}
-		live, err := bootGuard(c, lines, o)
-		if err != nil {
-			return err
-		}
-		if err := tunedGuard(root, o, live); err != nil {
-			return err
-		}
-		if err := ufwGuard(root, o, live); err != nil {
-			return err
+	live, err := bootGuard(c, lines, s, s)
+	if err != nil {
+		return err
+	}
+	for _, o := range others {
+		if slices.Contains(sysctlChangers(o.Key), s.Key) {
+			if _, err := bootGuard(c, lines, o, s); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	if err := tunedGuard(root, s, live); err != nil {
+		return err
+	}
+	return ufwGuard(root, s, live)
 }
 
 // sysctlLine is an assignment in a file of sysctl.d.
@@ -692,13 +702,18 @@ func (l sysctlLine) names(key string) bool {
 }
 
 // sysctlBootLines returns the lines of the files that systemd-sysctl reads, in
-// its order, with the drop-ins of the config's sysctls as the apply leaves
-// them.
-func sysctlBootLines(root string, config []*SysctlSpec) ([]sysctlLine, error) {
-	files, ours := map[string]string{}, map[string]*SysctlSpec{} // by name
+// its order, with tend's drop-ins as the apply leaves them: one that it deletes
+// can still be there.
+func sysctlBootLines(c *resource.Ctx, root string, config []*SysctlSpec) ([]sysctlLine, error) {
+	files, ours, going := map[string]string{}, map[string]*SysctlSpec{}, map[string]bool{} // by name
 	for _, o := range config {
 		name := filepath.Base(o.dropInPath())
 		files[name], ours[name] = sysctlConfDirs[0]+"/"+name, o
+	}
+	for _, spec := range c.Removing {
+		if o, ok := spec.(*SysctlSpec); ok {
+			going[filepath.Base(o.dropInPath())] = true
+		}
 	}
 	for _, dir := range sysctlConfDirs {
 		entries, err := os.ReadDir(filepath.Join(root, dir))
@@ -710,7 +725,7 @@ func sysctlBootLines(root string, config []*SysctlSpec) ([]sysctlLine, error) {
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if files[name] != "" || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".conf") {
+			if files[name] != "" || dir == sysctlConfDirs[0] && going[name] || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".conf") {
 				continue
 			}
 			files[name] = dir + "/" + name
@@ -729,24 +744,18 @@ func sysctlBootLines(root string, config []*SysctlSpec) ([]sysctlLine, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, l := range sysctlLines(file, content) {
-			// tend's drop-in for a sysctl that left the config goes in this
-			// apply, maybe later.
-			if own := filepath.Base((&SysctlSpec{Key: l.key}).dropInPath()); file == sysctlConfDirs[0]+"/"+own {
-				continue
-			}
-			lines = append(lines, l)
-		}
+		lines = append(lines, sysctlLines(file, content)...)
 	}
 	return lines, nil
 }
 
 // sysctlBootWrites returns what systemd-sysctl writes to key and its changers
-// at boot, in its order, of the lines it reads. It makes one list of all lines
-// before it writes any. A key that comes again with another value moves to the
-// end of the list; with the same value it keeps its first place. A glob writes
-// the keys it matches that no other line names, as the drop-in names key.
-func sysctlBootWrites(lines []sysctlLine, key string, changers []string, version int) []sysctlLine {
+// at boot, in its order, of the lines it reads, and the line that counts for
+// key, which can be a "-key" that writes nothing. It makes one list of all
+// lines before it writes any. A key that comes again with another value moves
+// to the end of the list; with the same value it keeps its first place. A glob
+// writes the keys it matches that no other line names, as the drop-in names key.
+func sysctlBootWrites(lines []sysctlLine, key string, changers []string, version int) (writes []sysctlLine, own sysctlLine) {
 	var list []sysctlLine
 	for _, l := range lines {
 		if l.name != key && !slices.ContainsFunc(changers, l.names) ||
@@ -761,8 +770,10 @@ func sysctlBootWrites(lines []sysctlLine, key string, changers []string, version
 		}
 		list = append(list, l)
 	}
-	var writes []sysctlLine
 	for _, l := range list {
+		if l.name == key {
+			own = l
+		}
 		switch {
 		case l.except:
 		case !l.glob():
@@ -776,19 +787,18 @@ func sysctlBootWrites(lines []sysctlLine, key string, changers []string, version
 			}
 		}
 	}
-	return writes
+	return writes, own
 }
 
-// undoneBy makes the writes on live, and returns the last that changed the
-// key's value when that is not s.Value then. With onlyNew, a value that is
-// there already is not written again.
+// undoneBy makes the writes on live, and returns the last that is for the key
+// or changed its value, when that is not s.Value then. With onlyNew, a value
+// that is there already is not written again.
 func (s *SysctlSpec) undoneBy(live sysctlLive, writes []sysctlLine, onlyNew bool) (by sysctlLine, undone bool) {
 	for _, l := range writes {
 		before := live[s.Key]
-		if onlyNew && live[l.key] == l.value {
-			continue
+		if !onlyNew || live[l.key] != l.value {
+			live.write(l.key, l.value)
 		}
-		live.write(l.key, l.value)
 		if l.key == s.Key || live[s.Key] != before {
 			by, undone = l, true
 		}
@@ -805,40 +815,47 @@ func (s *SysctlSpec) setBy(l sysctlLine, live sysctlLive) string {
 	return set
 }
 
-// bootGuard fails when a line of a file undoes the drop-in at boot: one in a
-// file that sorts after it, or one in an earlier file that gives the key the
-// same value. systemd-sysctl then writes the key in the place of that line,
-// before a key that changes it. bootGuard returns the values after the boot.
-func bootGuard(c *resource.Ctx, lines []sysctlLine, s *SysctlSpec) (sysctlLive, error) {
-	changers, version := sysctlChangers(s.Key), 0
-	if len(changers) > 0 {
+// bootGuard fails when a line of a file undoes the drop-in of o at boot. It is in
+// a file that sorts after the drop-in, also as a "-key", which takes the drop-in's
+// line out of the list; or in an earlier file, and gives the key the same value:
+// systemd-sysctl then writes the key in the place of that line, before a key that
+// changes it. Of another sysctl than s, the one to apply, it reports only what the
+// drop-in of s undoes: the rest is for o to report. bootGuard returns the values
+// after the boot.
+func bootGuard(c *resource.Ctx, lines []sysctlLine, o, s *SysctlSpec) (sysctlLive, error) {
+	changers, version := sysctlChangers(o.Key), 0
+	if len(changers) > 0 || slices.ContainsFunc(lines, func(l sysctlLine) bool { return l.except && l.name == o.Key }) {
 		var err error
 		if version, err = systemdVersion(c); err != nil {
 			return nil, err
 		}
 	}
-	live := sysctlLive{s.Key: ""}
+	live := sysctlLive{o.Key: ""}
 	for _, key := range changers {
 		live[key] = "0" // what the kernel starts with, where that matters
 		if key == "net.ipv4.tcp_congestion_control" {
 			live[key] = "cubic"
 		}
 	}
-	writes := sysctlBootWrites(lines, s.Key, changers, version)
-	by, undone := s.undoneBy(live, writes, version >= 250) // which reads a key before it writes it
-	first := slices.IndexFunc(writes, func(l sysctlLine) bool { return l.key == s.Key })
-	if !undone || first < 0 { // -1: a "-key" of a later file took its line away
+	writes, own := sysctlBootWrites(lines, o.Key, changers, version)
+	by, undone := o.undoneBy(live, writes, version >= 250) // which reads a key before it writes it
+	if o != s && !(by.ours && by.key == s.Key) {
 		return live, nil
 	}
-	if name := filepath.Base(by.file); name > filepath.Base(s.dropInPath()) {
+	if own.except && !o.isValue(live[o.Key]) {
+		return nil, fmt.Errorf("%s has the line -%s, which takes tend's drop-in out of what is applied at boot: remove that line, or mask the file with a symlink to /dev/null at /etc/sysctl.d/%s", own.file, own.name, filepath.Base(own.file))
+	}
+	if !undone {
+		return live, nil
+	}
+	if name := filepath.Base(by.file); name > filepath.Base(o.dropInPath()) {
 		if by.ours { // the config has two sysctls that cannot both hold
 			return live, nil
 		}
-		return nil, fmt.Errorf("%s sets %s and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at /etc/sysctl.d/%s", by.file, s.setBy(by, live), name)
+		return nil, fmt.Errorf("%s sets %s and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at /etc/sysctl.d/%s", by.file, o.setBy(by, live), name)
 	}
-	file := writes[first].file
 	return nil, fmt.Errorf("%s sets %s = %q as tend's drop-in does, so at boot the key is set there alone, before %s sets %s: remove that line from %s, or mask the file with a symlink to /dev/null at /etc/sysctl.d/%s",
-		file, s.Key, s.shown(s.Value), by.file, s.setBy(by, live), file, filepath.Base(file))
+		own.file, o.Key, o.shown(o.Value), by.file, o.setBy(by, live), own.file, filepath.Base(own.file))
 }
 
 // tunedGuard fails when tuned applies /etc/sysctl.conf after the drop-in
