@@ -100,7 +100,7 @@ func TestAptPackageBatch(t *testing.T) {
 			want: []string{"install a1 b1", "install /c1.deb"}},
 		{name: "one an earlier package brought", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
 			files: map[string]string{"db/a1": "1.0"},
-			want:  []string{"install b1 c1"}},
+			want:  []string{"manual a1", "install b1 c1"}},
 		{name: "an unknown one", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("nonesuch"), pkg("c1")},
 			want: []string{"install a1 b1"}, err: "nonesuch: unable to locate package nonesuch"},
 		{name: "a version there is not", specs: []*AptPackageSpec{pkg("a1"), {Name: "b1", Version: "9"}, pkg("c1")},

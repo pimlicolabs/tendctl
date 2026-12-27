@@ -83,6 +83,10 @@ apt_package "z" {
 			t.Fatalf("not converged: %+v", again)
 		}
 		wantStatus(t, h, "tend-test-mta-a", "hi")
+		// Each was named, also the one that another depends on.
+		if got := aptAuto(h); got != "" {
+			t.Errorf("installed automatically: %s", got)
+		}
 		h.apply(h.graph(""))
 		for _, pkg := range []string{"tend-test", "tend-test-needy", "tend-test-mta-a", "tend-test-mta-b", "tend-test-mailer"} {
 			if dpkgInstalled(h, pkg) {
@@ -123,6 +127,9 @@ func TestAptPackageBatchFails(t *testing.T) {
 			}
 			if name != nonesuch && !dpkgInstalled(h, after) {
 				t.Errorf("%s: %s, which nothing is wrong with, is not installed", name, after)
+			}
+			if got := strings.Fields(aptAuto(h)); slices.Contains(got, before) || slices.Contains(got, after) {
+				t.Errorf("%s: installed automatically: %q", name, got)
 			}
 			h.sh(aptWait + "w dpkg --purge tend-test-fan tend-test-app tend-test-badpre tend-test-badpost")
 			h.apply(h.graph(""))

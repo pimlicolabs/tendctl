@@ -199,6 +199,108 @@ apt_package "t" {
 	})
 }
 
+// aptAuto returns those of the test packages that apt has as installed
+// automatically, which apt autoremove removes once nothing needs them.
+func aptAuto(h *host) string {
+	h.t.Helper()
+	return strings.Join(strings.Fields(h.sh("apt-mark showauto 'tend-test*'")), " ")
+}
+
+// TestAptPackageAdoptedDependency adopts packages that apt installed for
+// another one, in the same apply or by hand before it: autoremove leaves them
+// from then on, as the config wants them. That stays so for one tend forgets,
+// and a removal that would take it along asks first.
+func TestAptPackageAdoptedDependency(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		const base = `
+apt_package "base" {
+  name       = "tend-test"
+  depends_on = [apt_package.needy]
+}`
+		const needy = `
+apt_package "needy" {
+  name = "tend-test-needy"
+}`
+		const alone = `
+apt_package "base" {
+  name = "tend-test"
+}`
+		// autoremoved is what autoremove would remove of the test packages.
+		autoremoved := func() string {
+			t.Helper()
+			out := h.sh(aptWait + "w apt-get -s autoremove")
+			var pkgs []string
+			for line := range strings.Lines(out) {
+				if f := strings.Fields(line); len(f) > 1 && f[0] == "Remv" && strings.HasPrefix(f[1], "tend-test") {
+					pkgs = append(pkgs, f[1])
+				}
+			}
+			return strings.Join(pkgs, " ")
+		}
+		stays := func(pkg string) {
+			t.Helper()
+			if got := autoremoved(); got != "" {
+				t.Fatalf("autoremove removes %s", got)
+			}
+			if got := aptAuto(h); got != "" {
+				t.Fatalf("installed automatically: %s", got)
+			}
+			wantStatus(t, h, pkg, "ii")
+		}
+
+		// needy brings base in the apply that makes both.
+		if got := summary(h.apply(h.graph(needy + base))); got != "apt_package.needy:create apt_package.base:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(alone))
+		if dpkgInstalled(h, "tend-test-needy") {
+			t.Fatalf("tend-test-needy not removed: %s", dpkgStatus(h, "tend-test-needy"))
+		}
+		stays("tend-test")
+		h.apply(h.graph(""))
+
+		// Someone installed needy before tend, at first with an older base:
+		// apt-get install leaves the mark of a package it upgrades.
+		const old = "/var/tmp/tend-test-old"
+		h.fixture("set -e; mkdir -p "+old+"; dpkg-deb -R /var/tmp/tend-test-repo/tend-test_1.0_all.deb "+old+`/p
+sed -i 's/^Version: .*/Version: 0.9/' `+old+"/p/DEBIAN/control; dpkg-deb -b "+old+"/p "+old+"/old.deb >/dev/null", "rm -rf "+old)
+		const installNeedy = "w apt-get install -y -q tend-test-needy >/dev/null"
+		for _, tc := range []struct{ before, version string }{
+			{installNeedy, ""},
+			{"w dpkg -i " + old + "/old.deb >/dev/null; " + installNeedy + "; w apt-mark auto tend-test", "\n  version = \"1.0\""},
+		} {
+			h.sh(aptWait + tc.before)
+			if got := aptAuto(h); got != "tend-test" {
+				t.Fatalf("installed automatically: %q", got)
+			}
+			if got := summary(h.apply(h.graph(strings.Replace(alone, "\n}", tc.version+"\n}", 1)))); got != "apt_package.base:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			if got := h.sh("dpkg-query -W -f='${Version}' tend-test"); got != "1.0" {
+				t.Fatalf("version %s", got)
+			}
+			h.sh(aptWait + "w apt-get remove -y -q tend-test-needy")
+			stays("tend-test")
+			h.apply(h.graph(removed("apt_package.base", "delete")))
+		}
+
+		// Forgotten, needy is still not for autoremove, nor for the removal
+		// of base to take along unasked.
+		h.apply(h.graph(alone))
+		h.sh(aptWait + installNeedy + "; w apt-mark auto tend-test-needy")
+		if got := summary(h.apply(h.graph(alone + needy))); got != "apt_package.needy:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(alone + removed("apt_package.needy", "forget")))
+		stays("tend-test-needy")
+		p := h.undecided(h.graph(""), "apt_package.base")
+		if got := p.Problems[0].Message; !strings.HasPrefix(got, "removing it also removes tend-test-needy, which is marked as installed by hand.") {
+			t.Fatalf("message: %s", got)
+		}
+	})
+}
+
 func TestAptPackageHoldVersion(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		const dir = "/var/tmp/tend-test-hold"

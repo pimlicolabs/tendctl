@@ -71,7 +71,7 @@ type aptImpl struct{}
 
 // AptPackage manages an apt package.
 var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_package",
-	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, and leaves configuration files and the dependencies it brought. The packages that depend on it go too, and the plan lists them; when one of them was installed by hand, the plan fails until the config forgets this package or keeps that one absent. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
+	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. A package that is there already is marked as installed by hand (apt-mark manual), so that apt autoremove leaves it, and keeps that mark when tend forgets it. Removing it uninstalls the package, held or not, and leaves configuration files and the dependencies it brought. The packages that depend on it go too, and the plan lists them; when one of them was installed by hand, the plan fails until the config forgets this package or keeps that one absent. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
 	false, aptImpl{})
 
 // ID is the name without a qualifier of the host's architecture, which
@@ -192,10 +192,25 @@ func (aptImpl) Desired(c *resource.Ctx, s *AptPackageSpec) (aptObserved, error) 
 }
 
 func (aptImpl) Create(c *resource.Ctx, s *AptPackageSpec, existing *aptObserved) (struct{}, error) {
+	var none struct{}
 	if s.Absent {
-		return struct{}{}, aptKeepOff(c, s)
+		return none, aptKeepOff(c, s)
 	}
-	return struct{}{}, aptConverge(c, s, existing)
+	if err := aptConverge(c, s, existing); err != nil {
+		return none, err
+	}
+	if existing == nil || len(aptBatchOf(c, s.Name).names) > 0 {
+		return none, nil // an apt-get install that named it installed it
+	}
+	// Adopted, or brought in by an earlier resource of this apply: apt may have
+	// it as installed automatically, and autoremove would then remove it once
+	// nothing needs it. An apt-get install that changes its version leaves that
+	// as it is.
+	p, err := aptLookup(c, s.Name)
+	if err != nil {
+		return none, err
+	}
+	return none, aptMark(c, "manual", p.Target)
 }
 
 func (aptImpl) Update(c *resource.Ctx, s *AptPackageSpec, current aptObserved, _ struct{}) error {

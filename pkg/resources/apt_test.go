@@ -541,7 +541,7 @@ func TestAptPackageCommands(t *testing.T) {
 	t.Run("installed", func(t *testing.T) {
 		// A hold-only change runs no apt-get.
 		run(t,
-			step{files: map[string]string{"dpkg-query.out": line("sed", "hi ", "4.9")}, f: create(&AptPackageSpec{Name: "sed"}, &aptObserved{Hold: true}),
+			step{files: map[string]string{"dpkg-query.out": line("sed", "hi ", "4.9")}, f: update(&AptPackageSpec{Name: "sed"}, aptObserved{Hold: true}),
 				want: []string{"apt-mark unhold " + q("sed")}},
 			step{files: map[string]string{"dpkg-query.out": line("sed", "ii ", "4.9")}, f: update(&AptPackageSpec{Name: "sed", Hold: true}, aptObserved{}),
 				want: []string{"apt-mark hold " + q("sed")}},
@@ -552,6 +552,25 @@ func TestAptPackageCommands(t *testing.T) {
 			step{files: map[string]string{"dpkg-query.out": line("hello", "hi ", "1.0"), "fail": ""},
 				f:    update(&AptPackageSpec{Name: "hello", Version: "9.9", Hold: true}, aptObserved{Version: "1.0", Hold: true}),
 				want: []string{"apt-get update -q", "apt-mark unhold " + q("hello"), install + q("hello") + "=9.9", "apt-mark hold " + q("hello")}, err: "E: failed"},
+		)
+	})
+
+	t.Run("adopted", func(t *testing.T) {
+		// It is marked as installed by hand, whatever else has to change:
+		// apt-get install leaves the mark of a package that is there.
+		manual := "apt-mark manual " + q("hello")
+		run(t,
+			step{files: map[string]string{"dpkg-query.out": line("hello", "ii ", "1.0")}, f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}),
+				want: []string{manual}},
+			step{f: create(&AptPackageSpec{Name: "hello", Hold: true}, &aptObserved{}),
+				want: []string{"apt-mark hold " + q("hello"), manual}},
+			step{f: create(&AptPackageSpec{Name: "hello", Version: "2.0"}, &aptObserved{Version: "1.0"}),
+				want: []string{"apt-get update -q", install + q("hello") + "=2.0", manual}},
+			step{files: map[string]string{"fail": ""}, f: create(&AptPackageSpec{Name: "hello", Version: "9.9"}, &aptObserved{Version: "1.0"}),
+				want: []string{"apt-get update -q", install + q("hello") + "=9.9"}, err: "E: failed"},
+			// Another architecture's, the only one there is.
+			step{files: map[string]string{"dpkg-query.out": "hello:i386\ti386\tii \t1.0\n", "policy.out": "hello:i386:\n  Installed: 1.0\n"},
+				f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}), want: []string{"apt-mark manual hello:i386"}},
 		)
 	})
 
