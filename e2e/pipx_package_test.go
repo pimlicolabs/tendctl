@@ -984,8 +984,9 @@ pipx_package "six" {
 		}
 
 		if h.mac {
-			// pipx stays where it is there. Root does not run Homebrew's.
-			pipxFails(h, pipxCow(h, ""), "pipx_package.cow", `root has no pipx: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install pipx for that user first, with brew_package "pipx" in depends_on`)
+			// pipx stays where it is there. Root does not run Homebrew's, nor the
+			// Python that pipxCow sets.
+			pipxFails(h, h.graph("pipx_package \"cow\" {\n  name = \"pycowsay\"\n}"), "pipx_package.cow", `root has no pipx: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install pipx for that user first, with brew_package "pipx" in depends_on`)
 			return
 		}
 
