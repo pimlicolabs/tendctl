@@ -762,6 +762,7 @@ git_repo "app" {
 		// On the branch: alone, and while the repository has a newer commit.
 		h.apply(cfg(""))
 		at(two)
+		git("touch HEAD") // which git could take HEAD for
 		mine := commit("mine")
 		refused(mine, "mine", "")
 		three := push("three", two)
@@ -788,6 +789,9 @@ git_repo "app" {
 		at(one)
 		h.apply(cfg(pin(hidden)))
 		mine = commit("on-hidden")
+		refused(mine, "on-hidden", pin(hidden), v1, "")
+		// Pinned, which the checkout alone can do, it is still only there.
+		h.apply(cfg(pin(mine)))
 		refused(mine, "on-hidden", pin(hidden), v1, "")
 		git("git reset -q --hard " + hidden)
 		h.apply(cfg(""))

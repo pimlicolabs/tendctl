@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -412,7 +413,7 @@ func gitConverged(t *testing.T, s *GitRepoSpec, commit string) {
 func TestGitRepoMoves(t *testing.T) {
 	r := newGitRemote(t)
 	r.git("tag", "tip")
-	path, at := filepath.Join(t.TempDir(), "app"), r.two
+	path := filepath.Join(t.TempDir(), "app")
 	if _, err := (gitRepoImpl{}).Create(gitCtx(), r.spec(path, "", "", ""), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -441,14 +442,10 @@ func TestGitRepoMoves(t *testing.T) {
 		if cur == want {
 			t.Fatalf("%+v: no change planned from %+v", to, cur)
 		}
-		// No branch or tag holds the hidden commit: the last apply does.
-		c := gitCtx()
-		c.Recorded = map[string]any{"commit": at}
-		if err := (gitRepoImpl{}).Update(c, s, cur, gitRepoData{}); err != nil {
+		if err := (gitRepoImpl{}).Update(gitCtx(), s, cur, gitRepoData{}); err != nil {
 			t.Fatalf("%+v: %v", to, err)
 		}
 		gitConverged(t, s, to.at)
-		at = to.at
 	}
 }
 
@@ -463,26 +460,30 @@ func TestGitRepoLocalCommits(t *testing.T) {
 		// The config then says one of these. at is a commit by any name.
 		branch, tag, at string
 		// lost are the subjects of the commits that the error names, newest
-		// first.
+		// first, and kept is that of the branch other, if there is one.
 		lost []string
+		kept string
 	}{
-		{"on the branch", `commit . a; commit . 'b "c"'`, "main", "", "", []string{`b "c"`, "a"}},
-		{"on the branch, with a newer remote", `commit . a; commit $remote three`, "main", "", "", []string{"a"}},
-		{"on the branch, while another is checked out", `commit . a; git checkout -q -b other v1`, "main", "", "", []string{"a"}},
-		{"detached, back to the branch", `git checkout -q --detach; commit . a`, "main", "", "", []string{"a"}},
-		{"detached, to a tag", `git checkout -q --detach v1; commit . a`, "", "v1", "", []string{"a"}},
-		{"detached, to a commit", `git checkout -q --detach; commit . a`, "", "", "v1^{commit}", []string{"a"}},
-		{"detached, to one of them", `git checkout -q --detach; commit . a; commit . b`, "", "", "HEAD~1", []string{"b"}},
-		{"with the tag that the apply fetches", `git checkout -q --detach; commit . a; git tag -f v1`, "", "v1", "", []string{"a"}},
+		{"on the branch", `commit . a; commit . 'b "c"'`, "main", "", "", []string{`b "c"`, "a"}, ""},
+		{"on the branch, with a newer remote", `commit . a; commit $remote three`, "main", "", "", []string{"a"}, ""},
+		{"on the branch, while another is checked out", `commit . a; git checkout -q -b other v1; commit . b`, "main", "", "", []string{"a"}, "b"},
+		{"on the branch, while a tag is checked out", `commit . a; git checkout -q --detach v1`, "main", "", "", []string{"a"}, ""},
+		{"detached, back to the branch", `git checkout -q --detach; commit . a`, "main", "", "", []string{"a"}, ""},
+		{"detached, to a tag", `git checkout -q --detach v1; commit . a`, "", "v1", "", []string{"a"}, ""},
+		{"detached, to a commit", `git checkout -q --detach; commit . a`, "", "", "v1^{commit}", []string{"a"}, ""},
+		{"detached, to one of them", `git checkout -q --detach; commit . a; commit . b`, "", "", "HEAD~1", []string{"b"}, ""},
+		{"with the tag that the apply fetches", `git checkout -q --detach; commit . a; git tag -f v1`, "", "v1", "", []string{"a"}, ""},
 
-		{"on the branch, to a tag", `commit . a`, "", "v1", "", nil},
-		{"on another branch too", `commit . a; git branch keep`, "main", "", "", nil},
-		{"with another tag", `commit . a; git tag keep`, "main", "", "", nil},
-		{"pushed to another branch", `commit . a; git push -q origin HEAD:refs/heads/topic`, "main", "", "", nil},
-		{"pushed from elsewhere", `commit . a; git -C $remote pull -q --ff-only $PWD main`, "main", "", "", nil},
-		{"rolled back", `git reset -q --hard HEAD~1`, "main", "", "", nil},
-		{"none, and the remote's history is rewritten", `git -C $remote reset -q --hard v1; commit $remote three`, "main", "", "", nil},
-		{"none, and the rewritten history is fetched", `git -C $remote reset -q --hard v1; commit $remote three; git fetch -q`, "main", "", "", nil},
+		{"on the branch, to a tag", `commit . a`, "", "v1", "", nil, ""},
+		{"on another branch too", `commit . a; git branch keep`, "main", "", "", nil, ""},
+		{"with another tag", `commit . a; git tag keep`, "main", "", "", nil, ""},
+		{"pushed to another branch", `commit . a; git push -q origin HEAD:refs/heads/topic`, "main", "", "", nil, ""},
+		{"pushed from elsewhere", `commit . a; git -C $remote pull -q --ff-only $PWD main`, "main", "", "", nil, ""},
+		{"rolled back", `git reset -q --hard HEAD~1`, "main", "", "", nil, ""},
+		{"none, and a file is called HEAD", `touch HEAD; commit $remote three`, "main", "", "", nil, ""},
+		{"with a file called HEAD", `touch HEAD; commit . a`, "main", "", "", []string{"a"}, ""},
+		{"none, and the remote's history is rewritten", `git -C $remote reset -q --hard v1; commit $remote three`, "main", "", "", nil, ""},
+		{"none, and the rewritten history is fetched", `git -C $remote reset -q --hard v1; commit $remote three; git fetch -q`, "main", "", "", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newGitRemote(t)
@@ -501,7 +502,7 @@ func TestGitRepoLocalCommits(t *testing.T) {
 			}
 			s := r.spec(path, tc.branch, tc.tag, tc.at)
 			c := gitCtx()
-			c.Recorded = map[string]any{"commit": r.two}
+			c.Applied, c.Recorded = r.spec(path, "main", "", ""), map[string]any{"commit": r.two}
 			refs := func() string { t.Helper(); return git("for-each-ref") + "\n" + git("rev-parse", "HEAD") }
 			before := refs()
 			_, planned := gitRepoImpl{}.Preview(c, s)
@@ -532,8 +533,15 @@ func TestGitRepoLocalCommits(t *testing.T) {
 				commits = append(commits, fmt.Sprintf("%s %q", id, subject))
 			}
 			id, _, _ := strings.Cut(commits[0], " ")
+			drop := "git fetch origin && git checkout -B main origin/main"
+			if s.pinned() {
+				drop = "git fetch origin " + tc.at + " && git checkout --detach FETCH_HEAD"
+				if tc.tag != "" {
+					drop = "git fetch origin refs/tags/v1 && git checkout --detach FETCH_HEAD"
+				}
+			}
 			want := path + " has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: " +
-				strings.Join(commits, ", ") + "; push them, put them on another branch (git branch <name> " + id + "), or drop them yourself (git reset --hard <commit>)"
+				strings.Join(commits, ", ") + "; push them, put them on another branch (git branch <name> " + id + "), or drop them yourself (" + drop + ")"
 			for _, err := range []error{planned, applied} {
 				if err == nil || err.Error() != want {
 					t.Errorf("error %v\nwant  %s", err, want)
@@ -560,6 +568,18 @@ func TestGitRepoLocalCommits(t *testing.T) {
 			c.Ignored, c.HideOutput = nil, true
 			if _, err := (gitRepoImpl{}).Preview(c, s); err == nil || !strings.Contains(err.Error(), id+` "(output hidden)"`) {
 				t.Errorf("a resource with a sensitive value: %v", err)
+			}
+			// What the error says to do drops the commits, and no others.
+			byHand := exec.Command("sh", "-ec", drop)
+			byHand.Dir = path
+			if out, err := byHand.CombinedOutput(); err != nil {
+				t.Fatalf("%s: %v: %s", drop, err, out)
+			}
+			if _, err := (gitRepoImpl{}).Preview(c, s); err != nil {
+				t.Errorf("after %s: %v", drop, err)
+			}
+			if got := git("branch", "--list", "other", "--format=%(contents:subject)"); tc.kept != got {
+				t.Errorf("after %s, the other branch is at %q, want %q", drop, got, tc.kept)
 			}
 		})
 	}
@@ -763,5 +783,127 @@ func TestGitRepoPurgingDirectory(t *testing.T) {
 	c.Declared = map[string]any{"directory /srv/app": &DirectorySpec{Path: "/srv/app", PurgeUnmanaged: true}}
 	if _, err := (gitRepoImpl{}).Desired(c, s); err == nil || !strings.Contains(err.Error(), "purge_unmanaged, which would delete the checkout") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+// gitCheckoutHost runs the types through the engine, with a checkout of r at $/app.
+type gitCheckoutHost struct {
+	*absentHost
+	r    *gitRemote
+	path string
+}
+
+func newGitCheckoutHost(t *testing.T) *gitCheckoutHost {
+	h := &gitCheckoutHost{absentHost: newAbsentHost(t), r: newGitRemote(t)}
+	h.engine.Registry, h.path = Registry(), filepath.Join(h.dir, "app")
+	return h
+}
+
+// repo is the checkout of a branch, a tag or a commit.
+func (h *gitCheckoutHost) repo(attr, value string) graph.Resource {
+	return h.res("git_repo", "app", fmt.Sprintf(`{"path":"$/app","url":%q,"user":%q,%q:%q}`, "file://"+h.r.dir, h.r.spec("/x", "", "", "").User, attr, value))
+}
+
+func (h *gitCheckoutHost) git(args ...string) string {
+	h.t.Helper()
+	return gitIn(h.t, h.path, args...)
+}
+
+// commit makes a commit in the checkout.
+func (h *gitCheckoutHost) commit(subject string) string {
+	h.t.Helper()
+	h.git("commit", "-q", "--allow-empty", "-m", subject)
+	return h.git("rev-parse", "HEAD")
+}
+
+// at fails the test unless the checkout is at commit.
+func (h *gitCheckoutHost) at(commit string) {
+	h.t.Helper()
+	if got := h.git("rev-parse", "HEAD"); got != commit {
+		h.t.Fatalf("the checkout is at %s, want %s", got, commit)
+	}
+}
+
+// TestGitRepoPinnedToLocalCommit: a commit made in the checkout stays one when
+// the config pins it, which works without the remote: the plan that then leaves
+// it fails.
+func TestGitRepoPinnedToLocalCommit(t *testing.T) {
+	for _, tc := range []struct{ attr, value string }{{"branch", "main"}, {"tag", "v1"}, {"commit", ""}} {
+		t.Run(tc.attr, func(t *testing.T) {
+			h := newGitCheckoutHost(t)
+			if tc.attr == "commit" {
+				tc.value = h.r.hidden
+			}
+			from := h.repo(tc.attr, tc.value)
+			h.apply("git_repo.app:create", from)
+			mine := h.commit("hotfix")
+			lost := "$/app has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: " + mine[:7] + ` "hotfix"; push them`
+			h.fails(lost, from)
+			pinned := h.repo("commit", mine)
+			if _, err := h.engine.Apply(t.Context(), &graph.Graph{Resources: []graph.Resource{pinned}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			h.converged(pinned)
+			h.fails(lost, from)
+			if tc.attr != "branch" { // the branch still has it
+				h.fails(lost, h.repo("commit", h.r.one))
+			}
+			h.at(mine)
+			h.git("branch", "keep", mine)
+			h.apply("git_repo.app:update", from)
+			h.converged(from)
+		})
+	}
+}
+
+// TestGitRepoPinnedCommits: a commit that the remote gave is no local one, though
+// no branch or tag holds it: pinned by its ID, again after another, and when
+// the remote's history was rewritten and fetched since.
+func TestGitRepoPinnedCommits(t *testing.T) {
+	h := newGitCheckoutHost(t)
+	other := h.r.git("commit-tree", "-m", "other", "HEAD^{tree}")
+	step := func(attr, value, commit string) {
+		t.Helper()
+		h.apply("git_repo.app:update", h.repo(attr, value))
+		h.at(commit)
+	}
+	h.apply("git_repo.app:create", h.repo("commit", h.r.two))
+	h.r.git("reset", "-q", "--hard", h.r.one)
+	three := h.r.commit("three")
+	h.git("fetch", "-q")
+	// No branch has any of these now, and none of them holds another.
+	step("commit", h.r.hidden, h.r.hidden)
+	step("commit", other, other)
+	step("commit", h.r.hidden, h.r.hidden)
+	step("commit", h.r.two, h.r.two)
+	step("branch", "main", three)
+	four := h.r.commit("four")
+	step("commit", four, four)
+	five := h.r.commit("five")
+	step("commit", five, five)
+	step("commit", four, four)
+	step("tag", "v1", h.r.one)
+}
+
+// TestGitRepoInPlaceOfDirectory: the checkout in a directory that leaves the
+// config goes with that, before the clone: the plan does not ask git about it.
+func TestGitRepoInPlaceOfDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   func(h *gitCheckoutHost)
+	}{
+		{"with a local commit", func(h *gitCheckoutHost) {
+			gitIn(t, h.r.dir, "clone", "-q", "file://"+h.r.dir, h.path)
+			h.commit("mine")
+		}},
+		{"that git cannot open", func(h *gitCheckoutHost) { mkTree(t, h.path, ".git/") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGitCheckoutHost(t)
+			h.apply("directory.app:create", h.directory("app", "app", ""))
+			tc.in(h)
+			h.apply("directory.app:delete git_repo.app:create", h.repo("branch", "main"))
+			h.at(h.r.two)
+		})
 	}
 }

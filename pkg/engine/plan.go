@@ -736,12 +736,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 
 		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
-			c.Ignored = it.settled
+			c.Ignored, c.Cleared = it.settled, deletes && !keeps
 			if it.continues() {
+				c.Applied, _ = it.typ.Decode(it.rec.Spec)
 				c.Recorded = it.rec.Observed
 			}
 			pv, err := it.typ.Preview(c, it.spec)
-			c.Ignored, c.Recorded = nil, nil
+			c.Ignored, c.Cleared, c.Applied, c.Recorded = nil, false, nil, nil
 			if err != nil {
 				return nil, fmt.Errorf("%s: preview: %w", addr, err)
 			}

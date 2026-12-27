@@ -95,14 +95,19 @@ type Ctx struct {
 	// after the record being deleted, or nil: a file_line whose replacement
 	// finds its line leaves it where it is.
 	Replacement any
-	// Applied is, while a resource is updated, the decoded spec it was last
-	// applied with, or nil when that no longer decodes: what tend itself did
-	// to the resource, such as locking a file that is now to be deleted.
+	// Applied is, while a resource is updated or the update is previewed, the
+	// decoded spec it was last applied with, or nil when that no longer decodes:
+	// what tend itself did to the resource, such as locking a file that is now to
+	// be deleted.
 	Applied any
 	// Recorded is, while a resource is updated or the update is previewed, what
 	// was observed of it at the last apply, or nil when there was none: it tells
 	// what tend brought to the host from what was done there since.
 	Recorded map[string]any
+	// Cleared is set while a create is previewed when what is at its path now
+	// goes first: a resource of another type, which leaves the config, has the
+	// path, and its removal deletes that.
+	Cleared bool
 	// Left is set by a Delete that leaves what the record made to a resource
 	// in the config, which goes on with it. The record then stays until the
 	// apply has made every resource: a failure before that does not forget
