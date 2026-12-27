@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +26,7 @@ type UvToolSpec struct {
 	Extras  []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras of the package to install, such as [\"socks\"]."`
 	With    []string `hcl:"with,optional" json:"with,omitempty" doc:"Other packages for the tool's environment, such as plugins: a name, or name==version to pin it, such as [\"mkdocs-material==9.6.0\"]. It is the whole list: uv drops what an install does not name."`
 	Python  string   `hcl:"python,optional" json:"python,omitempty" doc:"Python version of the tool's environment, as major.minor, such as \"3.12\": a system Python, or one uv installed or may download. Omit it to let uv choose when it installs; tend's own reinstalls keep a --python given to uv tool install."`
-	Source  string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as \"git+https://github.com/org/tool@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by."`
+	Source  string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as \"git+https://github.com/org/tool@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by. Without it, tend does not change or reinstall a tool that was installed from a file, a URL or git by hand: the apply fails, as the index can have another package of that name. It fails too for one from another index, until uv.toml has that index, and for one with constraints or overrides."`
 }
 
 // uvPythonVersion is python's form: major.minor, as uv's --python takes a
@@ -137,10 +139,7 @@ type uvListed struct {
 	Python      string   // major.minor
 	Executables []string // their names
 	// Specifier is the version specifier of the receipt's requirement of
-	// the tool, such as "==0.0.0.1" or ">=1.0,<2": empty for any version,
-	// and for a requirement that is more than a name, extras and a
-	// specifier (a URL, a path, a marker), which tend's installs do not
-	// reproduce.
+	// the tool, such as "==0.0.0.1" or ">=1.0,<2": empty for any version.
 	Specifier string
 	// PythonRequest is the receipt's Python request, what --python asked
 	// for, such as "3.12"; empty for none.
@@ -316,49 +315,180 @@ func listUvTool(c *resource.Ctx, sc scope, name string) (t uvListed, ok bool, er
 }
 
 // listUvToolReceipt is listUvTool with what the receipt of a listed tool
-// asks for, for an install that keeps it.
-func listUvToolReceipt(c *resource.Ctx, sc scope, name string) (t uvListed, ok bool, err error) {
-	if t, ok, err = listUvTool(c, sc, name); err != nil || !ok {
-		return t, ok, err
-	}
-	if t.Specifier, t.PythonRequest, err = readUvReceipt(sc, name); err != nil {
+// asks for, for an install of s over it that keeps that. What such an install
+// would drop is an error (keepsUvOrigin), also for a tool that uv does not list
+// because its Python is gone.
+func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok bool, err error) {
+	t, ok, err = listUvTool(c, sc, s.Name)
+	if err != nil {
 		return uvListed{}, false, err
 	}
-	return t, true, nil
+	asked, err := readUvReceipt(sc, s.Name)
+	if err != nil {
+		return uvListed{}, false, err
+	}
+	if err := keepsUvOrigin(c, sc, s, asked); err != nil {
+		return uvListed{}, false, err
+	}
+	if ok {
+		t.Specifier, t.PythonRequest = asked.Specifier, asked.Python
+	}
+	return t, ok, nil
+}
+
+// keepsUvOrigin fails when an install of s would drop what a person asked uv for,
+// by the receipt: a file, a URL or a git repository, which the package of that name
+// on the index would replace; an index; constraints. A source in s says where the
+// tool is to come from. An index of the owner's configuration is one that tend's
+// installs use too. A config that drops its source asks for the index's.
+func keepsUvOrigin(c *resource.Ctx, sc scope, s *UvToolSpec, asked uvAsked) error {
+	if s.Source != "" {
+		return nil
+	}
+	was, _ := c.Applied.(*UvToolSpec)
+	if asked.Origin != "" && (was == nil || was.Source != asked.Origin) {
+		return otherOrigin(c, s.Name, asked.Origin)
+	}
+	if len(asked.Indexes) > 0 {
+		config, own, err := uvConfigIndexes(c, sc)
+		if err != nil {
+			return err
+		}
+		for _, x := range asked.Indexes {
+			if !config[uvIndexKey(x.URL, "/")] {
+				return fmt.Errorf("%s was installed from the %s %s, which a reinstall by tend would not use: put it in %s, or uninstall %s first",
+					s.Name, x.Kind, withoutLogin(c, x.URL, redactSource), own, s.Name)
+			}
+		}
+	}
+	if len(asked.Options) > 0 {
+		return fmt.Errorf("%s was installed with %s, which a reinstall by tend would drop: uninstall it first", s.Name, strings.Join(asked.Options, " and "))
+	}
+	return nil
+}
+
+// uvConfigIndexes are the indexes, as uvIndexKey gives them, of the
+// configuration that uv tool reads when sc's owner runs it: their own file, whose
+// path is own, and that for every user.
+func uvConfigIndexes(c *resource.Ctx, sc scope) (indexes map[string]bool, own string, err error) {
+	own = filepath.Join(sc.Owner.Home, ".config", "uv", "uv.toml")
+	indexes = map[string]bool{}
+	for _, path := range []string{own, "/etc/xdg/uv/uv.toml", "/etc/uv/uv.toml"} {
+		content, exists, err := sc.readFile(c, path)
+		if err != nil {
+			return nil, "", err
+		}
+		if !exists {
+			continue
+		}
+		var config uvIndexOptions
+		if _, err := toml.Decode(string(content), &config); err != nil {
+			return nil, "", fmt.Errorf("%s: %w", path, err)
+		}
+		for _, x := range config.list() {
+			indexes[uvIndexKey(x.URL, filepath.Dir(path))] = true
+		}
+	}
+	return indexes, own, nil
+}
+
+// uvIndexOptions are the options that say where uv finds packages, as a uv.toml
+// and a receipt have them. uv writes those of a uv.toml into the receipt too.
+type uvIndexOptions struct {
+	Index []struct {
+		URL string `toml:"url"`
+	} `toml:"index"`
+	IndexURL      string   `toml:"index-url"`
+	ExtraIndexURL []string `toml:"extra-index-url"`
+	FindLinks     []string `toml:"find-links"`
+}
+
+// uvIndex is a place where uv finds packages: an "index", or the "find-links" of a
+// directory or page.
+type uvIndex struct{ Kind, URL string }
+
+func (o uvIndexOptions) list() []uvIndex {
+	var l []uvIndex
+	for _, x := range o.Index {
+		l = append(l, uvIndex{"index", x.URL})
+	}
+	if o.IndexURL != "" {
+		l = append(l, uvIndex{"index", o.IndexURL})
+	}
+	for _, u := range o.ExtraIndexURL {
+		l = append(l, uvIndex{"index", u})
+	}
+	for _, u := range o.FindLinks {
+		l = append(l, uvIndex{"find-links", u})
+	}
+	return l
+}
+
+// uvIndexKey is an index's URL in a form that is the same for the one a uv.toml in
+// dir has and the one uv makes of it in a receipt: without a login, which uv leaves
+// out, and a path as a file: URL.
+func uvIndexKey(index, dir string) string {
+	index = pipxURLUserinfo.ReplaceAllString(index, "$1://")
+	if !strings.Contains(index, "://") {
+		if !filepath.IsAbs(index) {
+			index = filepath.Join(dir, index)
+		}
+		return "file://" + filepath.Clean(index)
+	}
+	u, err := url.Parse(index)
+	if err != nil {
+		return index
+	}
+	return strings.ToLower(u.Scheme+"://"+u.Host) + filepath.Clean("/"+u.Path)
 }
 
 // uvReceipt is uv's record of a tool, in its environment. uv writes it
 // anew at each install from what that install names.
 const uvReceipt = "uv-receipt.toml"
 
-// readUvReceipt reads, of uv's receipt of the tool name in sc, what uv tool
-// list does not show: the version specifier of the tool's requirement and
-// the Python request (parseUvReceipt). A user's is read inside their home,
-// without leaving it. No receipt asks for nothing.
-func readUvReceipt(sc scope, name string) (specifier, python string, err error) {
+// uvAsked is what a tool's receipt says that uv tool list does not show.
+type uvAsked struct {
+	Specifier string // uvListed's
+	Python    string // the Python request, "" for none
+	// Origin is where the tool came from when not from an index, as source takes
+	// it: a path, or a URL.
+	Origin string
+	// Indexes are those uv was given, by options, variables or a uv.toml.
+	Indexes []uvIndex
+	// Options are what else an install drops that does not name it, such as
+	// "constraints".
+	Options []string
+}
+
+// readUvReceipt reads uv's receipt of the tool name in sc (parseUvReceipt). A
+// user's is read inside their home, without leaving it. No receipt asks for
+// nothing.
+func readUvReceipt(sc scope, name string) (uvAsked, error) {
 	path := filepath.Join(uvToolEnv(sc, name), uvReceipt)
 	var content []byte
+	var err error
 	if sc.User == "" {
 		content, _, err = readText(path)
 	} else {
 		r, home, herr := openHome(sc.Owner)
 		if herr != nil || !home {
-			return "", "", herr
+			return uvAsked{}, herr
 		}
 		defer r.Close()
 		rel, rerr := filepath.Rel(r.Name(), path)
 		if rerr != nil {
-			return "", "", rerr
+			return uvAsked{}, rerr
 		}
 		content, _, err = readFileIn(r, rel)
 	}
 	if err != nil {
-		return "", "", err
+		return uvAsked{}, err
 	}
-	if specifier, python, err = parseUvReceipt(name, content); err != nil {
-		return "", "", fmt.Errorf("%s: %w", path, err)
+	asked, err := parseUvReceipt(name, content)
+	if err != nil {
+		return uvAsked{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return specifier, python, nil
+	return asked, nil
 }
 
 // parseUvReceipt reads a uv-receipt.toml of the tool name:
@@ -368,35 +498,76 @@ func readUvReceipt(sc scope, name string) (specifier, python string, err error) 
 //	    { name = "pycowsay", specifier = "==0.0.0.1" },
 //	    { name = "six", specifier = "==1.16.0" },
 //	]
+//	constraints = [{ name = "attrs", specifier = "<26" }]
 //	python = "3.12"
 //
-// specifier is that of the tool's own requirement when it holds only a
-// name, extras and a specifier, else "": a URL, a path or a marker is not
-// reproduced. python is the Python request, "" for none.
-func parseUvReceipt(name string, content []byte) (specifier, python string, err error) {
+//	[tool.options]
+//	index = [{ url = "https://pypi.example.org/simple", default = false }]
+//
+// Of the tool's own requirement, any key but a name, extras and a specifier says
+// where it came from, or is an option.
+func parseUvReceipt(name string, content []byte) (uvAsked, error) {
 	var receipt struct {
 		Tool struct {
-			Requirements []any  `toml:"requirements"`
-			Python       string `toml:"python"`
+			Requirements     []any          `toml:"requirements"`
+			Constraints      []any          `toml:"constraints"`
+			Overrides        []any          `toml:"overrides"`
+			Excludes         []any          `toml:"excludes"`
+			BuildConstraints []any          `toml:"build-constraint-dependencies"`
+			Python           string         `toml:"python"`
+			Options          uvIndexOptions `toml:"options"`
 		} `toml:"tool"`
 	}
 	if _, err := toml.Decode(string(content), &receipt); err != nil {
-		return "", "", err
+		return uvAsked{}, err
 	}
-	for _, r := range receipt.Tool.Requirements {
+	tool := receipt.Tool
+	asked := uvAsked{Python: tool.Python, Indexes: tool.Options.list()}
+	for _, r := range tool.Requirements {
 		req, ok := r.(map[string]any)
 		if !ok || req["name"] != name {
 			continue
 		}
-		for k := range req {
-			if k != "name" && k != "extras" && k != "specifier" {
-				return "", receipt.Tool.Python, nil
+		for _, key := range slices.Sorted(maps.Keys(req)) {
+			value, _ := req[key].(string)
+			switch key {
+			case "name", "extras":
+			case "specifier":
+				asked.Specifier = value
+			case "git":
+				asked.Origin = uvGitOrigin(value)
+			case "path", "directory", "editable", "url":
+				asked.Origin = value
+			case "index":
+				asked.Indexes = append(asked.Indexes, uvIndex{"index", value})
+			default:
+				asked.Options = append(asked.Options, fmt.Sprintf("the %s %q", key, value))
 			}
 		}
-		specifier, _ = req["specifier"].(string)
 		break
 	}
-	return specifier, receipt.Tool.Python, nil
+	for _, o := range []struct {
+		name string
+		list []any
+	}{{"constraints", tool.Constraints}, {"overrides", tool.Overrides}, {"excludes", tool.Excludes}, {"build constraints", tool.BuildConstraints}} {
+		if len(o.list) > 0 {
+			asked.Options = append(asked.Options, o.name)
+		}
+	}
+	return asked, nil
+}
+
+// uvGitOrigin is the git URL of a receipt, such as
+// "https://github.com/org/x?subdirectory=a%2Fb&rev=v1", as uv tool install takes
+// it: "git+https://github.com/org/x@v1#subdirectory=a/b".
+func uvGitOrigin(git string) string {
+	u, err := url.Parse(git)
+	if err != nil {
+		return "git+" + git
+	}
+	q := u.Query()
+	u.RawQuery, u.Fragment = "", ""
+	return vcsOrigin("git", u.String(), q.Get("rev"), q.Get("subdirectory"))
 }
 
 // uvMinVersion is the oldest uv uv_tool works with: uv tool list's
@@ -653,7 +824,7 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
-	t, listed, err := listUvToolReceipt(c, sc, s.Name)
+	t, listed, err := listUvToolReceipt(c, sc, s)
 	if err != nil {
 		return err
 	}
@@ -678,7 +849,7 @@ func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
 	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
-	t, listed, err := listUvToolReceipt(c, sc, s.Name)
+	t, listed, err := listUvToolReceipt(c, sc, s)
 	if err != nil {
 		return err
 	}

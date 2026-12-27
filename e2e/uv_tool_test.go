@@ -555,6 +555,183 @@ uv_tool "cowsay" {
 	})
 }
 
+// uvToolWheel writes a wheel of pycowsay 0.0.0.2 that is not the index's, whose
+// command prints "pycowsay 0.0.0.2", and returns its path.
+func uvToolWheel(h *host) string {
+	h.t.Helper()
+	file, data := pipxWheel("pycowsay", "0.0.0.2", "pycowsay")
+	return h.wheel(h.scratch("uv-origin"), file, data)
+}
+
+// TestUvToolAdoptedOrigin: a tool that a person installed from a file is adopted
+// as it is. What tend would have to install over it fails before uv runs, as that
+// names no file: the index has a package of its name and version too. With source
+// tend installs that.
+func TestUvToolAdoptedOrigin(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		uvToolHost(h)
+		wheel := uvToolWheel(h)
+		marker := h.scratch("uv-origin-marker") + "/marker"
+		local := h.home("tend-tester") + "/.local"
+		command, env := local+"/bin/pycowsay", local+"/share/uv/tools/pycowsay"
+		// The user's own tool: removing the user takes it.
+		uvToolBy(h, "tool install "+wheel)
+		cfg := func(attrs, content string) *graph.Graph {
+			return uvGraph(h, uvToolUv, `
+file "marker" {
+  path    = "`+marker+`"
+  content = "`+content+`"
+}
+uv_tool "cowsay" {
+  user         = "tend-tester"
+  name         = "pycowsay"
+  triggered_by = [file.marker]
+  depends_on   = [symlink.uv]
+  `+attrs+`
+}`)
+		}
+		receipt := func() string { return h.sh("cat " + env + "/uv-receipt.toml") }
+		before := receipt()
+		if !strings.Contains(before, `path = "`+wheel+`"`) {
+			t.Fatalf("fixture receipt: %s", before)
+		}
+		refused := func(what string, g *graph.Graph, want string) {
+			t.Helper()
+			if err := uvToolApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %s", what, err, want)
+			}
+			if after := receipt(); after != before {
+				t.Fatalf("%s: uv's receipt is\n%s\nand was\n%s", what, after, before)
+			}
+		}
+		theirs := func(what string) {
+			t.Helper()
+			if got := h.as("tend-tester", command); got != "pycowsay 0.0.0.2\n" {
+				t.Fatalf("%s: pycowsay is not the wheel's: %q", what, got)
+			}
+		}
+		elsewhere := "pycowsay was installed from " + wheel + ", which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first"
+
+		refused("adopted with another with", cfg(`with = ["six==1.16.0"]`, "1"), elsewhere)
+		// The file that triggers it is made in the apply that adopts it.
+		refused("triggered as it is adopted", cfg("", "2"), elsewhere)
+		refused("the trigger that is still due", cfg("", "2"), elsewhere)
+		theirs("refused")
+
+		// A repair, of its command and of its Python.
+		h.sh("rm " + command)
+		refused("its command is gone", cfg("", "2"), elsewhere)
+		h.as("tend-tester", "ln -s "+env+"/bin/pycowsay "+command)
+		python := strings.TrimSpace(h.sh("readlink " + env + "/bin/python"))
+		h.as("tend-tester", "ln -sfn /nonexistent/python "+env+"/bin/python")
+		refused("its Python is gone", cfg("", "2"), elsewhere)
+		h.as("tend-tester", "ln -sfn "+python+" "+env+"/bin/python")
+		theirs("not repaired")
+
+		// source says where it comes from, so tend installs it from there.
+		source := `source = "` + wheel + `"`
+		h.apply(cfg(source, "2"))
+		theirs("installed from source")
+		h.sh("rm " + command)
+		h.apply(cfg(source, "2"))
+		theirs("repaired from source")
+
+		// A config that drops its source for a version asks for the index's.
+		if got := summary(h.apply(cfg(`version = "0.0.0.1"`, "2"))); got != "uv_tool.cowsay:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [required: ==0.0.0.1] ") {
+			t.Fatalf("without its source: %q", got)
+		}
+
+		// What uv was told of other packages goes with a reinstall as well.
+		h.sh("echo six==1.16.0 > " + wheel + ".txt && chmod 644 " + wheel + ".txt")
+		uvToolBy(h, "tool install --constraints "+wheel+".txt pycowsay==0.0.0.1")
+		before = receipt()
+		refused("constraints", cfg(`with = ["six"]`, "2"), "pycowsay was installed with constraints, which a reinstall by tend would drop: uninstall it first")
+	})
+}
+
+// TestUvToolAdoptedAsItIs: a tool from elsewhere that is as the config wants it
+// is adopted and left alone.
+func TestUvToolAdoptedAsItIs(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		uvToolHost(h)
+		uvToolBy(h, "tool install "+uvToolWheel(h))
+		receipt := h.home("tend-tester") + "/.local/share/uv/tools/pycowsay/uv-receipt.toml"
+		before := h.sh("stat -c '%i %Y' " + receipt + "; cat " + receipt)
+		if got := summary(h.apply(uvGraph(h, uvToolUv, `
+uv_tool "cowsay" {
+  user       = "tend-tester"
+  name       = "pycowsay"
+  version    = "0.0.0.2"
+  depends_on = [symlink.uv]
+}`))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if after := h.sh("stat -c '%i %Y' " + receipt + "; cat " + receipt); after != before {
+			t.Fatalf("adopting changed the tool: %q, was %q", after, before)
+		}
+	})
+}
+
+// TestUvToolAdoptedIndex: a tool from an index that a person named to uv is not
+// taken from another one. uv's receipt has the indexes of uv.toml too: those tend's
+// installs find as well, and what came from there is changed as ever.
+func TestUvToolAdoptedIndex(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		uvToolHost(h)
+		home := h.home("tend-tester")
+		receipt := home + "/.local/share/uv/tools/pycowsay/uv-receipt.toml"
+		// The user's own tool: removing the user takes it.
+		uvToolBy(h, "tool install --index https://pypi.org/simple/ pycowsay==0.0.0.1")
+		before := h.sh("cat " + receipt)
+		if !strings.Contains(before, `url = "https://pypi.org/simple/"`) {
+			t.Fatalf("fixture receipt: %s", before)
+		}
+		cfg := func(version string) *graph.Graph {
+			return uvGraph(h, uvToolUv, `
+uv_tool "cowsay" {
+  user       = "tend-tester"
+  name       = "pycowsay"
+  version    = "`+version+`"
+  depends_on = [symlink.uv]
+}`)
+		}
+		want := "pycowsay was installed from the index https://pypi.org/simple/, which a reinstall by tend would not use: put it in " + home + "/.config/uv/uv.toml, or uninstall pycowsay first"
+		if err := uvToolApplyErr(h, cfg("0.0.0.2")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %s", err, want)
+		}
+		if after := h.sh("cat " + receipt); after != before {
+			t.Fatalf("uv's receipt is\n%s\nand was\n%s", after, before)
+		}
+
+		is := func(version string) {
+			t.Helper()
+			if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v"+version+" ") {
+				t.Fatalf("uv tool list: %q, want %s", got, version)
+			}
+			if got := h.sh("cat " + receipt); !strings.Contains(got, `url = "https://pypi.org/simple`) {
+				t.Fatalf("the receipt does not name the index of uv.toml: %s", got)
+			}
+		}
+		config := `[[index]]\nurl = "https://pypi.org/simple"\n`
+		h.as("tend-tester", "mkdir -p ~/.config/uv && printf '"+config+"' > ~/.config/uv/uv.toml")
+		h.apply(cfg("0.0.0.2"))
+		is("0.0.0.2")
+		h.apply(cfg("0.0.0.1"))
+		is("0.0.0.1")
+		if h.mac || h.exists("/etc/uv/uv.toml") {
+			return
+		}
+		// The file for every user counts too.
+		h.as("tend-tester", "rm ~/.config/uv/uv.toml")
+		h.fixture("mkdir -p /etc/uv && printf '"+config+"' > /etc/uv/uv.toml", "rm -f /etc/uv/uv.toml")
+		h.apply(cfg("0.0.0.2"))
+		is("0.0.0.2")
+	})
+}
+
 // TestUvToolVersionPadded: a version == holds equal to the one uv installs
 // and lists ("0.0.0.2.0" for 0.0.0.2) is that version: the apply
 // converges, and a change by hand is drift as for any version.

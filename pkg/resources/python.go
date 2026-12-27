@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -135,6 +136,61 @@ func hasCredentials(u *url.URL) bool {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	return u.User.Username() != "" && (strings.HasSuffix(scheme, "http") || strings.HasSuffix(scheme, "https"))
+}
+
+// otherOrigin is the error for the package name, installed from origin, a path or
+// a URL that the config does not name, which tend would have to install again.
+func otherOrigin(c *resource.Ctx, name, origin string) error {
+	return fmt.Errorf("%s was installed from %s, which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first",
+		name, withoutLogin(c, origin, redactSource))
+}
+
+// redactSource is a source as messages show it: without the credentials of its
+// URL, and without its query, which can be a signature.
+func redactSource(source string) string {
+	return gitQuery.ReplaceAllString(pipxRedact(source), "${1}****")
+}
+
+// vcsOrigin is the URL that installs from subdirectory of a repository of vcs, at
+// the revision rev, both optional, as pip and uv take it.
+func vcsOrigin(vcs, repo, rev, subdirectory string) string {
+	origin := vcs + "+" + repo
+	if rev != "" {
+		origin += "@" + rev
+	}
+	if subdirectory != "" {
+		origin += "#subdirectory=" + subdirectory
+	}
+	return origin
+}
+
+// parseDirectURL reads a direct_url.json (PEP 610), which an installer writes for a
+// package that it did not take from an index:
+//
+//	{"url": "https://github.com/org/x", "vcs_info": {"vcs": "git", "requested_revision": "v1", "commit_id": "9b1..."}}
+//	{"url": "file:///srv/x-1.0-py3-none-any.whl", "archive_info": {}}
+//	{"url": "file:///srv/x", "dir_info": {"editable": true}}
+//
+// It gives where that was, as source takes it: a path, or a URL.
+func parseDirectURL(content string) (origin string, err error) {
+	var direct struct {
+		URL          string `json:"url"`
+		Subdirectory string `json:"subdirectory"`
+		VCS          struct {
+			Name     string `json:"vcs"`
+			Revision string `json:"requested_revision"`
+		} `json:"vcs_info"`
+	}
+	if err := json.Unmarshal([]byte(content), &direct); err != nil {
+		return "", fmt.Errorf("read direct_url.json: %w", err)
+	}
+	if direct.VCS.Name != "" {
+		return vcsOrigin(direct.VCS.Name, direct.URL, direct.VCS.Revision, direct.Subdirectory), nil
+	}
+	if u, err := url.Parse(direct.URL); err == nil && u.Scheme == "file" {
+		return u.Path, nil
+	}
+	return direct.URL, nil
 }
 
 // pyRequirement is the PEP 508 requirement pip and uv install: name, its

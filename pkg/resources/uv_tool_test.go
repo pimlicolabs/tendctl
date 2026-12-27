@@ -162,9 +162,12 @@ func TestParseUvReceipt(t *testing.T) {
     { name = "pycowsay", install-path = "/home/dev/.local/bin/pycowsay", from = "pycowsay" },
 ]
 `
+	from := func(keys string) string {
+		return "[tool]\nrequirements = [{ name = \"pycowsay\", " + keys + " }]\n" + entrypoints
+	}
 	for name, tc := range map[string]struct {
-		receipt           string
-		specifier, python string
+		receipt string
+		want    uvAsked
 	}{
 		"unpinned, a python request": {`[tool]
 requirements = [
@@ -172,42 +175,90 @@ requirements = [
     { name = "six", specifier = "==1.16.0" },
 ]
 python = "3.12"
-` + entrypoints, "", "3.12"},
+` + entrypoints, uvAsked{Python: "3.12"}},
 		"pinned": {`[tool]
 requirements = [{ name = "pycowsay", specifier = "==0.0.0.1" }]
 ` + entrypoints + `
 [tool.options]
 exclude-newer-package = {}
-`, "==0.0.0.1", ""},
-		"a range with extras, after a with": {`[tool]
+`, uvAsked{Specifier: "==0.0.0.1"}},
+		"a range with extras, after a with from git": {`[tool]
 requirements = [
-    { name = "six" },
+    { name = "six", git = "https://github.com/org/six" },
     { name = "pycowsay", extras = ["x"], specifier = ">=0.0.0.1,<1" },
 ]
 python = "cpython@3.12"
-` + entrypoints, ">=0.0.0.1,<1", "cpython@3.12"},
-		"a path": {`[tool]
-requirements = [{ name = "pycowsay", path = "/opt/w/pycowsay-0.0.0.2-py3-none-any.whl" }]
-` + entrypoints, "", ""},
-		"a marker": {`[tool]
-requirements = [{ name = "pycowsay", specifier = "==0.0.0.2", marker = "python_full_version >= '3.8'" }]
-` + entrypoints, "", ""},
-		"an index": {`[tool]
-requirements = [{ name = "pycowsay", specifier = "==0.0.0.2", index = "https://example.org/simple" }]
-` + entrypoints, "", ""},
+` + entrypoints, uvAsked{Specifier: ">=0.0.0.1,<1", Python: "cpython@3.12"}},
 		"requirements as strings": {`[tool]
 requirements = ["pycowsay==0.0.0.1"]
 python = "3.11"
-` + entrypoints, "", "3.11"},
-		"none": {"", "", ""},
+` + entrypoints, uvAsked{Python: "3.11"}},
+		"none": {},
+
+		"a wheel":     {from(`path = "/opt/w/pycowsay-0.0.0.2-py3-none-any.whl"`), uvAsked{Origin: "/opt/w/pycowsay-0.0.0.2-py3-none-any.whl"}},
+		"a directory": {from(`extras = ["x"], directory = "/srv/cow"`), uvAsked{Origin: "/srv/cow"}},
+		"editable":    {from(`editable = "/srv/cow"`), uvAsked{Origin: "/srv/cow"}},
+		"a URL":       {from(`url = "https://example.org/pycowsay-0.0.0.2-py3-none-any.whl"`), uvAsked{Origin: "https://example.org/pycowsay-0.0.0.2-py3-none-any.whl"}},
+		"git":         {from(`git = "https://github.com/org/cow"`), uvAsked{Origin: "git+https://github.com/org/cow"}},
+		"git, a revision and a directory": {from(`git = "ssh://git@github.com/org/cow?subdirectory=sub%2Fdir&rev=v2"`),
+			uvAsked{Origin: "git+ssh://git@github.com/org/cow@v2#subdirectory=sub/dir"}},
+
+		"--index": {from(`specifier = "==0.0.0.2"`) + `
+[tool.options]
+index = [{ url = "https://example.org/simple", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+`, uvAsked{Specifier: "==0.0.0.2", Indexes: []uvIndex{{"index", "https://example.org/simple"}}}},
+		"--index-url, --extra-index-url and --find-links": {from(`extras = []`) + `
+[tool.options]
+index-url = "https://a.example.org/simple"
+extra-index-url = ["https://b.example.org/simple"]
+no-index = false
+find-links = ["file:///srv/wheels"]
+prerelease = "allow"
+`, uvAsked{Indexes: []uvIndex{{"index", "https://a.example.org/simple"}, {"index", "https://b.example.org/simple"}, {"find-links", "file:///srv/wheels"}}}},
+		"an index of its own": {from(`specifier = "==0.0.0.2", index = "https://example.org/simple"`),
+			uvAsked{Specifier: "==0.0.0.2", Indexes: []uvIndex{{"index", "https://example.org/simple"}}}},
+
+		"a marker": {from(`specifier = "==0.0.0.2", marker = "python_full_version >= '3.8'"`),
+			uvAsked{Specifier: "==0.0.0.2", Options: []string{`the marker "python_full_version >= '3.8'"`}}},
+		"constraints, overrides and more": {`[tool]
+requirements = [{ name = "pycowsay" }]
+constraints = [{ name = "six", specifier = "==1.16.0" }]
+overrides = [{ name = "six", specifier = "==1.15.0" }]
+excludes = ["attrs"]
+build-constraint-dependencies = [{ name = "wheel", specifier = "==0.45.0" }]
+` + entrypoints, uvAsked{Options: []string{"constraints", "overrides", "excludes", "build constraints"}}},
 	} {
-		specifier, python, err := parseUvReceipt("pycowsay", []byte(tc.receipt))
-		if err != nil || specifier != tc.specifier || python != tc.python {
-			t.Errorf("%s: parseUvReceipt = %q, %q, %v; want %q, %q", name, specifier, python, err, tc.specifier, tc.python)
+		got, err := parseUvReceipt("pycowsay", []byte(tc.receipt))
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: parseUvReceipt = %+v, %v; want %+v", name, got, err, tc.want)
 		}
 	}
-	if _, _, err := parseUvReceipt("pycowsay", []byte("[tool\n")); err == nil {
+	if _, err := parseUvReceipt("pycowsay", []byte("[tool\n")); err == nil {
 		t.Error("a broken receipt parses")
+	}
+}
+
+// TestUvIndexKey: an index of a uv.toml in /etc/uv is the one that uv writes into
+// a receipt for it.
+func TestUvIndexKey(t *testing.T) {
+	for _, tc := range []struct{ config, receipt string }{
+		{"https://pypi.example.org/simple", "https://pypi.example.org/simple"},
+		{"https://pypi.example.org/simple/", "https://pypi.example.org/simple"},
+		{"https://pypi.example.org", "https://pypi.example.org/"},
+		{"https://PyPI.example.org:8443/simple", "https://pypi.example.org:8443/simple"},
+		{"https://alice:s3cret@pypi.example.org/simple", "https://pypi.example.org/simple"},
+		{"https://${USER}:${PASS}@pypi.example.org/simple", "https://pypi.example.org/simple"},
+		{"/srv/wheels", "file:///srv/wheels"},
+		{"../../srv/my wheels", "file:///srv/my%20wheels"},
+	} {
+		if config, receipt := uvIndexKey(tc.config, "/etc/uv"), uvIndexKey(tc.receipt, "/"); config != receipt {
+			t.Errorf("uvIndexKey(%q) = %q, of the receipt's %q", tc.config, config, receipt)
+		}
+	}
+	for _, other := range []string{"https://example.org/simple", "http://pypi.example.org/simple", "https://pypi.example.org/simple/a", "https://pypi.example.org:8443/simple"} {
+		if uvIndexKey(other, "/") == uvIndexKey("https://pypi.example.org/simple", "/") {
+			t.Errorf("%s is another index", other)
+		}
 	}
 }
 
@@ -456,6 +507,99 @@ exit 0
 	// The run knows uv's version already.
 	c.Keep(uvVersionKey(u.Username), func() (string, error) { return "0.14.0", nil })
 	return c, u.Username, home, argsLog, dir
+}
+
+// TestUvToolKeepsOrigin: an update and a trigger that would drop what a person
+// asked uv for fail before uv installs anything. A source says where the tool comes
+// from, and an index of the user's uv.toml is one that tend's installs use.
+func TestUvToolKeepsOrigin(t *testing.T) {
+	const (
+		listed = "pycowsay v0.0.0.2 [CPython 3.13.5]\n- pycowsay\n"
+		index  = "[tool]\nrequirements = [{ name = \"pycowsay\" }]\n[tool.options]\nindex = [{ url = \"https://pypi.example.org/simple/\", default = false }]\n"
+	)
+	from := func(keys string) string { return "[tool]\nrequirements = [{ name = \"pycowsay\", " + keys + " }]\n" }
+	elsewhere := func(origin string) string {
+		return "pycowsay was installed from " + origin + ", which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first"
+	}
+	const unused = "pycowsay was installed from the index https://pypi.example.org/simple/, which a reinstall by tend would not use: put it in HOME/.config/uv/uv.toml, or uninstall pycowsay first"
+	wheel := from(`path = "/srv/cow.whl"`)
+	for name, tc := range map[string]struct {
+		receipt string
+		list    string // listed when "", else what uv lists without its Python
+		config  string // the user's uv.toml
+		s, was  UvToolSpec
+		want    string // "" when it is installed
+	}{
+		"the index":          {receipt: from(`specifier = "==0.0.0.2"`)},
+		"no receipt":         {},
+		"git":                {receipt: from(`git = "https://github.com/org/cow?rev=v1"`), want: elsewhere("git+https://github.com/org/cow@v1")},
+		"a wheel":            {receipt: wheel, want: elsewhere("/srv/cow.whl")},
+		"a login":            {receipt: from(`url = "https://alice:s3cret@example.org/cow.whl?signature=s3cret"`), want: elsewhere("https://alice:****@example.org/cow.whl?****")},
+		"its Python is gone": {receipt: wheel, list: "No tools installed\n", want: elsewhere("/srv/cow.whl")},
+		"a source":           {receipt: wheel, s: UvToolSpec{Source: "/srv/cow.whl"}},
+		"another source":     {receipt: wheel, s: UvToolSpec{Source: "git+https://github.com/org/cow"}},
+		"the source it had":  {receipt: wheel, was: UvToolSpec{Source: "/srv/cow.whl"}},
+		"not the source it had": {receipt: from(`git = "https://github.com/org/cow"`), was: UvToolSpec{Source: "/srv/cow.whl"},
+			want: elsewhere("git+https://github.com/org/cow")},
+		"an index":                {receipt: index, want: unused},
+		"an index of uv.toml":     {receipt: index, config: "[[index]]\nurl = \"https://bob:s3cret@pypi.example.org/simple\"\n"},
+		"another index in it":     {receipt: index, config: "index-url = \"https://example.org/simple\"\n", want: unused},
+		"an index, and a source":  {receipt: index, s: UvToolSpec{Source: "/srv/cow.whl"}},
+		"constraints":             {receipt: "[tool]\nrequirements = [{ name = \"pycowsay\" }]\nconstraints = [{ name = \"six\" }]\noverrides = [{ name = \"attrs\" }]\n", want: "pycowsay was installed with constraints and overrides, which a reinstall by tend would drop: uninstall it first"},
+		"constraints and a wheel": {receipt: wheel + "constraints = [{ name = \"six\" }]\n", want: elsewhere("/srv/cow.whl")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, me, home, argsLog, dir := uvToolHost(t)
+			env := filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay")
+			config := filepath.Join(home, ".config", "uv")
+			for _, d := range []string{env, config} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.receipt != "" {
+				mustWrite(t, filepath.Join(env, uvReceipt), tc.receipt, 0o644)
+			}
+			if tc.config != "" {
+				mustWrite(t, filepath.Join(config, "uv.toml"), tc.config, 0o644)
+			}
+			if tc.list == "" {
+				tc.list = listed
+			} else {
+				if err := os.Mkdir(filepath.Join(env, "bin"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mustLink(t, "/nonexistent/python3.13", filepath.Join(env, "bin", "python"))
+			}
+			mustWrite(t, filepath.Join(dir, "list"), tc.list, 0o644)
+			tc.s.Name, tc.s.User = "pycowsay", me
+
+			did := func(what string, err error) {
+				t.Helper()
+				ran, _ := os.ReadFile(argsLog)
+				os.Remove(argsLog)
+				installed := strings.Contains(string(ran), " tool install ")
+				if tc.want == "" {
+					if err != nil || !installed {
+						t.Errorf("%s: %v; ran %s", what, err, ran)
+					}
+					return
+				}
+				if want := strings.ReplaceAll(tc.want, "HOME", home); err == nil || err.Error() != want {
+					t.Errorf("%s: err = %v, want %s", what, err, want)
+				}
+				if installed {
+					t.Errorf("%s: ran %s", what, ran)
+				}
+			}
+			c.Applied = &tc.was
+			did("update", UvTool.Update(c, &tc.s, nil, map[string]any{"with": []any{"six"}}))
+			c.Applied = nil
+			if tc.was.Source == "" {
+				did("trigger", UvTool.Trigger(c, &tc.s, ""))
+			}
+		})
+	}
 }
 
 func TestUvToolOnAFakeUv(t *testing.T) {

@@ -289,6 +289,14 @@ func pipxWheel(name, version, command string, requires ...string) (file string, 
 	return dist + "-py3-none-any.whl", buf.Bytes()
 }
 
+// wheel writes a wheel, as pipxWheel gives it, into dir for every user to read,
+// and returns its path.
+func (h *host) wheel(dir, file string, data []byte) string {
+	h.t.Helper()
+	h.sh("echo " + base64.StdEncoding.EncodeToString(data) + " | base64 -d > " + dir + "/" + file + " && chmod 644 " + dir + "/" + file)
+	return dir + "/" + file
+}
+
 // pipxWheels writes the test's wheels into /var/tmp/tend-pipx, as a
 // fixture: tend-pipx-test 1.0 and 2.0, whose command tend-pipx-test prints
 // its name and version; tend-pipx-meta 1.0, which has no command and

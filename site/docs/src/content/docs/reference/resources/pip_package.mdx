@@ -79,7 +79,7 @@ Extras to install with it, such as `["socks"]`: their dependencies are kept inst
 
 ### `source`
 
-Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as `"git+https://github.com/org/app@v1.2.0"`. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`.
+Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as `"git+https://github.com/org/app@v1.2.0"`. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`. Without it, `triggered_by` does not reinstall a package that was installed from a file, a URL or git by hand: the apply fails, as the index can have another package of that name.
 
 </Attribute>
 

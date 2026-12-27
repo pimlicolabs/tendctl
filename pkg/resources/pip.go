@@ -24,7 +24,7 @@ type PipPackageSpec struct {
 	Name      string   `hcl:"name" json:"name" doc:"Package name, such as \"requests\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
 	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\"; as with ==, \"1.0\" is also 1.0.0. Omit it to accept any version, so upgrades are not drift."`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras to install with it, such as [\"socks\"]: their dependencies are kept installed. Checking them needs pip 22.2 or later in the venv, or uv."`
-	Source    string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as \"git+https://github.com/org/app@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by."`
+	Source    string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as \"git+https://github.com/org/app@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by. Without it, triggered_by does not reinstall a package that was installed from a file, a URL or git by hand: the apply fails, as the index can have another package of that name."`
 	Installer string   `hcl:"installer,optional" json:"installer" doc:"\"pip\" runs the venv's own pip; \"uv\" runs uv pip, with the uv on the PATH of the venv's owner, for venvs without pip such as uv venv makes. Default \"pip\"."`
 }
 
@@ -705,7 +705,8 @@ func (v pipVenv) converge(c *resource.Ctx, s *PipPackageSpec, pip string) error 
 // rebuilt under the same version, native code after a library changed. A
 // package that is gone, as from a venv its python_venv rebuilt in this
 // apply, is installed with its dependencies, which went with it. Either
-// is built anew, not taken from the installer's cache.
+// is built anew, not taken from the installer's cache. One that a person installed
+// from elsewhere than the index stays, with an error (keepsOrigin).
 func (pipImpl) Trigger(c *resource.Ctx, s *PipPackageSpec) error {
 	v, err := needVenv(c, s)
 	if err != nil {
@@ -729,6 +730,9 @@ func (pipImpl) Trigger(c *resource.Ctx, s *PipPackageSpec) error {
 		current.Extras = s.Extras
 	}
 	s = st.keep(s, current)
+	if err := v.keepsOrigin(c, s); err != nil {
+		return err
+	}
 	if !pipEqual(st.observed(s), pipObserved{Version: s.Version, Extras: s.Extras}) {
 		// Not as the last apply left it: in a venv rebuilt in this apply,
 		// a package installed before it brought it in as a dependency.
@@ -741,6 +745,39 @@ func (pipImpl) Trigger(c *resource.Ctx, s *PipPackageSpec) error {
 		return err
 	}
 	return v.check(c, s)
+}
+
+// directURLScript prints the direct_url.json of the distribution whose PEP 503 name
+// is its argument, or nothing: the first on sys.path is the one Python imports. It
+// needs no importlib.metadata, which Python has from 3.8 on.
+const directURLScript = `import os, re, sys
+for site in filter(os.path.isdir, sys.path):
+    for d in os.listdir(site):
+        name, dash, rest = d.partition("-")
+        if rest.endswith(".dist-info") and re.sub("[-_.]+", "-", name).lower() == sys.argv[1]:
+            f = os.path.join(site, d, "direct_url.json")
+            if os.path.isfile(f):
+                sys.stdout.buffer.write(open(f, "rb").read())
+            sys.exit()
+`
+
+// keepsOrigin fails when a reinstall of s, whose package is installed, would take
+// one that came from a file, a URL or a repository from the index instead: s has no
+// source. It looks with the venv's Python, run as its owner. An index that the
+// installer was given is recorded nowhere.
+func (v pipVenv) keepsOrigin(c *resource.Ctx, s *PipPackageSpec) error {
+	if s.Source != "" {
+		return nil
+	}
+	out, err := c.Output(v.sc.command(v.python, []string{"-I", "-c", directURLScript, s.Name}))
+	if err != nil || out == "" {
+		return err
+	}
+	origin, err := parseDirectURL(out)
+	if err != nil {
+		return fmt.Errorf("%s in %s: %w", s.Name, v.path, err)
+	}
+	return otherOrigin(c, s.Name, origin)
 }
 
 // reinstallRequirement is what a trigger reinstalls: s's requirement, at
