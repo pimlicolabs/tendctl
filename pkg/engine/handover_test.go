@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -357,6 +359,77 @@ func TestHandedOverByAFailedApply(t *testing.T) {
 			w.apply("removed", "")
 			if there(w) {
 				t.Error("the file is left")
+			}
+		})
+	}
+}
+
+// TestLeftByAFailedApply: the record of a file that leaves the config stays after
+// a failed apply only for a resource that has yet to make the file its own. One
+// that edits the file or has it already leaves nothing pending, which would
+// delete the file later.
+func TestLeftByAFailedApply(t *testing.T) {
+	const (
+		file = "file \"f\" {\n path = \"DIR/a.unit\"\n content = \"v\"\n OWN}\n"
+		line = "file_line \"l\" {\n path = \"DIR/a.unit\"\n line = \"v\"\n}\n"
+	)
+	disk := func(typ, name, key, value, after string) string {
+		return typ + " \"" + name + "\" {\n key = \"" + key + "\"\n value = \"" + value + "\"\n depends_on = [" + after + "]\n}\n"
+	}
+	unit := func(value, after string) string { return disk("unit", "a", "a", value, after) }
+	other := func(value, after string) string { return disk("unit", "b", "a.b", value, after) }
+	note := func(fail, after string) string {
+		return "fake_note \"n\" {\n name = \"DIR/n\"\n fail = " + fail + "\n depends_on = [" + after + "]\n}\n"
+	}
+	const n = "fake_note.n"
+	for _, tc := range []struct {
+		name          string
+		before, after string // but for the note, which fails after the resource afterwards
+		noteAfter     string
+		kept          bool   // the record of what leaves
+		next          string // the config after that, whose apply leaves the file there
+	}{
+		{"to a line in it", file + line, line, "", false, ""},
+		{"to one that had its turn", file + unit("", ""), unit("v", ""), "unit.a", false, unit("", "")},
+		{"to one that had its turn, with other text", file + unit("", ""), unit("w", ""), "unit.a", false, unit("", "")},
+		{"to a line in it, and to a new one", file + line, line + unit("v", n), "", true, line + unit("v", "")},
+		{"to two, of which one had its turn", disk("pair", "p", "a", "v", "") + unit("", "") + other("", ""), unit("v", "") + other("v", n), "unit.a", true, unit("v", "") + other("v", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := watch(t)
+			for typ, ends := range map[string][]string{"unit": {".unit"}, "pair": {".unit", ".b.unit"}} {
+				w.e.Registry[typ] = resource.Define[kvSpec, kvObserved, placedData](typ, "", false, diskImpl{files: func(key string) (files []string) {
+					for _, end := range ends {
+						files = append(files, w.dir+"/"+key+end)
+					}
+					return files
+				}})
+			}
+			if strings.HasPrefix(tc.before, file) {
+				w.apply("the file", file) // the others find it there
+			}
+			w.apply("before", tc.before)
+			if _, err := w.e.Apply(context.Background(), w.graph(tc.after+note("true", tc.noteAfter)), nil); err == nil || !strings.HasPrefix(err.Error(), n+": ") {
+				t.Fatalf("got %v, want a failure of %s", err, n)
+			}
+			records := func() *state.State {
+				st, err := w.e.Store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st
+			}
+			if st := records(); (st.Resources["file.f"] != nil || st.Resources["pair.p"] != nil) != tc.kept {
+				t.Errorf("records %v", slices.Sorted(maps.Keys(st.Resources)))
+			}
+			w.apply("next", tc.next)
+			if _, err := os.Lstat(w.dir + "/a.unit"); err != nil {
+				t.Error(err)
+			}
+			for addr, rec := range records().Resources {
+				if rec.Type == "unit" && rec.Ownership != state.Owned {
+					t.Errorf("%s is %s", addr, rec.Ownership)
+				}
 			}
 		})
 	}

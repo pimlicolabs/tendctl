@@ -358,7 +358,8 @@ systemd_service "s" {
 // A unit file goes from a file resource to unit_file, and the apply fails in
 // between: tend still knows that it made the file. Whether the service was in the
 // config before or not, and also when it is the service that does not start, it
-// becomes tend's own once an apply works, and goes without a decision.
+// becomes tend's own once an apply works, and goes without a decision. When the
+// apply fails after the service, the file is the service's already.
 func TestSystemdUnitFileFromAFileAfterAFailure(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const path = "/etc/systemd/system/tend-between.service"
@@ -387,23 +388,27 @@ systemd_service "s" {
   depends_on = [exec.reload]
 }
 `
-		// moved has the text in the service, after a command that fails until
-		// the file ready is there.
-		moved := func(start string) string {
+		// prepare fails until the file ready is there.
+		prepare := func(after string) string {
 			return `
 exec "prepare" {
   command      = "test -e ` + dir + `/ready"
   unless       = "test -e ` + dir + `/ready"
   irreversible = true
-}
-
-systemd_service "s" {
-  name       = "tend-between"
-  unit_file  = ` + unit(start) + `
-  depends_on = [exec.prepare]
+  depends_on   = [` + after + `]
 }
 `
 		}
+		withText := func(start, after string) string {
+			return `
+systemd_service "s" {
+  name       = "tend-between"
+  unit_file  = ` + unit(start) + `
+  depends_on = [` + after + `]
+}
+`
+		}
+		moved := func(start string) string { return prepare("") + withText(start, "exec.prepare") }
 		for _, tc := range []struct {
 			name, before, start string
 			broken              string // what the service has first, which does not start
@@ -446,6 +451,13 @@ systemd_service "s" {
 		h.fails(h.graph(moved(other)), "exec.prepare")
 		if got := summary(h.apply(h.graph(file + service))); got != "exec.reload:create" {
 			t.Fatalf("the old config: %s", got)
+		}
+
+		// A failure after the service leaves no removal of the file pending, which
+		// would delete it once the service no longer has the text.
+		h.fails(h.graph(withText(other, "")+prepare("systemd_service.s")), "exec.prepare")
+		if got := summary(h.apply(h.graph(`systemd_service "s" { name = "tend-between" }`))); got != "" || !h.exists(path) || sleeping(h, "tend-between") != "10002" {
+			t.Fatalf("without the text: %s, sleeps for %q", got, sleeping(h, "tend-between"))
 		}
 	})
 }

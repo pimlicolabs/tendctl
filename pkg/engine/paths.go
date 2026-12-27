@@ -333,32 +333,41 @@ func (e *Engine) fileRecords(c *resource.Ctx, st *state.State) map[string][]*sta
 	return held
 }
 
-// madeFilesOf reports whether tend made the files that the item writes whole:
-// made says so of each that is on the host, and one is. No other resource in
-// the config writes them (checkFiles), so none that made them goes on with
-// them. A path through a link that the apply changes leads to another file
-// after it, and a file that hides another (resource.FileHider) is not all there
-// was of the resource.
-func madeFilesOf(c *resource.Ctx, it *item, links *planLinks, made func(file string) bool) bool {
+// madeFilesOf returns the files that the item writes whole and that are on the
+// host, by the record through which tend made each, or nil unless it made them
+// all: made gives the records of a file, or none. No other resource in the
+// config writes them (checkFiles), so none that made them goes on with them. A
+// path through a link that the apply changes leads to another file after it,
+// and a file that hides another (resource.FileHider) is not all there was of the
+// resource.
+func madeFilesOf(c *resource.Ctx, it *item, links *planLinks, made func(file string) []*state.Record) map[*state.Record][]string {
 	files, err := it.typ.OwnedFiles(c, it.spec)
 	if err != nil {
-		return false
+		return nil
 	}
-	found := false
+	found := map[*state.Record][]string{}
 	for _, p := range files {
 		if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if links.change(p, false) || !made(resource.RealEntry(p)) {
-			return false
+		if links.change(p, false) {
+			return nil
 		}
-		found = true
+		recs := made(resource.RealEntry(p))
+		if len(recs) == 0 {
+			return nil
+		}
+		for _, rec := range recs {
+			found[rec] = append(found[rec], p)
+		}
 	}
-	if !found {
-		return false
+	if len(found) == 0 {
+		return nil
 	}
-	hides, err := it.typ.HidesFile(c, it.spec)
-	return err == nil && !hides
+	if hides, err := it.typ.HidesFile(c, it.spec); err != nil || hides {
+		return nil
+	}
+	return found
 }
 
 // madeFile reports whether tend made, through rec, the file that rec holds: it

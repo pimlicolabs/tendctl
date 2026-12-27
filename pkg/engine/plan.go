@@ -238,6 +238,9 @@ type item struct {
 	// could not look for (resource.Ctx.Unseen) is adopted, and a resource that
 	// is made again stays what it was.
 	found state.Ownership
+	// takes holds the files that tend made through other records and that the
+	// item makes its own (madeFilesOf).
+	takes map[*state.Record][]string
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, at an address that left the config or now has
 	// another identity.
@@ -317,7 +320,9 @@ type planned struct {
 	// leaving stands for the records that no item goes on with, of types with a
 	// trigger action.
 	leaving []*item
-	kept    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	// kept holds records that are deleted, but stay in the state until the apply
+	// ends (resource.Ctx.Left), or until an item has its turn (awaited).
+	kept []*state.Record
 	// forgotten holds the paths of what the plan forgets, or an apply that
 	// failed later did (state.State.Forgotten), by all their names: no removal
 	// takes them along.
@@ -579,11 +584,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	fileRecords := sync.OnceValue(func() map[string][]*state.Record { return e.fileRecords(c, st) })
-	// made reports whether tend made file, and does not forget it now: each
-	// record of it says so.
-	made := func(file string) bool {
+	// made returns the records of file when tend made it, and does not forget it
+	// now: each of them says so.
+	made := func(file string) []*state.Record {
 		recs := fileRecords()[file]
-		return len(recs) > 0 && !slices.ContainsFunc(recs, func(rec *state.Record) bool { return forgets(rec) || !e.madeFile(c, rec) })
+		if slices.ContainsFunc(recs, func(rec *state.Record) bool { return forgets(rec) || !e.madeFile(c, rec) }) {
+			return nil
+		}
+		return recs
 	}
 
 	if c.Reveal {
@@ -638,9 +646,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
 		imports := it.exists && !it.setting && it.imp != nil
 		wasSetting := it.continues() && e.isSetting(c, it.rec)
-		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, made)
+		if adopts && (!it.continues() || wasSetting) {
+			it.takes = madeFilesOf(c, it, links, made)
+		}
 		it.ownership, it.found = state.Owned, state.Owned
-		if adopts && !imports && !takesOver {
+		if adopts && !imports && it.takes == nil {
 			it.ownership = state.Adopted
 		}
 		if unseen && !it.setting && !it.typ.NeedsImport() && it.imp == nil {
