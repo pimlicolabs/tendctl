@@ -599,6 +599,66 @@ locale "enabled" {
 	})
 }
 
+// debconf's "All locales" makes /etc/locale.gen a link to the package's own
+// list, and removing the package takes the list and leaves the link. What the
+// list enables comes back with the package, so the apply that installs that
+// adopts the locale, which its plan cannot see. The whole list takes many
+// minutes to compile: dpkg leaves it out here, and the config writes a short one.
+func TestLocaleAllLocalesWithoutLocales(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("removes the locales package: containers only")
+		}
+		remove := func() {
+			t.Helper()
+			h.sh(aptWait + "w apt-get remove -y -q locales >/dev/null; rm -f /usr/share/i18n/SUPPORTED; mkdir -p /usr/share/i18n")
+			if h.root("test -L /etc/locale.gen").Run() != nil || h.exists("/etc/locale.gen") || h.exists("/usr/sbin/locale-gen") || localeOn(h, "de_CH.utf8") {
+				t.Fatalf("want /etc/locale.gen a dangling link, locale-gen and de_CH.UTF-8 gone: %s",
+					h.sh("ls -l /etc/locale.gen /usr/sbin/locale-gen 2>&1 || true; locale -a"))
+			}
+		}
+		h.install("locales")
+		h.sh("echo path-exclude=/usr/share/i18n/SUPPORTED > /etc/dpkg/dpkg.cfg.d/tend-locales && ln -sf /usr/share/i18n/SUPPORTED /etc/locale.gen && rm /usr/share/i18n/SUPPORTED")
+		if err := localePlanErr(h, h.graph(`locale "all" { name = "de_CH.UTF-8" }`)); !strings.Contains(err.Error(), "/etc/locale.gen is a symlink to a missing file") {
+			t.Fatalf("with the package: %v", err)
+		}
+		remove()
+
+		packages := `
+file "list" {
+  path    = "/usr/share/i18n/SUPPORTED"
+  content = "de_CH.UTF-8 UTF-8\n"
+}
+apt_package "locales" {
+  name       = "locales"
+  depends_on = [file.list]
+}`
+		cfg := h.graph(packages + `
+locale "all" {
+  name       = "de_CH.UTF-8"
+  depends_on = [apt_package.locales]
+}`)
+		const creates = "file.list:create apt_package.locales:create locale.all:create"
+		if got := summary(h.apply(cfg)); got != creates {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink /etc/locale.gen"); got != "/usr/share/i18n/SUPPORTED\n" || !localeOn(h, "de_CH.utf8") {
+			t.Fatalf("/etc/locale.gen links to %q: %s", got, h.sh("locale -a"))
+		}
+		h.undecided(h.graph(packages), "locale.all")
+
+		// The package removed by hand: the plan makes all of it again, and
+		// deleting the locale finds nothing that is compiled.
+		remove()
+		if got := summary(h.plan(cfg)); got != creates {
+			t.Fatalf("without the package: %s", got)
+		}
+		if got := summary(h.apply(h.graph(removed("locale.all", "delete")))); got != "locale.all:delete apt_package.locales:delete file.list:delete" {
+			t.Fatalf("got %s", got)
+		}
+	})
+}
+
 // localeLangFile is the file a host's default locale is in.
 func localeLangFile(h *host) string {
 	if h.family == "debian" {
