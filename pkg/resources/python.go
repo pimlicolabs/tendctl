@@ -158,10 +158,16 @@ func vcsOrigin(vcs, repo, rev, subdirectory string) string {
 	if rev != "" {
 		origin += "@" + rev
 	}
-	if subdirectory != "" {
-		origin += "#subdirectory=" + subdirectory
+	return inSubdirectory(origin, subdirectory)
+}
+
+// inSubdirectory is the URL that installs from subdirectory, optional, of what is
+// at u, an archive or a repository.
+func inSubdirectory(u, subdirectory string) string {
+	if subdirectory == "" {
+		return u
 	}
-	return origin
+	return u + "#subdirectory=" + subdirectory
 }
 
 // parseDirectURL reads a direct_url.json (PEP 610), which an installer writes for a
@@ -190,7 +196,7 @@ func parseDirectURL(content string) (origin string, err error) {
 	if u, err := url.Parse(direct.URL); err == nil && u.Scheme == "file" {
 		return u.Path, nil
 	}
-	return direct.URL, nil
+	return inSubdirectory(direct.URL, direct.Subdirectory), nil
 }
 
 // pyRequirement is the PEP 508 requirement pip and uv install: name, its

@@ -636,7 +636,9 @@ uv_tool "cowsay" {
 		h.apply(cfg(source, "2"))
 		theirs("repaired from source")
 
-		// A config that drops its source for a version asks for the index's.
+		// A config that drops its source for a version asks for the index's, also
+		// when uv recorded it in another form.
+		h.apply(cfg(`source = "file://`+wheel+`#egg=pycowsay"`, "2"))
 		if got := summary(h.apply(cfg(`version = "0.0.0.1"`, "2"))); got != "uv_tool.cowsay:update" {
 			t.Fatalf("got %s", got)
 		}
@@ -675,60 +677,130 @@ uv_tool "cowsay" {
 	})
 }
 
+// uvIndexConfig is a uv.toml with the index that uvToolByIndex names.
+const uvIndexConfig = `[[index]]\nurl = "https://pypi.org/simple"\n`
+
+// uvToolByIndex installs pycowsay 0.0.0.1 as a person does who names an index to uv.
+func uvToolByIndex(h *host) {
+	h.t.Helper()
+	uvToolBy(h, "tool install --reinstall --index https://pypi.org/simple/ pycowsay==0.0.0.1")
+	if got := uvToolIndexes(h); !strings.Contains(got, `url = "https://pypi.org/simple/"`) {
+		h.t.Fatalf("fixture receipt: %s", got)
+	}
+}
+
+// uvToolIndexes is the line of the user's receipt of pycowsay that names indexes.
+func uvToolIndexes(h *host) string {
+	h.t.Helper()
+	return h.sh("grep '^index = ' " + h.home("tend-tester") + "/.local/share/uv/tools/pycowsay/uv-receipt.toml || true")
+}
+
+// uvToolIndexed is a config of pycowsay at version, which marker's content triggers.
+func uvToolIndexed(h *host, version, marker string) *graph.Graph {
+	h.t.Helper()
+	return uvGraph(h, uvToolUv, `
+file "marker" {
+  path    = "`+h.home("tend-tester")+`/marker"
+  content = "`+marker+`"
+}
+uv_tool "cowsay" {
+  user         = "tend-tester"
+  name         = "pycowsay"
+  version      = "`+version+`"
+  triggered_by = [file.marker]
+  depends_on   = [symlink.uv]
+}`)
+}
+
+// uvToolIndexRefused applies pycowsay 0.0.0.2 over uvToolByIndex's, which fails and
+// changes nothing.
+func uvToolIndexRefused(h *host) {
+	h.t.Helper()
+	want := "pycowsay was installed from the index https://pypi.org/simple/, which a reinstall by tend would not use: put it in " + h.home("tend-tester") + "/.config/uv/uv.toml, or uninstall pycowsay first"
+	before := uvToolIndexes(h)
+	if err := uvToolApplyErr(h, uvToolIndexed(h, "0.0.0.2", "1")); err == nil || !strings.Contains(err.Error(), want) {
+		h.t.Errorf("err = %v, want %s", err, want)
+	}
+	uvToolIs(h, "0.0.0.1")
+	if after := uvToolIndexes(h); after != before {
+		h.t.Fatalf("uv's receipt names %s, and named %s", after, before)
+	}
+}
+
+// uvToolIs fails the test unless pycowsay is there at version.
+func uvToolIs(h *host, version string) {
+	h.t.Helper()
+	if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v"+version+" ") {
+		h.t.Fatalf("uv tool list: %q, want %s", got, version)
+	}
+}
+
 // TestUvToolAdoptedIndex: a tool from an index that a person named to uv is not
-// taken from another one. uv's receipt has the indexes of uv.toml too: those tend's
-// installs find as well, and what came from there is changed as ever.
+// taken from another one, until the user's uv.toml has it, where tend's installs
+// find it too.
 func TestUvToolAdoptedIndex(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		uvToolHost(h)
-		home := h.home("tend-tester")
-		receipt := home + "/.local/share/uv/tools/pycowsay/uv-receipt.toml"
 		// The user's own tool: removing the user takes it.
-		uvToolBy(h, "tool install --index https://pypi.org/simple/ pycowsay==0.0.0.1")
-		before := h.sh("cat " + receipt)
-		if !strings.Contains(before, `url = "https://pypi.org/simple/"`) {
-			t.Fatalf("fixture receipt: %s", before)
+		uvToolByIndex(h)
+		uvToolIndexRefused(h)
+		h.as("tend-tester", "mkdir -p ~/.config/uv && printf '"+uvIndexConfig+"' > ~/.config/uv/uv.toml")
+		h.apply(uvToolIndexed(h, "0.0.0.2", "1"))
+		uvToolIs(h, "0.0.0.2")
+	})
+}
+
+// TestUvToolAdoptedSystemIndex: an index of the uv.toml for every user counts too,
+// from the one of two files that uv reads.
+func TestUvToolAdoptedSystemIndex(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		uvToolByIndex(h)
+		h.fixture("mkdir -p /etc/uv /etc/xdg/uv && printf '"+uvIndexConfig+"' > /etc/uv/uv.toml && touch /etc/xdg/uv/uv.toml", "rm -rf /etc/uv /etc/xdg/uv")
+		uvToolIndexRefused(h)
+		h.sh("rm /etc/xdg/uv/uv.toml")
+		h.apply(uvToolIndexed(h, "0.0.0.2", "1"))
+		uvToolIs(h, "0.0.0.2")
+		if got := uvToolIndexes(h); !strings.Contains(got, `url = "https://pypi.org/simple"`) {
+			t.Fatalf("uv did not read /etc/uv/uv.toml: %s", got)
 		}
-		cfg := func(version string) *graph.Graph {
-			return uvGraph(h, uvToolUv, `
-uv_tool "cowsay" {
-  user       = "tend-tester"
-  name       = "pycowsay"
-  version    = "`+version+`"
-  depends_on = [symlink.uv]
-}`)
+	})
+}
+
+// TestUvToolMovedIndex: uv writes the index of uv.toml into the receipt of what tend
+// installs. A host that drops that index still gets each change of its tools; what a
+// person installed from it since is refused.
+func TestUvToolMovedIndex(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		uvToolHost(h)
+		mirrored := func(what string) {
+			t.Helper()
+			if got := uvToolIndexes(h); !strings.Contains(got, `url = "https://pypi.org/simple"`) {
+				t.Fatalf("%s: the receipt does not name the index of uv.toml: %s", what, got)
+			}
 		}
-		want := "pycowsay was installed from the index https://pypi.org/simple/, which a reinstall by tend would not use: put it in " + home + "/.config/uv/uv.toml, or uninstall pycowsay first"
-		if err := uvToolApplyErr(h, cfg("0.0.0.2")); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("err = %v, want %s", err, want)
+		h.as("tend-tester", "mkdir -p ~/.config/uv && printf '"+uvIndexConfig+"' > ~/.config/uv/uv.toml")
+		h.apply(uvToolIndexed(h, "0.0.0.1", "1"))
+		mirrored("created")
+
+		h.as("tend-tester", "mv .config/uv/uv.toml uv.toml")
+		if got := summary(h.apply(uvToolIndexed(h, "0.0.0.1", "2"))); got != "file.marker:update uv_tool.cowsay:trigger" {
+			t.Fatalf("got %s", got)
 		}
-		if after := h.sh("cat " + receipt); after != before {
-			t.Fatalf("uv's receipt is\n%s\nand was\n%s", after, before)
+		if got := uvToolIndexes(h); got != "" {
+			t.Fatalf("reinstalled without uv.toml, and the receipt names %s", got)
 		}
 
-		is := func(version string) {
-			t.Helper()
-			if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v"+version+" ") {
-				t.Fatalf("uv tool list: %q, want %s", got, version)
-			}
-			if got := h.sh("cat " + receipt); !strings.Contains(got, `url = "https://pypi.org/simple`) {
-				t.Fatalf("the receipt does not name the index of uv.toml: %s", got)
-			}
-		}
-		config := `[[index]]\nurl = "https://pypi.org/simple"\n`
-		h.as("tend-tester", "mkdir -p ~/.config/uv && printf '"+config+"' > ~/.config/uv/uv.toml")
-		h.apply(cfg("0.0.0.2"))
-		is("0.0.0.2")
-		h.apply(cfg("0.0.0.1"))
-		is("0.0.0.1")
-		if h.mac || h.exists("/etc/uv/uv.toml") {
-			return
-		}
-		// The file for every user counts too.
-		h.as("tend-tester", "rm ~/.config/uv/uv.toml")
-		h.fixture("mkdir -p /etc/uv && printf '"+config+"' > /etc/uv/uv.toml", "rm -f /etc/uv/uv.toml")
-		h.apply(cfg("0.0.0.2"))
-		is("0.0.0.2")
+		h.as("tend-tester", "mv uv.toml .config/uv/uv.toml")
+		h.apply(uvToolIndexed(h, "0.0.0.1", "3"))
+		mirrored("triggered")
+		h.as("tend-tester", "rm .config/uv/uv.toml")
+		h.apply(uvToolIndexed(h, "0.0.0.2", "3"))
+		uvToolIs(h, "0.0.0.2")
+
+		h.apply(uvToolIndexed(h, "0.0.0.1", "1"))
+		uvToolByIndex(h)
+		uvToolIndexRefused(h)
 	})
 }
 

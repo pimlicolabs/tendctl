@@ -469,6 +469,7 @@ func TestParseDirectURL(t *testing.T) {
 		`{"dir_info": {}, "url": "file:///srv/x"}`:                                                                                                      "/srv/x",
 		`{"url":"file:///srv/x","dir_info":{"editable":true}}`:                                                                                          "/srv/x",
 		`{"archive_info": {}, "url": "https://example.org/x-1.0-py3-none-any.whl"}`:                                                                     "https://example.org/x-1.0-py3-none-any.whl",
+		`{"url":"https://example.org/x.tar.gz","archive_info":{},"subdirectory":"sub/dir"}`:                                                             "https://example.org/x.tar.gz#subdirectory=sub/dir",
 		`{"url": "https://github.com/org/x", "vcs_info": {"commit_id": "987c", "vcs": "git"}}`:                                                          "git+https://github.com/org/x",
 		`{"url":"file:///srv/x","vcs_info":{"vcs":"git","commit_id":"ca1b","requested_revision":"v1"}}`:                                                 "git+file:///srv/x@v1",
 		`{"subdirectory": "sub/dir", "url": "ssh://git@github.com/org/x", "vcs_info": {"commit_id": "987c", "requested_revision": "v2", "vcs": "git"}}`: "git+ssh://git@github.com/org/x@v2#subdirectory=sub/dir",

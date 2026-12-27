@@ -1,6 +1,8 @@
 package resources
 
 import (
+	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -339,14 +341,15 @@ func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok
 // keepsUvOrigin fails when an install of s would drop what a person asked uv for,
 // by the receipt: a file, a URL or a git repository, which the package of that name
 // on the index would replace; an index; constraints. A source in s says where the
-// tool is to come from. An index of the owner's configuration is one that tend's
-// installs use too. A config that drops its source asks for the index's.
+// tool is to come from, and a config that drops its source asks for the index's. An
+// index of the owner's configuration is one that tend's installs use too, and one
+// that was there when tend last installed the tool (saveUvIndexes) is no person's.
 func keepsUvOrigin(c *resource.Ctx, sc scope, s *UvToolSpec, asked uvAsked) error {
 	if s.Source != "" {
 		return nil
 	}
 	was, _ := c.Applied.(*UvToolSpec)
-	if asked.Origin != "" && (was == nil || was.Source != asked.Origin) {
+	if asked.Origin != "" && (was == nil || uvSourceOrigin(was.Source) != asked.Origin) {
 		return otherOrigin(c, s.Name, asked.Origin)
 	}
 	if len(asked.Indexes) > 0 {
@@ -354,8 +357,12 @@ func keepsUvOrigin(c *resource.Ctx, sc scope, s *UvToolSpec, asked uvAsked) erro
 		if err != nil {
 			return err
 		}
+		before, err := readUvIndexes(c, s)
+		if err != nil {
+			return err
+		}
 		for _, x := range asked.Indexes {
-			if !config[uvIndexKey(x.URL, "/")] {
+			if key := uvIndexKey(x.URL, "/"); !slices.Contains(config, key) && !slices.Contains(before, key) {
 				return fmt.Errorf("%s was installed from the %s %s, which a reinstall by tend would not use: put it in %s, or uninstall %s first",
 					s.Name, x.Kind, withoutLogin(c, x.URL, redactSource), own, s.Name)
 			}
@@ -367,56 +374,155 @@ func keepsUvOrigin(c *resource.Ctx, sc scope, s *UvToolSpec, asked uvAsked) erro
 	return nil
 }
 
-// uvConfigIndexes are the indexes, as uvIndexKey gives them, of the
-// configuration that uv tool reads when sc's owner runs it: their own file, whose
-// path is own, and that for every user.
-func uvConfigIndexes(c *resource.Ctx, sc scope) (indexes map[string]bool, own string, err error) {
+// uvIndexesPath is where tend keeps the indexes, as uvIndexKey gives them, that the
+// receipt of the tool s had when tend last installed it. tend names none to uv, so
+// they were the configuration's, which can have others since; in the receipt they
+// look like those that a person named. It is a file of its own rather than the
+// resource's data in state, which Update cannot change.
+func uvIndexesPath(c *resource.Ctx, s *UvToolSpec) string {
+	return filepath.Join(c.DataDir, "uv_tool-"+sha256Hex([]byte(uvToolImpl{}.ID(s)))[:16]+".json")
+}
+
+// readUvIndexes reads what saveUvIndexes saved for s: none when there is nothing.
+func readUvIndexes(c *resource.Ctx, s *UvToolSpec) ([]string, error) {
+	path := uvIndexesPath(c, s)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var indexes []string
+	if err := json.Unmarshal(raw, &indexes); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return indexes, nil
+}
+
+// saveUvIndexes saves indexes for s, readable by root alone; none removes the file.
+func saveUvIndexes(c *resource.Ctx, s *UvToolSpec, indexes []uvIndex) error {
+	path := uvIndexesPath(c, s)
+	if len(indexes) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	var keys []string
+	for _, x := range indexes {
+		keys = append(keys, uvIndexKey(x.URL, "/"))
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
+		return err
+	}
+	self := meta{Mode: "0600", Owner: userName(uint32(os.Getuid())), Group: groupName(uint32(os.Getgid()))}
+	return writeFile(path, raw, self, nil, "")
+}
+
+// uvConfigIndexes are the indexes, as uvIndexKey gives them, that uv tool finds
+// packages in by its configuration when sc's owner runs it: their own file, whose
+// path is own, over the first there is for every user.
+func uvConfigIndexes(c *resource.Ctx, sc scope) (indexes []string, own string, err error) {
 	own = filepath.Join(sc.Owner.Home, ".config", "uv", "uv.toml")
-	indexes = map[string]bool{}
-	for _, path := range []string{own, "/etc/xdg/uv/uv.toml", "/etc/uv/uv.toml"} {
-		content, exists, err := sc.readFile(c, path)
+	options, _, err := readUvConfig(c, sc, own)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, path := range []string{"/etc/xdg/uv/uv.toml", "/etc/uv/uv.toml"} {
+		system, exists, err := readUvConfig(c, sc, path)
 		if err != nil {
 			return nil, "", err
 		}
-		if !exists {
-			continue
-		}
-		var config uvIndexOptions
-		if _, err := toml.Decode(string(content), &config); err != nil {
-			return nil, "", fmt.Errorf("%s: %w", path, err)
-		}
-		for _, x := range config.list() {
-			indexes[uvIndexKey(x.URL, filepath.Dir(path))] = true
+		if exists {
+			options = options.over(system)
+			break
 		}
 	}
+	for _, x := range options.used() {
+		indexes = append(indexes, x.URL)
+	}
 	return indexes, own, nil
+}
+
+// readUvConfig reads the uv.toml at path as sc's owner, with its indexes as
+// uvIndexKey gives them.
+func readUvConfig(c *resource.Ctx, sc scope, path string) (o uvIndexOptions, exists bool, err error) {
+	content, exists, err := sc.readFile(c, path)
+	if err != nil || !exists {
+		return uvIndexOptions{}, false, err
+	}
+	if _, err := toml.Decode(string(content), &o); err != nil {
+		return uvIndexOptions{}, false, fmt.Errorf("%s: %w", path, err)
+	}
+	dir := filepath.Dir(path)
+	for i, x := range o.Index {
+		o.Index[i].URL = uvIndexKey(x.URL, dir)
+	}
+	if o.IndexURL != "" {
+		o.IndexURL = uvIndexKey(o.IndexURL, dir)
+	}
+	for _, list := range [][]string{o.ExtraIndexURL, o.FindLinks} {
+		for i, u := range list {
+			list[i] = uvIndexKey(u, dir)
+		}
+	}
+	return o, true, nil
 }
 
 // uvIndexOptions are the options that say where uv finds packages, as a uv.toml
 // and a receipt have them. uv writes those of a uv.toml into the receipt too.
 type uvIndexOptions struct {
 	Index []struct {
-		URL string `toml:"url"`
+		Name     string `toml:"name"`
+		URL      string `toml:"url"`
+		Default  bool   `toml:"default"`
+		Explicit bool   `toml:"explicit"`
 	} `toml:"index"`
 	IndexURL      string   `toml:"index-url"`
 	ExtraIndexURL []string `toml:"extra-index-url"`
 	FindLinks     []string `toml:"find-links"`
 }
 
+// over is what uv makes of o, a user's options, and those for every user: both
+// lists, and the user's index-url if there is one.
+func (o uvIndexOptions) over(system uvIndexOptions) uvIndexOptions {
+	o.Index = slices.Concat(o.Index, system.Index)
+	o.IndexURL = cmp.Or(o.IndexURL, system.IndexURL)
+	o.ExtraIndexURL = slices.Concat(o.ExtraIndexURL, system.ExtraIndexURL)
+	o.FindLinks = slices.Concat(o.FindLinks, system.FindLinks)
+	return o
+}
+
 // uvIndex is a place where uv finds packages: an "index", or the "find-links" of a
 // directory or page.
 type uvIndex struct{ Kind, URL string }
 
-func (o uvIndexOptions) list() []uvIndex {
+// used are the places of o where uv looks for a tool. It takes the first index of a
+// name, and the first default, which index-url is too. An explicit one is only for
+// the packages that a project takes from it.
+func (o uvIndexOptions) used() []uvIndex {
 	var l []uvIndex
+	names, hasDefault := map[string]bool{}, false
 	for _, x := range o.Index {
-		l = append(l, uvIndex{"index", x.URL})
-	}
-	if o.IndexURL != "" {
-		l = append(l, uvIndex{"index", o.IndexURL})
+		if x.Name != "" && names[x.Name] {
+			continue
+		}
+		names[x.Name] = true
+		if !x.Explicit && !(x.Default && hasDefault) {
+			l = append(l, uvIndex{"index", x.URL})
+		}
+		hasDefault = hasDefault || x.Default
 	}
 	for _, u := range o.ExtraIndexURL {
 		l = append(l, uvIndex{"index", u})
+	}
+	if o.IndexURL != "" && !hasDefault {
+		l = append(l, uvIndex{"index", o.IndexURL})
 	}
 	for _, u := range o.FindLinks {
 		l = append(l, uvIndex{"find-links", u})
@@ -453,7 +559,7 @@ type uvAsked struct {
 	// Origin is where the tool came from when not from an index, as source takes
 	// it: a path, or a URL.
 	Origin string
-	// Indexes are those uv was given, by options, variables or a uv.toml.
+	// Indexes are those uv looked in, by options, variables or a uv.toml.
 	Indexes []uvIndex
 	// Options are what else an install drops that does not name it, such as
 	// "constraints".
@@ -522,7 +628,7 @@ func parseUvReceipt(name string, content []byte) (uvAsked, error) {
 		return uvAsked{}, err
 	}
 	tool := receipt.Tool
-	asked := uvAsked{Python: tool.Python, Indexes: tool.Options.list()}
+	asked := uvAsked{Python: tool.Python, Indexes: tool.Options.used()}
 	for _, r := range tool.Requirements {
 		req, ok := r.(map[string]any)
 		if !ok || req["name"] != name {
@@ -531,13 +637,16 @@ func parseUvReceipt(name string, content []byte) (uvAsked, error) {
 		for _, key := range slices.Sorted(maps.Keys(req)) {
 			value, _ := req[key].(string)
 			switch key {
-			case "name", "extras":
+			case "name", "extras", "subdirectory": // the last is of a URL
 			case "specifier":
 				asked.Specifier = value
 			case "git":
 				asked.Origin = uvGitOrigin(value)
-			case "path", "directory", "editable", "url":
+			case "path", "directory", "editable":
 				asked.Origin = value
+			case "url":
+				subdirectory, _ := req["subdirectory"].(string)
+				asked.Origin = inSubdirectory(value, subdirectory)
 			case "index":
 				asked.Indexes = append(asked.Indexes, uvIndex{"index", value})
 			default:
@@ -568,6 +677,28 @@ func uvGitOrigin(git string) string {
 	q := u.Query()
 	u.RawQuery, u.Fragment = "", ""
 	return vcsOrigin("git", u.String(), q.Get("rev"), q.Get("subdirectory"))
+}
+
+// uvSourceOrigin is source as uvAsked.Origin has it once uv has installed that: uv
+// records a file: URL as its path, a host in lower case, and of a URL's fragment,
+// which can be a hash, only the subdirectory.
+func uvSourceOrigin(source string) string {
+	u, err := url.Parse(source)
+	if err != nil || strings.HasPrefix(source, "/") {
+		return source
+	}
+	if u.Scheme == "file" {
+		return filepath.Clean(u.Path)
+	}
+	var subdirectory string
+	for part := range strings.SplitSeq(u.EscapedFragment(), "&") {
+		if dir, ok := strings.CutPrefix(part, "subdirectory="); ok {
+			subdirectory = dir
+		}
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment, u.RawFragment = "", ""
+	return inSubdirectory(u.String(), subdirectory)
 }
 
 // uvMinVersion is the oldest uv uv_tool works with: uv tool list's
@@ -737,9 +868,17 @@ func uvSpecInstall(s *UvToolSpec, current uvToolObserved, t uvListed, listed boo
 	return in, keep
 }
 
-// uvSourceVersion checks, when s installs a source and sets version, that
+// uvInstalled follows an install of s. It saves the indexes that uv's receipt has
+// now (saveUvIndexes), and checks, when s installs a source and sets version, that
 // the source held that version.
-func uvSourceVersion(c *resource.Ctx, sc scope, s *UvToolSpec) error {
+func uvInstalled(c *resource.Ctx, sc scope, s *UvToolSpec) error {
+	asked, err := readUvReceipt(sc, s.Name)
+	if err != nil {
+		return err
+	}
+	if err := saveUvIndexes(c, s, asked.Indexes); err != nil {
+		return err
+	}
 	if s.Source == "" || s.Version == "" {
 		return nil
 	}
@@ -778,8 +917,8 @@ func (impl uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolOb
 	if err := uvToolInstall(c, sc, in, ""); err != nil {
 		return struct{}{}, err
 	}
-	if err := uvSourceVersion(c, sc, s); err != nil {
-		if uerr := uvToolUninstall(c, sc, s.Name); uerr != nil {
+	if err := uvInstalled(c, sc, s); err != nil {
+		if uerr := errors.Join(uvToolUninstall(c, sc, s.Name), saveUvIndexes(c, s, nil)); uerr != nil {
 			err = fmt.Errorf("%w\nremoving what it installed: %v", err, uerr)
 		}
 		return struct{}{}, err
@@ -832,7 +971,7 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	if err := uvToolInstall(c, sc, in, keep); err != nil {
 		return err
 	}
-	if err := uvSourceVersion(c, sc, s); err != nil {
+	if err := uvInstalled(c, sc, s); err != nil {
 		return err
 	}
 	return uvPythonDropKept(c, sc)
@@ -858,7 +997,7 @@ func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
 	if err := uvToolInstall(c, sc, in, keep); err != nil {
 		return err
 	}
-	if err := uvSourceVersion(c, sc, s); err != nil {
+	if err := uvInstalled(c, sc, s); err != nil {
 		return err
 	}
 	return uvPythonDropKept(c, sc)
@@ -956,6 +1095,14 @@ func uvOwnCommand(r *os.Root, bin, env, exe string) bool {
 }
 
 func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error {
+	if err := impl.uninstall(c, s); err != nil {
+		return err
+	}
+	return saveUvIndexes(c, s, nil)
+}
+
+// uninstall uninstalls s, if it is there.
+func (impl uvToolImpl) uninstall(c *resource.Ctx, s *UvToolSpec) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err

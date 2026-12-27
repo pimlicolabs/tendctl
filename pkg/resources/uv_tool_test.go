@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -199,7 +201,9 @@ python = "3.11"
 		"a directory": {from(`extras = ["x"], directory = "/srv/cow"`), uvAsked{Origin: "/srv/cow"}},
 		"editable":    {from(`editable = "/srv/cow"`), uvAsked{Origin: "/srv/cow"}},
 		"a URL":       {from(`url = "https://example.org/pycowsay-0.0.0.2-py3-none-any.whl"`), uvAsked{Origin: "https://example.org/pycowsay-0.0.0.2-py3-none-any.whl"}},
-		"git":         {from(`git = "https://github.com/org/cow"`), uvAsked{Origin: "git+https://github.com/org/cow"}},
+		"a URL, of a directory in it": {from(`url = "https://example.org/cow.tar.gz", subdirectory = "sub/dir"`),
+			uvAsked{Origin: "https://example.org/cow.tar.gz#subdirectory=sub/dir"}},
+		"git": {from(`git = "https://github.com/org/cow"`), uvAsked{Origin: "git+https://github.com/org/cow"}},
 		"git, a revision and a directory": {from(`git = "ssh://git@github.com/org/cow?subdirectory=sub%2Fdir&rev=v2"`),
 			uvAsked{Origin: "git+ssh://git@github.com/org/cow@v2#subdirectory=sub/dir"}},
 
@@ -214,7 +218,11 @@ extra-index-url = ["https://b.example.org/simple"]
 no-index = false
 find-links = ["file:///srv/wheels"]
 prerelease = "allow"
-`, uvAsked{Indexes: []uvIndex{{"index", "https://a.example.org/simple"}, {"index", "https://b.example.org/simple"}, {"find-links", "file:///srv/wheels"}}}},
+`, uvAsked{Indexes: []uvIndex{{"index", "https://b.example.org/simple"}, {"index", "https://a.example.org/simple"}, {"find-links", "file:///srv/wheels"}}}},
+		"--index, over an explicit one of uv.toml": {from(`specifier = "==0.0.0.2"`) + `
+[tool.options]
+index = [{ url = "https://a.example.org/simple", explicit = false, default = false }, { name = "b", url = "https://b.example.org/simple", explicit = true, default = false }]
+`, uvAsked{Specifier: "==0.0.0.2", Indexes: []uvIndex{{"index", "https://a.example.org/simple"}}}},
 		"an index of its own": {from(`specifier = "==0.0.0.2", index = "https://example.org/simple"`),
 			uvAsked{Specifier: "==0.0.0.2", Indexes: []uvIndex{{"index", "https://example.org/simple"}}}},
 
@@ -258,6 +266,64 @@ func TestUvIndexKey(t *testing.T) {
 	for _, other := range []string{"https://example.org/simple", "http://pypi.example.org/simple", "https://pypi.example.org/simple/a", "https://pypi.example.org:8443/simple"} {
 		if uvIndexKey(other, "/") == uvIndexKey("https://pypi.example.org/simple", "/") {
 			t.Errorf("%s is another index", other)
+		}
+	}
+}
+
+// TestUvIndexOptions: the indexes that uv 0.13.7 looks in when a user's uv.toml and
+// the one for every user are these.
+func TestUvIndexOptions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		user, system string
+		want         string // their URLs
+	}{
+		"none":                        {"", "", ""},
+		"both files":                  {"[[index]]\nurl = \"a\"\n", "[[index]]\nurl = \"b\"\n", "a b"},
+		"the user's index-url":        {`index-url = "a"`, `index-url = "b"`, "a"},
+		"index-url for every user":    {`extra-index-url = ["a"]`, "index-url = \"b\"\nextra-index-url = [\"c\"]", "a c b"},
+		"find-links":                  {`find-links = ["a"]`, `find-links = ["b"]`, "a b"},
+		"explicit":                    {"[[index]]\nname = \"a\"\nurl = \"a\"\nexplicit = true\n[[index]]\nurl = \"b\"\n", "", "b"},
+		"two of one name":             {"[[index]]\nname = \"x\"\nurl = \"a\"\n", "[[index]]\nname = \"x\"\nurl = \"b\"\n", "a"},
+		"two defaults":                {"[[index]]\nurl = \"a\"\ndefault = true\n", "[[index]]\nurl = \"b\"\ndefault = true\n[[index]]\nurl = \"c\"\n", "a c"},
+		"a default before index-url":  {`index-url = "a"`, "[[index]]\nurl = \"b\"\ndefault = true\n", "b"},
+		"an explicit default is none": {"index-url = \"a\"\n[[index]]\nname = \"b\"\nurl = \"b\"\ndefault = true\nexplicit = true\n", "", ""},
+	} {
+		var user, system uvIndexOptions
+		for content, o := range map[string]*uvIndexOptions{tc.user: &user, tc.system: &system} {
+			if _, err := toml.Decode(content, o); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		var got []string
+		for _, x := range user.over(system).used() {
+			got = append(got, x.URL)
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("%s: uv looks in %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// TestUvSourceOrigin: a source is what uv 0.13.7 records of it.
+func TestUvSourceOrigin(t *testing.T) {
+	for source, receipt := range map[string]string{
+		"/srv/my wheels/cow.whl":                                           `path = "/srv/my wheels/cow.whl"`,
+		"file:///srv/my%20wheels/cow.whl#sha256=4a7a":                      `path = "/srv/my wheels/cow.whl"`,
+		"file:///srv/cow/":                                                 `directory = "/srv/cow"`,
+		"https://example.org/cow.whl":                                      `url = "https://example.org/cow.whl"`,
+		"https://Example.org/cow%2D1.0.whl?x=1#sha256=4a7a":                `url = "https://example.org/cow%2D1.0.whl?x=1"`,
+		"https://example.org/cow.tar.gz#egg=cow":                           `url = "https://example.org/cow.tar.gz"`,
+		"https://example.org/cow.tar.gz#subdirectory=sub/a&sha256=4a7a":    `url = "https://example.org/cow.tar.gz", subdirectory = "sub/a"`,
+		"git+https://github.com/org/cow":                                   `git = "https://github.com/org/cow"`,
+		"git+https://github.com/org/cow@feature/x":                         `git = "https://github.com/org/cow?rev=feature%2Fx"`,
+		"git+ssh://git@github.com/org/cow@v1#egg=cow&subdirectory=sub/dir": `git = "ssh://git@github.com/org/cow?subdirectory=sub%2Fdir&rev=v1"`,
+	} {
+		asked, err := parseUvReceipt("cow", []byte(`tool.requirements = [{ name = "cow", `+receipt+` }]`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := uvSourceOrigin(source); got != asked.Origin || len(asked.Options) > 0 {
+			t.Errorf("uvSourceOrigin(%q) = %q, and the receipt gives %+v", source, got, asked)
 		}
 	}
 }
@@ -485,7 +551,8 @@ func TestUvToolSpecInstall(t *testing.T) {
 // one running the test, so commands run without switching. The fake prints
 // the content of <dir>/list for tool list, fails for an install that names a
 // requirement listed in <dir>/fail, and, as uv removes the commands its
-// record lists, uninstalls by removing the paths listed in <dir>/receipt.
+// record lists, uninstalls by removing the paths listed in <dir>/receipt. An
+// install leaves <dir>/asked, if it is there, as uv's receipt of pycowsay.
 func uvToolHost(t *testing.T) (c *resource.Ctx, me, home, argsLog, dir string) {
 	t.Helper()
 	u, err := user.Current()
@@ -495,15 +562,17 @@ func uvToolHost(t *testing.T) (c *resource.Ctx, me, home, argsLog, dir string) {
 	home = t.TempDir()
 	fakeAccounts(t, map[string]string{u.Username: home})
 	dir = t.TempDir()
+	env := filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay")
 	argsLog = fakeTool(t, dir, "uv", `case "$*" in
 *" tool list "*) cat `+dir+`/list 2>/dev/null ;;
-*" tool install "*) for a; do last=$a; done; grep -qxF "$last" `+dir+`/fail 2>/dev/null && { echo "error: $last failed" >&2; exit 2; } ;;
+*" tool install "*) for a; do last=$a; done; grep -qxF "$last" `+dir+`/fail 2>/dev/null && { echo "error: $last failed" >&2; exit 2; }
+  [ -f `+dir+`/asked ] && mkdir -p `+env+` && cp `+dir+`/asked `+env+`/`+uvReceipt+` ;;
 *" tool uninstall "*) [ -f `+dir+`/receipt ] && while read -r p; do rm -f "$p"; done < `+dir+`/receipt ;;
 esac
 exit 0
 `)
 	onPath(t, dir)
-	c = &resource.Ctx{Context: context.Background()}
+	c = &resource.Ctx{Context: context.Background(), DataDir: filepath.Join(dir, "data")}
 	// The run knows uv's version already.
 	c.Keep(uvVersionKey(u.Username), func() (string, error) { return "0.14.0", nil })
 	return c, u.Username, home, argsLog, dir
@@ -530,20 +599,22 @@ func TestUvToolKeepsOrigin(t *testing.T) {
 		s, was  UvToolSpec
 		want    string // "" when it is installed
 	}{
-		"the index":          {receipt: from(`specifier = "==0.0.0.2"`)},
-		"no receipt":         {},
-		"git":                {receipt: from(`git = "https://github.com/org/cow?rev=v1"`), want: elsewhere("git+https://github.com/org/cow@v1")},
-		"a wheel":            {receipt: wheel, want: elsewhere("/srv/cow.whl")},
-		"a login":            {receipt: from(`url = "https://alice:s3cret@example.org/cow.whl?signature=s3cret"`), want: elsewhere("https://alice:****@example.org/cow.whl?****")},
-		"its Python is gone": {receipt: wheel, list: "No tools installed\n", want: elsewhere("/srv/cow.whl")},
-		"a source":           {receipt: wheel, s: UvToolSpec{Source: "/srv/cow.whl"}},
-		"another source":     {receipt: wheel, s: UvToolSpec{Source: "git+https://github.com/org/cow"}},
-		"the source it had":  {receipt: wheel, was: UvToolSpec{Source: "/srv/cow.whl"}},
+		"the index":                        {receipt: from(`specifier = "==0.0.0.2"`)},
+		"no receipt":                       {},
+		"git":                              {receipt: from(`git = "https://github.com/org/cow?rev=v1"`), want: elsewhere("git+https://github.com/org/cow@v1")},
+		"a wheel":                          {receipt: wheel, want: elsewhere("/srv/cow.whl")},
+		"a login":                          {receipt: from(`url = "https://alice:s3cret@example.org/cow.whl?signature=s3cret"`), want: elsewhere("https://alice:****@example.org/cow.whl?****")},
+		"its Python is gone":               {receipt: wheel, list: "No tools installed\n", want: elsewhere("/srv/cow.whl")},
+		"a source":                         {receipt: wheel, s: UvToolSpec{Source: "/srv/cow.whl"}},
+		"another source":                   {receipt: wheel, s: UvToolSpec{Source: "git+https://github.com/org/cow"}},
+		"the source it had":                {receipt: wheel, was: UvToolSpec{Source: "/srv/cow.whl"}},
+		"the source it had, with its hash": {receipt: from(`url = "https://example.org/cow.whl"`), was: UvToolSpec{Source: "https://example.org/cow.whl#sha256=4a7a"}},
 		"not the source it had": {receipt: from(`git = "https://github.com/org/cow"`), was: UvToolSpec{Source: "/srv/cow.whl"},
 			want: elsewhere("git+https://github.com/org/cow")},
 		"an index":                {receipt: index, want: unused},
 		"an index of uv.toml":     {receipt: index, config: "[[index]]\nurl = \"https://bob:s3cret@pypi.example.org/simple\"\n"},
 		"another index in it":     {receipt: index, config: "index-url = \"https://example.org/simple\"\n", want: unused},
+		"an explicit index of it": {receipt: index, config: "[[index]]\nname = \"a\"\nurl = \"https://pypi.example.org/simple\"\nexplicit = true\n", want: unused},
 		"an index, and a source":  {receipt: index, s: UvToolSpec{Source: "/srv/cow.whl"}},
 		"constraints":             {receipt: "[tool]\nrequirements = [{ name = \"pycowsay\" }]\nconstraints = [{ name = \"six\" }]\noverrides = [{ name = \"attrs\" }]\n", want: "pycowsay was installed with constraints and overrides, which a reinstall by tend would drop: uninstall it first"},
 		"constraints and a wheel": {receipt: wheel + "constraints = [{ name = \"six\" }]\n", want: elsewhere("/srv/cow.whl")},
@@ -599,6 +670,91 @@ func TestUvToolKeepsOrigin(t *testing.T) {
 				did("trigger", UvTool.Trigger(c, &tc.s, ""))
 			}
 		})
+	}
+}
+
+// TestUvToolMovedIndex: the indexes that uv wrote into the receipt when tend
+// installed the tool were those of uv.toml, so another one there keeps tend from
+// nothing. One that a person named since does.
+func TestUvToolMovedIndex(t *testing.T) {
+	c, me, home, argsLog, dir := uvToolHost(t)
+	receipt := filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay", uvReceipt)
+	config := filepath.Join(home, ".config", "uv", "uv.toml")
+	for _, d := range []string{filepath.Dir(receipt), filepath.Dir(config)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asks := func(indexes ...string) string {
+		s := "[tool]\nrequirements = [{ name = \"pycowsay\" }]\n"
+		for _, x := range indexes {
+			s += "[[tool.options.index]]\nurl = \"https://" + x + ".example.org/simple\"\n"
+		}
+		return s
+	}
+	// uv.toml has the index x now, "" for none, which an install's receipt names.
+	moves := func(x string) {
+		content, asked := "", asks()
+		if x != "" {
+			content, asked = "index-url = \"https://"+x+".example.org/simple\"\n", asks(x)
+		}
+		mustWrite(t, config, content, 0o644)
+		mustWrite(t, filepath.Join(dir, "asked"), asked, 0o644)
+	}
+	s := &UvToolSpec{Name: "pycowsay", User: me}
+	update := func() error { return UvTool.Update(c, s, nil, map[string]any{"with": []any{"six"}}) }
+	trigger := func() error { return UvTool.Trigger(c, s, "") }
+	installs := func(what string, err error) {
+		t.Helper()
+		ran, _ := os.ReadFile(argsLog)
+		os.Remove(argsLog)
+		if err != nil || !strings.Contains(string(ran), " tool install ") {
+			t.Fatalf("%s: %v; ran %s", what, err, ran)
+		}
+	}
+	refused := func(what, index string, err error) {
+		t.Helper()
+		if want := "pycowsay was installed from the index https://" + index + ".example.org/simple, which"; err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Fatalf("%s: err = %v, want %s", what, err, want)
+		}
+	}
+
+	moves("a")
+	_, before, err := UvTool.Create(c, s)
+	if before != nil {
+		t.Fatalf("found %v", before)
+	}
+	installs("create", err)
+	mustWrite(t, filepath.Join(dir, "list"), "pycowsay v0.0.0.2 [CPython 3.13.5]\n- pycowsay\n", 0o644)
+	moves("b")
+	installs("update, with another index", update())
+	moves("c")
+	installs("trigger, with another index", trigger())
+	// A person's upgrade adds what uv.toml has to what the receipt had.
+	mustWrite(t, receipt, asks("c", "d"), 0o644)
+	moves("d")
+	installs("after an upgrade by hand", trigger())
+	moves("")
+	installs("trigger, with none", trigger())
+
+	mustWrite(t, receipt, asks("a"), 0o644)
+	refused("installed again by hand", "a", trigger())
+
+	// Of one that is adopted, only what tend installed over it.
+	moves("a")
+	installs("with the index in uv.toml", update())
+	moves("b")
+	installs("once tend has installed it", update())
+
+	// What a person installs after tend uninstalled it is theirs.
+	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s)}); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, receipt, asks("b"), 0o644)
+	moves("")
+	refused("installed by hand after its removal", "b", update())
+	if left, _ := os.ReadDir(c.DataDir); len(left) > 0 {
+		t.Errorf("left %v", left)
 	}
 }
 
