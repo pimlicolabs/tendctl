@@ -511,3 +511,28 @@ func TestTail(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// TestObservesNothing: what is there, but has nothing to observe, is {} over the
+// protocol, as it is from the type itself. With nil, the state would have null
+// for it, and the plan after an apply something to record.
+func TestObservesNothing(t *testing.T) {
+	_, c := startThing(t)
+	p, err := start(os.Args[0], "abc", c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	spec := map[string]any{"log": filepath.Join(t.TempDir(), "log")}
+	for name, typ := range map[string]*resource.Type{"itself": daemon, "over the protocol": p.Types()["fake_daemon"]} {
+		s, nothing := decode(t, typ, spec), map[string]any{}
+		if got, there, err := typ.Read(c, s); !reflect.DeepEqual(got, nothing) || !there || err != nil {
+			t.Errorf("%s: read %#v, %v, %v", name, got, there, err)
+		}
+		if got, err := typ.Desired(c, s); !reflect.DeepEqual(got, nothing) || err != nil {
+			t.Errorf("%s: desired %#v, %v", name, got, err)
+		}
+		if _, before, err := typ.Create(c, s); !reflect.DeepEqual(before, nothing) || err != nil {
+			t.Errorf("%s: create found %#v, %v", name, before, err)
+		}
+	}
+}

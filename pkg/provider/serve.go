@@ -140,7 +140,7 @@ func answer(c *resource.Ctx, t *resource.Type, r request) (ans reply, err error)
 		ans.Observed, err = t.Desired(c, spec)
 	case callCreate:
 		ans.Data, ans.Observed, err = t.Create(c, spec)
-		ans.Exists, ans.Started = ans.Observed != nil, c.Started
+		ans.Started = c.Started
 	case callUpdate:
 		err = t.Update(c, spec, r.Data, r.Settled)
 		ans.Started = c.Started

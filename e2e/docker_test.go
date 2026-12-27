@@ -492,6 +492,10 @@ docker logout localhost:5000`)
 		h.target.(*target.Remote).Reveal = false
 		p := h.apply(h.graph(dockerProvider + login("right") + image("1", "") + run))
 		want(t, "all at once", summary(p), "docker_login.r:create docker_image.app:create docker_container.app:create")
+		// tend plan --detailed-exitcode exits 0 only then. The image has nothing to observe.
+		if p := h.plan(h.graph(dockerProvider + login("right") + image("1", "") + run)); !p.Done() {
+			t.Errorf("the plan after the apply has something to record: %q", p.Unrecorded)
+		}
 		if raw, _ := json.Marshal(p); strings.Contains(string(raw), "right") {
 			t.Errorf("the plan has the password: %s", raw)
 		}
