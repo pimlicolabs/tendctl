@@ -612,7 +612,7 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 					break
 				}
 				cleared[k] = true
-				leave[r] = removal{at: k, by: k, ready: k, clears: true}
+				leave[r] = removal{at: k, by: k, ready: k + 1, clears: true}
 			}
 			if rm := leave[r]; !rm.clears {
 				rm.ready = []int{0, 0, rnd.IntN(last) + 1, last + 1}[rnd.IntN(4)]
@@ -628,6 +628,18 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 		if cyclic {
 			recs[0].DependsOn = []string{fmt.Sprint("r", n-1)}
 		}
+		// goes is the step at which each goes without any trigger.
+		goes, untriggered := map[*state.Record]int{}, maps.Clone(leave)
+		for r, rm := range untriggered {
+			rm.triggers = nil
+			untriggered[r] = rm
+		}
+		steps, _ := deleteOrder(nil, untriggered, last, reg)
+		for i, s := range steps {
+			for _, r := range s {
+				goes[r] = i
+			}
+		}
 		steps, early := deleteOrder(nil, leave, last, reg)
 		place, step := map[string]int{}, map[string]int{}
 		for i, s := range steps {
@@ -641,18 +653,39 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 		if len(place) != n {
 			t.Fatalf("seed %d: %d of %d go", seed, len(place), n)
 		}
+		for _, e := range early {
+			if e[1] < e[0] || e[1] >= last {
+				t.Errorf("seed %d: item %d is to come after %d", seed, e[0], e[1])
+			}
+		}
 		if cyclic {
 			continue
 		}
-		// ready is the first step to which a trigger can bring r forward: one
-		// for which all that go before it are ready too.
-		var ready func(r *state.Record) int
-		ready = func(r *state.Record) int {
-			n := leave[r].ready
+		// own is the first step to which a trigger can bring r forward, for r
+		// alone, and the item that must come before the trigger for that.
+		own := func(r *state.Record) (step, item int) {
+			if n := goes[r]; n < last && n < leave[r].ready {
+				return n, n
+			}
+			return leave[r].ready, leave[r].ready - 1
+		}
+		// chain is r and all that go before it.
+		var chain func(r *state.Record) []*state.Record
+		chain = func(r *state.Record) []*state.Record {
+			out := []*state.Record{r}
 			for _, o := range recs {
 				if slices.Contains(o.DependsOn, r.Address) {
-					n = max(n, ready(o))
+					out = append(out, chain(o)...)
 				}
+			}
+			return out
+		}
+		// ready is that step for r and all that go before it.
+		ready := func(r *state.Record) int {
+			n := 0
+			for _, o := range chain(r) {
+				step, _ := own(o)
+				n = max(n, step)
 			}
 			return n
 		}
@@ -676,23 +709,27 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 		}
 		by := func(r *state.Record) int { return min(leave[r].by, trigger(r)) }
 		unasked := func(r *state.Record) int { return min(leave[r].at, leave[r].by) }
-		tooEarly := map[int]bool{} // the items that come too soon for a record
+		// Each item that comes too soon for a record is to come after all that
+		// this and those before it wait for.
+		want := map[[2]int]bool{}
 		for _, r := range recs {
 			for _, i := range leave[r].triggers {
-				if i < min(ready(r), leave[r].by) && ready(r) <= last {
-					tooEarly[i] = true
+				if i >= ready(r) || ready(r) > last {
+					continue
+				}
+				for _, o := range chain(r) {
+					if step, item := own(o); step > i {
+						want[[2]int{i, item}] = true
+					}
 				}
 			}
 		}
-		said := map[int]bool{}
+		said := map[[2]int]bool{}
 		for _, e := range early {
-			said[e[0]] = true
-			if e[1] < e[0] {
-				t.Errorf("seed %d: item %d comes after %d already", seed, e[0], e[1])
-			}
+			said[e] = true
 		}
-		if !maps.Equal(said, tooEarly) {
-			t.Errorf("seed %d: said to come too early: %v, want %v", seed, said, tooEarly)
+		if !maps.Equal(said, want) {
+			t.Errorf("seed %d: too early: %v, want %v", seed, said, want)
 		}
 		for _, r := range recs {
 			for _, d := range r.DependsOn {

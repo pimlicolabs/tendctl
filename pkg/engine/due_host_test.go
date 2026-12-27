@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -417,7 +419,8 @@ func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
 // TestReplacedKeepsItsReplacedDependent: a source and what depends on it are both
 // replaced. The old dependent goes before the old source, but not before the new
 // dependent is there: what the source triggers in between waits for that, and
-// when it cannot wait, the old source stays until later.
+// when it cannot wait, the old source stays until later. One that goes sooner for
+// another reason keeps nothing.
 func TestReplacedKeepsItsReplacedDependent(t *testing.T) {
 	after := func(r graph.Resource, deps ...string) graph.Resource {
 		r.DependsOn = deps
@@ -430,6 +433,11 @@ func TestReplacedKeepsItsReplacedDependent(t *testing.T) {
 	}
 	check := daemon(t, "check", "check", "kv.conf reload")
 	last := after(daemon(t, "last", "last", "kv.conf reload"), "kv.app")
+	server := func(v string) graph.Resource { return resOfType(t, "first", "server", "server"+v, "1") }
+	mounted := func(v string) graph.Resource {
+		return after(resOfType(t, "unused", "app", "app"+v, "1"), "kv.conf", "first.server")
+	}
+	net := after(resOfType(t, "last", "net", "net", "1"), "kv.conf")
 	for _, tc := range []struct {
 		name   string
 		config func(v string) []graph.Resource
@@ -454,6 +462,24 @@ func TestReplacedKeepsItsReplacedDependent(t *testing.T) {
 		}, "kv.conf:replace svc.d:replace svc.d:delete kv.conf:delete"},
 		{"the dependent makes way for the new one", func(v string) []graph.Resource { return []graph.Resource{conf(v), check, first(v)} },
 			"kv.conf:replace first.app:delete first.app:replace kv.conf:delete svc.check:trigger"},
+		{"the dependent also needs one that makes way", func(v string) []graph.Resource {
+			return []graph.Resource{conf(v), server(v), mounted(v), check}
+		}, "kv.conf:replace unused.app:delete first.server:delete first.server:replace unused.app:replace kv.conf:delete svc.check:trigger"},
+		{"the dependent also needs one that makes way, after the action", func(v string) []graph.Resource {
+			return []graph.Resource{conf(v), check, server(v), mounted(v)}
+		}, "kv.conf:replace unused.app:delete first.server:delete first.server:replace kv.conf:delete svc.check:trigger unused.app:replace"},
+		{"the dependent leaves, and triggers it too", func(v string) []graph.Resource {
+			if v == "2" {
+				return []graph.Resource{conf(v), check}
+			}
+			return []graph.Resource{conf(v), net, daemon(t, "check", "check", "kv.conf reload", "last.net reload")}
+		}, "kv.conf:replace last.net:delete kv.conf:delete svc.check:trigger"},
+		{"the dependent leaves, and triggers a later one", func(v string) []graph.Resource {
+			if v == "2" {
+				return []graph.Resource{conf(v), check, daemon(t, "last", "last", "kv.conf reload")}
+			}
+			return []graph.Resource{conf(v), net, check, daemon(t, "last", "last", "kv.conf reload", "last.net reload")}
+		}, "kv.conf:replace last.net:delete kv.conf:delete svc.last:trigger svc.check:trigger"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newOrderHost(t)
@@ -464,7 +490,9 @@ func TestReplacedKeepsItsReplacedDependent(t *testing.T) {
 			}
 			h.settled(tc.config("2")...)
 
-			// Whatever fails, a dependent is on the host, and the next apply ends it.
+			// Whatever fails, a dependent that waits for its new one is on the
+			// host, and the next apply ends it.
+			waits := strings.Contains(tc.want, "kv.app:") || strings.Contains(tc.want, "svc.d:")
 			for _, failing := range []string{"trigger check", "create app2", "create d2", "delete app1", "delete conf1"} {
 				h := newOrderHost(t)
 				h.apply(tc.config("1")...)
@@ -472,12 +500,70 @@ func TestReplacedKeepsItsReplacedDependent(t *testing.T) {
 				if _, err := h.order(tc.config("2")...); err == nil {
 					continue // it does not come to that
 				}
-				if h.host["app1"]+h.host["app2"]+h.host["d1"]+h.host["d2"] == "" && !strings.Contains(tc.want, "first.app") {
+				if h.host["app1"]+h.host["app2"]+h.host["d1"]+h.host["d2"] == "" && waits {
 					t.Errorf("after a failure to %s the host has neither dependent: %v", failing, h.host)
 				}
 				clear(h.fail)
 				h.apply(tc.config("2")...)
 				h.settled(tc.config("2")...)
+			}
+		})
+	}
+}
+
+// TestPlanOfManyReplaced: a block with an instance for each of many, and one that
+// depends on it, are both replaced, and what the first triggers comes between
+// them. The plan is there at once, whether the daemons can come later or not.
+func TestPlanOfManyReplaced(t *testing.T) {
+	const many = 200
+	for _, tc := range []struct {
+		name    string
+		daemons int
+		depends []string // of the block that depends on the first, half of its instances
+	}{
+		{"one daemon", 1, nil},
+		{"a daemon for each", many, nil},
+		{"a daemon for each, which some need", many, []string{"svc.d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := func(v string) []graph.Resource {
+				var confs, daemons, apps []graph.Resource
+				for i := range many {
+					instance := func(name string) (string, string) {
+						return fmt.Sprintf("%s[\"%03d\"]", name, i), fmt.Sprint(name, i, "-", v)
+					}
+					name, key := instance("conf")
+					confs = append(confs, res(t, name, key, "1"))
+					name, key = instance("app")
+					app := res(t, name, key, "1")
+					app.DependsOn = []string{"kv.conf"}
+					if i%2 == 0 {
+						app.DependsOn = append(app.DependsOn, tc.depends...)
+					}
+					apps = append(apps, app)
+					if i < tc.daemons {
+						name, _ = instance("d")
+						daemons = append(daemons, daemon(t, name, name, "kv.conf reload"))
+					}
+				}
+				return slices.Concat(confs, daemons, apps)
+			}
+			h := newDueHost(t)
+			h.apply(config("1")...)
+			var p *Plan
+			var err error
+			planned := make(chan struct{})
+			go func() {
+				p, err = h.engine.Plan(context.Background(), &graph.Graph{Resources: config("2")})
+				close(planned)
+			}()
+			select {
+			case <-planned:
+			case <-time.After(15 * time.Second):
+				t.Fatal("no plan after 15 seconds")
+			}
+			if err != nil || p.Count(Replace) != 2*many || p.Count(Trigger) != tc.daemons {
+				t.Errorf("%d replaced and %d triggered, %v", p.Count(Replace), p.Count(Trigger), err)
 			}
 		})
 	}

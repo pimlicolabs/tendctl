@@ -3,6 +3,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -827,9 +828,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	last := len(items)
 	// arrange gives the steps of the removals (deleteOrder), for the items in
-	// the order they are in, and pairs of items of which the first should come
-	// after the second: a removal goes before the first, or would, and waits for
-	// the second.
+	// the order they are in, and pairs of items, sorted, of which the first
+	// should come after the second: a removal goes before the first, or would,
+	// and waits for the second.
 	//
 	// A record of a resource.DeleteLast type that leaves the config waits
 	// for the items, which may still use it. One that an item lists in
@@ -841,11 +842,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// stays until the end. One that depends on what someone deleted or changed
 	// by hand waits until the items have put that back: its removal may need
 	// it, as a cron_job's needs crontab.
-	arrange := func() (steps [][]*state.Record, behind [][2]*item) {
+	arrange := func() (steps [][]*state.Record, behind [][2]int) {
 		leave := map[*state.Record]removal{}
 		for i, it := range items {
 			if it.deleteFirst != nil {
-				leave[it.deleteFirst] = removal{at: i, by: i, ready: i, clears: true}
+				leave[it.deleteFirst] = removal{at: i, by: i, ready: i + 1, clears: true}
 			}
 		}
 		repaired := waitsForRepair(items, st)
@@ -917,38 +918,24 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				}
 			}
 		}
-		steps, early := deleteOrder(c, leave, last, e.Registry)
-		for _, pair := range early {
-			behind = append(behind, [2]*item{items[pair[0]], items[pair[1]]})
-		}
+		steps, behind = deleteOrder(c, leave, last, e.Registry)
 		for i, recs := range steps[:last] {
 			for _, rec := range recs {
 				if n := waits(rec); n > i+1 {
-					behind = append(behind, [2]*item{items[i], items[n-1]})
+					behind = append(behind, [2]int{i, n - 1})
 				}
 			}
 		}
-		return steps, behind
+		slices.SortFunc(behind, func(a, b [2]int) int { return cmp.Or(a[0]-b[0], a[1]-b[1]) })
+		return steps, slices.Compact(behind)
 	}
-	// The first of a pair moves behind the second, unless that depends on it.
 	steps, behind := arrange()
 	after := map[string][]string{}
-	for moved := true; moved; {
-		moved = false
-		for _, pair := range behind {
-			addr := pair[0].res.Address()
-			before := after[addr]
-			after[addr] = append(slices.Clip(before), pair[1].res.Address())
-			reordered, err := reorder(g, byAddr, after)
-			if err != nil {
-				after[addr] = before
-				continue
-			}
-			items, moved = reordered, true
+	for putBehind(g, items, behind, after) {
+		if items, err = reorder(g, byAddr, after); err != nil {
+			return nil, err
 		}
-		if moved {
-			steps, behind = arrange()
-		}
+		steps, behind = arrange()
 	}
 	// announced reports whether a replace change announces the removal of
 	// rec: the item's own record, replaced.
@@ -1698,6 +1685,49 @@ func reorder(g *graph.Graph, byAddr map[string]*item, after map[string][]string)
 	return items, nil
 }
 
+// putBehind adds to after, for each pair of items, that the first comes after
+// the second, but for a second one that depends on the first. It reports whether
+// it added any. The pairs are sorted.
+func putBehind(g *graph.Graph, items []*item, pairs [][2]int, after map[string][]string) bool {
+	if len(pairs) == 0 {
+		return false
+	}
+	users := map[string][]string{} // the addresses that depend on each name
+	for _, r := range g.Resources {
+		addr := r.Address()
+		for _, d := range slices.Concat(deps(r), after[addr]) {
+			users[d] = append(users[d], addr)
+		}
+	}
+	// held has the names of the first item and of all that depends on it. What
+	// this comes after changes nothing there, so it holds for all its pairs.
+	var held map[string]bool
+	var hold func(addr string)
+	hold = func(addr string) {
+		for _, n := range graph.Names(addr) {
+			if !held[n] {
+				held[n] = true
+				for _, user := range users[n] {
+					hold(user)
+				}
+			}
+		}
+	}
+	added := false
+	for i, pair := range pairs {
+		first, second := items[pair[0]].res.Address(), items[pair[1]].res.Address()
+		if i == 0 || pair[0] != pairs[i-1][0] {
+			held = map[string]bool{}
+			hold(first)
+		}
+		if !held[second] {
+			after[first], users[second] = append(after[first], second), append(users[second], first)
+			added = true
+		}
+	}
+	return added
+}
+
 // waitsForRepair returns a function that gives the step from which a record
 // finds what it depends on, directly or not, on the host as the last apply
 // left it: 0, or the one after the items that put back what was deleted or
@@ -1745,9 +1775,10 @@ type removal struct {
 	// triggers are the items whose trigger action should not find it, in
 	// order. It goes before the first of them for which it is ready.
 	triggers []int
-	// ready is the first step to which triggers can bring it forward, as the
-	// one after its replacement is made. It is past the last step for a record
-	// that the actions may have to let go of first.
+	// ready is the first step to which triggers can bring it forward, unless it
+	// goes sooner without them: the one after its replacement is made. It is
+	// past the last step for a record that the actions may have to let go of
+	// first.
 	ready int
 	// clears: it goes at the end of step at, to make way for that item.
 	clears bool
@@ -1780,8 +1811,8 @@ type removal struct {
 // A record that must go by a step, such as one that leaves the config and that
 // a trigger lists, takes the records it waits for with it, whatever those wait
 // for. One that only should go before an item (removal.triggers) does so once
-// all of them are ready. Those items that come too soon for that are returned
-// as early, each with the item that it would have to come after.
+// all of them are ready, or gone. An item that comes too soon for that is in
+// early, once with each item that it would have to come after.
 func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, types resource.Registry) (steps [][]*state.Record, early [][2]int) {
 	recs := slices.SortedFunc(maps.Keys(leave), func(a, b *state.Record) int {
 		if a.Serial != b.Serial {
@@ -1839,39 +1870,12 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		visit(r)
 	}
 
-	// latest is, for each record, the one that is ready last of it and those
-	// that go before it.
-	latest := map[*state.Record]*state.Record{}
-	for _, r := range order {
-		latest[r] = r
-		for _, other := range before[r] {
-			if l := latest[other]; l != nil && leave[l].ready > leave[latest[r]].ready {
-				latest[r] = l
-			}
-		}
-	}
 	// by is the last step each record can go at: its own, or that of a
-	// record that waits for it.
-	by := map[*state.Record]int{}
+	// record that waits for it. at is where it goes: as asked, within from and
+	// by.
+	by, at := map[*state.Record]int{}, map[*state.Record]int{}
 	for _, r := range recs {
 		by[r] = leave[r].by
-		l := leave[latest[r]]
-		for _, i := range leave[r].triggers {
-			if i >= l.ready || i >= by[r] {
-				by[r] = min(by[r], i)
-				break
-			}
-			if l.clears {
-				early = append(early, [2]int{i, l.ready})
-			} else if l.ready <= last {
-				early = append(early, [2]int{i, l.ready - 1})
-			}
-		}
-	}
-	for _, r := range slices.Backward(order) {
-		for _, other := range before[r] {
-			by[other] = min(by[other], by[r])
-		}
 	}
 	// clears says that a record goes right before its item, at the end of
 	// the step: nothing removed after it has to go sooner.
@@ -1879,26 +1883,82 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		return leave[r].clears && by[r] == leave[r].at &&
 			!slices.ContainsFunc(after[r], func(other *state.Record) bool { return by[other] == by[r] })
 	}
-	// from is the first step each can go at: its own, or that of a record it
-	// waits for, or the one after, when that goes right before its item.
-	// at is where it goes: as asked, within from and by.
-	from, at := map[*state.Record]int{}, map[*state.Record]int{}
+	place := func() {
+		for _, r := range slices.Backward(order) {
+			for _, other := range before[r] {
+				by[other] = min(by[other], by[r])
+			}
+		}
+		// from is the first step each can go at: its own, or that of a record it
+		// waits for, or the one after, when that goes right before its item.
+		from := map[*state.Record]int{}
+		for _, r := range order {
+			from[r] = min(max(from[r], leave[r].from), by[r])
+			at[r] = min(max(leave[r].at, from[r]), by[r])
+			next := from[r]
+			if clears(r) {
+				next = by[r] + 1
+			}
+			for _, other := range after[r] {
+				from[other] = max(from[other], next)
+			}
+		}
+		for _, r := range slices.Backward(order) {
+			for _, other := range before[r] {
+				at[other] = min(at[other], at[r])
+			}
+		}
+	}
+	place()
+
+	// ready is the first step to which triggers can bring each record forward:
+	// its own, or the one where it goes without them. behind is the item that a
+	// trigger's must come after for that: the one before the step, or the one that
+	// the record makes way for. all is ready for the record and those that go
+	// before it.
+	ready, behind, all := map[*state.Record]int{}, map[*state.Record]int{}, map[*state.Record]int{}
 	for _, r := range order {
-		from[r] = min(max(from[r], leave[r].from), by[r])
-		at[r] = min(max(leave[r].at, from[r]), by[r])
-		next := from[r]
-		if clears(r) {
-			next = by[r] + 1
+		ready[r], behind[r] = leave[r].ready, leave[r].ready-1
+		if at[r] < min(ready[r], last) {
+			ready[r], behind[r] = at[r], at[r]
 		}
-		for _, other := range after[r] {
-			from[other] = max(from[other], next)
-		}
-	}
-	for _, r := range slices.Backward(order) {
+		all[r] = ready[r]
 		for _, other := range before[r] {
-			at[other] = min(at[other], at[r])
+			all[r] = max(all[r], all[other])
 		}
 	}
+	tooSoon := map[int][]*state.Record{} // the records that each trigger's item comes too soon for
+	for _, r := range recs {
+		for _, i := range leave[r].triggers {
+			if i >= all[r] {
+				by[r] = min(by[r], i)
+				break
+			}
+			if all[r] <= last {
+				tooSoon[i] = append(tooSoon[i], r)
+			}
+		}
+	}
+	for i, waiting := range tooSoon {
+		seen := map[*state.Record]bool{}
+		var visit func(r *state.Record)
+		visit = func(r *state.Record) {
+			if seen[r] || all[r] <= i {
+				return
+			}
+			seen[r] = true
+			if ready[r] > i && behind[r] < last { // past that in a cycle alone
+				early = append(early, [2]int{i, behind[r]})
+			}
+			for _, other := range before[r] {
+				visit(other)
+			}
+		}
+		for _, r := range waiting {
+			visit(r)
+		}
+	}
+	place()
 
 	steps = make([][]*state.Record, last+1)
 	clearing := make([][]*state.Record, last+1)
