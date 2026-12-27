@@ -406,7 +406,7 @@ func TestPnpmBinFiles(t *testing.T) {
 func pnpmHomeFor(t *testing.T, major int) (p pnpm, pkgs map[string]pnpmGlobal, bin string) {
 	t.Helper()
 	home := t.TempDir()
-	const manifest = `{"name":"x","version":"1.0.0","bin":{"js":"js.js","it's":"it's.js","gone":"gone.js","mine":"mine.js","link":"link.js","runs":"runs.js","dir":"dir.js","old":"old.js","other":"other.js","dead":"dead.js","pnpx":"pnpx.js","pn":"pn.js"}}`
+	const manifest = `{"name":"x","version":"1.0.0","bin":{"js":"js.js","it's":"it's.js","gone":"gone.js","mine":"mine.js","link":"link.js","runs":"runs.js","dir":"dir.js","old":"old.js","other":"other.js","dead":"dead.js","elf":"elf.js","pnpx":"pnpx.js","pn":"pn.js"}}`
 	link := func(target, name string) {
 		t.Helper()
 		if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o755), os.Symlink(target, name)); err != nil {
@@ -457,6 +457,8 @@ func TestPnpmCommands(t *testing.T) {
 			"elif [ -x \"$basedir/node\" ]; then\n  exec \"$basedir/node\"  \"$basedir_abs\"/'@' \"$@\"\nelse\n  exec node  \"$basedir_abs\"/'@' \"$@\"\nfi\n# cmd-shim-target=HOME/bin/@\n"
 		plain1231 = "exec \"$basedir_abs\"/'@'  \"$@\"\nexit $?\n# cmd-shim-target=HOME/bin/@\n"
 		unknown   = "exec run-with-node \"$@\"\n# cmd-shim-target=HOME/bin/@\n"
+		// No script: pnpm's own program, with the file named beside it.
+		shim = "\x7fELF\x00\n.pnpm-shim-v1\x00\n"
 	)
 	for _, v := range []struct {
 		name  string
@@ -465,7 +467,7 @@ func TestPnpmCommands(t *testing.T) {
 	}{
 		{"pnpm 10", 10, node10}, {"pnpm 10, no interpreter", 10, plain10}, {"pnpm 11.22 and 12.0", 11, node1122},
 		{"pnpm 12.10", 12, node1210}, {"pnpm 11.29 and 12.20", 11, node1129}, {"pnpm 12.31, no interpreter", 12, plain1231},
-		{"a line of a later pnpm", 13, unknown},
+		{"a project-aware command of pnpm 12.3 and later", 12, shim}, {"a line of a later pnpm", 13, unknown},
 	} {
 		t.Run(v.name, func(t *testing.T) {
 			p, pkgs, bin := pnpmHomeFor(t, v.major)
@@ -475,8 +477,17 @@ func TestPnpmCommands(t *testing.T) {
 				}
 				return "../global/v11/hash-" + pkg + "/node_modules/" + pkg + "/" + file
 			}
+			beside := func(cmd, target string) {
+				t.Helper()
+				npmWriteFile(t, bin+"/.pnpm-shim-v1-"+cmd+"-target", filepath.Join(bin, target))
+			}
 			script := func(cmd, target string) {
 				t.Helper()
+				if v.lines == shim {
+					npmWriteFile(t, filepath.Join(bin, cmd), shim)
+					beside(cmd, target)
+					return
+				}
 				quoted := target
 				if strings.Contains(v.lines, "'@'") {
 					quoted = strings.ReplaceAll(target, "'", `'\''`)
@@ -494,7 +505,7 @@ func TestPnpmCommands(t *testing.T) {
 			script("dead", to("z", "dead.js"))
 			script("pn", to("x", "pn.js"))
 			npmWriteFile(t, bin+"/pnpx", "#!/bin/sh\nexec \"${0%/*}/pnpm\" dlx \"$@\"\n") // pnpm setup's
-			npmWriteFile(t, bin+"/mine", "#!/bin/sh\necho mine\x00\n")
+			npmWriteFile(t, bin+"/mine", "#!/bin/sh\necho mine # .pnpm-shim-v1\x00\n")
 			npmWriteFile(t, bin+"/runs", "#!/bin/sh\nbasedir=/x\nexec "+pkgs["x"].Path+"/runs.js --mine \"$@\"\n\"$basedir/"+to("x", "runs.js")+"\" --mine \"$@\"\n")
 			for name, target := range map[string]string{"link": to("x", "link.js"), "old": "/nowhere/old"} {
 				if err := os.Symlink(target, filepath.Join(bin, name)); err != nil {
@@ -502,6 +513,13 @@ func TestPnpmCommands(t *testing.T) {
 				}
 			}
 			npmWriteFile(t, bin+"/dir/file", "")
+			npmWriteFile(t, bin+"/elf", "\x7fELF\x00mine")
+			if v.lines == shim {
+				// pnpm's files stay when the user puts something else at the name.
+				for _, cmd := range []string{"mine", "runs", "old", "dir", "elf", "gone"} {
+					beside(cmd, to("x", cmd+".js"))
+				}
+			}
 
 			c := &resource.Ctx{Context: context.Background()}
 			// Also when pnpm says the directory through a link.
@@ -523,10 +541,10 @@ func TestPnpmCommands(t *testing.T) {
 				if want := []string{"gone"}; !slices.Equal(g.Missing, want) {
 					t.Errorf("missing %q, want %q", g.Missing, want)
 				}
-				if want := []string{"dead", "dir", "mine", "old", "other", "runs"}; !slices.Equal(g.Others, want) {
+				if want := []string{"dead", "dir", "elf", "mine", "old", "other", "runs"}; !slices.Equal(g.Others, want) {
 					t.Errorf("others %q, want %q", g.Others, want)
 				}
-				if want := []string{"dead", "dir", "mine", "old", "runs"}; !slices.Equal(g.Foreign, want) {
+				if want := []string{"dead", "dir", "elf", "mine", "old", "runs"}; !slices.Equal(g.Foreign, want) {
 					t.Errorf("foreign %q, want %q", g.Foreign, want)
 				}
 			}
@@ -541,7 +559,7 @@ func TestPnpmCommands(t *testing.T) {
 			if err := p.unlinkLeft(c, g, map[string]string{"link": "link.js"}); err != nil {
 				t.Fatal(err)
 			}
-			for cmd, want := range map[string]bool{"js": false, "it's": true, "link": true, "mine": true, "runs": true, "other": true, "dir": true, "pn": false, "pnpx": true} {
+			for cmd, want := range map[string]bool{"js": false, "it's": true, "link": true, "mine": true, "runs": true, "other": true, "dir": true, "elf": true, "pn": false, "pnpx": true} {
 				if _, err := os.Lstat(filepath.Join(bin, cmd)); (err == nil) != want {
 					t.Errorf("%s left: %v, want %v", cmd, err == nil, want)
 				}

@@ -1082,6 +1082,15 @@ func (o pnpmOwn) put(own func(b, pkg string) string) string {
 	return o.look()
 }
 
+// isProblem fails the test unless a plan shows what is at b as a problem.
+func (o pnpmOwn) isProblem() {
+	o.h.t.Helper()
+	p := o.h.plan(o.cfg("1.0.0", false))
+	if want := "problems: <nil> -> [" + o.b + " is not tend-pnpm-" + o.name + "'s command]"; len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != want || summary(p) != "pnpm_package."+o.name+":update" {
+		o.h.t.Fatalf("%q: drift: %+v, changes: %s", o.look(), p.Drift, summary(p))
+	}
+}
+
 func pnpmOwnScript(b, _ string) string {
 	return `printf '#!/bin/sh\necho mine\n' > ` + b + " && chmod 700 " + b
 }
@@ -1117,10 +1126,7 @@ func TestPnpmPackageOwnPrograms(t *testing.T) {
 		} {
 			o := newPnpmOwn(h, v.name)
 			was := o.put(v.own)
-			p := h.plan(o.cfg("1.0.0", false))
-			if want := "problems: <nil> -> [" + o.b + " is not tend-pnpm-" + v.name + "'s command]"; len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != want || summary(p) != "pnpm_package."+v.name+":update" {
-				t.Fatalf("%q: drift: %+v, changes: %s", was, p.Drift, summary(p))
-			}
+			o.isProblem()
 			h.apply(o.cfg(v.to, true))
 			if a, got := h.as("tend-tester", o.a), o.look(); a != v.to+"\n" || got != was {
 				t.Fatalf("%s: %q, %q, was %q", v.to, a, got, was)
@@ -1178,6 +1184,53 @@ func TestPnpmPackageOwnProgramReplaced(t *testing.T) {
 		h.apply(h.graph(""))
 		if got := o.look(); got != was {
 			t.Fatalf("removed: %q, was %q", got, was)
+		}
+	})
+}
+
+// TestPnpmPackageProjectAware: from pnpm 12.3 on, the commands of a package that
+// the setting globalShims names, as it does node, bun and npm by default, are
+// copies of pnpm itself. They are the package's as others are: no problem, and gone
+// with the package or in a version without them; and a program of the user's own in
+// the place of one is a problem and stays.
+func TestPnpmPackageProjectAware(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tend-tester")
+		if v := strings.TrimSpace(pnpmAs(h, "tend-tester", "--version")); !strings.HasPrefix(v, "12.") {
+			t.Skipf("pnpm %s has only scripts", v)
+		}
+		pnpmRegistry(h)
+		pnpmAs(h, "tend-tester", `config set --global --json globalShims '{"tend-pnpm-bin":true}'`)
+		o := newPnpmOwn(h, "bin")
+		left := func() string { return h.sh("ls -A " + path.Dir(o.b)) }
+
+		h.apply(o.cfg("1.0.0", false))
+		if target := path.Dir(o.b) + "/.pnpm-shim-v1-" + path.Base(o.b) + "-target"; !h.exists(target) {
+			t.Fatalf("no %s: %s", target, left())
+		}
+		h.apply(o.cfg("2.0.0", false))
+		if got := h.as("tend-tester", o.a+"; "+o.b); got != "2.0.0\n2.0.0\n" {
+			t.Fatalf("2.0.0: %q", got)
+		}
+		h.apply(o.cfg("3.0.0", false)) // without b
+		if got := h.as("tend-tester", o.a); got != "3.0.0\n" || h.exists(o.b) {
+			t.Fatalf("3.0.0: %q, %s", got, left())
+		}
+		h.apply(h.graph(""))
+		if got := left(); got != "" {
+			t.Fatalf("left after a removal: %s", got)
+		}
+
+		was := o.put(pnpmOwnScript)
+		o.isProblem()
+		h.apply(o.cfg("2.0.0", true))
+		if a, got := h.as("tend-tester", o.a), o.look(); a != "2.0.0\n" || got != was {
+			t.Fatalf("problems ignored: %q, %q, was %q", a, got, was)
+		}
+		h.apply(h.graph(""))
+		if got := o.look(); got != was || left() != path.Base(o.b)+"\n" {
+			t.Fatalf("removed: %q, was %q, left: %s", got, was, left())
 		}
 	})
 }

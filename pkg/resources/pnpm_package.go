@@ -366,14 +366,26 @@ func (p pnpm) unlinkLeft(c *resource.Ctx, g pnpmGlobal, now map[string]string) e
 
 // leadsTo is a shell function that prints where the command $1 of pnpm's leads:
 // the target of a link, or the file that a script of pnpm's runs, both from the
-// command's directory; and nothing for any other file. The scripts give the file
-// after their own directory, in the last line that runs it: as "$basedir/<path>"
-// up to pnpm 11.28, as "$basedir_abs/<path>" in some of pnpm 12, and as
-// "$basedir_abs"/'<path>' since. From pnpm 11 on they end with a comment that has
-// the whole path, which stands in for a line that is written another way.
+// command's directory; and nothing for any other file. $1 has a slash.
+//
+// The scripts give the file after their own directory, in the last line that runs
+// it: as "$basedir/<path>" up to pnpm 11.28, as "$basedir_abs/<path>" in some of
+// pnpm 12, and as "$basedir_abs"/'<path>' since. From pnpm 11 on they end with a
+// comment that has the whole path, which stands in for a line that is written
+// another way.
+//
+// The command of a package that pnpm's setting globalShims names, by default node,
+// deno, bun and the package managers, runs the version that the project around it
+// pins. From pnpm 12.3 on it is no script but pnpm's own program, a link or a copy
+// that may be older than the pnpm there is, and the file beside it has the path.
+// That file stays when the user puts a program of their own at the name, so the
+// program has to be pnpm's too: it holds the name of that file.
 const leadsTo = `leads_to() {
 	if [ -L "$1" ]; then
 		readlink "$1"
+	elif [ -f "$1" ] && [ -f "${1%/*}/.pnpm-shim-v1-${1##*/}-target" ] &&
+		[ "$(head -c 2 "$1")" != '#!' ] && LC_ALL=C grep -qF .pnpm-shim-v1 "$1"; then
+		head -n 1 "${1%/*}/.pnpm-shim-v1-${1##*/}-target"
 	elif [ -f "$1" ]; then
 		head -c 65536 "$1" | sed -n -e 's|^.*"\$basedir\(_abs\)\{0,1\}/\([^"]*\)" *"\$@"$|\2|p' \
 			-e 's|^.*"\$basedir_abs"/'\''\([^'\'']*\)'\'' *"\$@"$|\1|p' -e 's|^# cmd-shim-target=||p' | head -n 1
