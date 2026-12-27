@@ -292,9 +292,9 @@ func TestReplacedGoesBeforeWhatItTriggers(t *testing.T) {
 		{"left by a failed apply, and replaced again", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{site("www"), mid("2"), d},
 			"kv.site:replace kv.mid:update kv.site:delete svc.d:trigger", "create www, update mid, delete web, delete app", "reload d", "mid=2 www=1"},
 		{"left by a failed apply, and renamed", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{page("web"), mid("2"), daemon(t, "d", "d", "kv.page reload", "kv.mid reload")},
-			"kv.site:delete kv.page:move kv.mid:update svc.d:trigger", "delete app, update mid", "reload d", "mid=2 web=1"},
+			"kv.page:move kv.mid:update kv.site:delete svc.d:trigger", "update mid, delete app", "reload d", "mid=2 web=1"},
 		{"left by a failed apply, and gone from the config", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{mid("2"), unlisted},
-			"kv.site:delete kv.site:delete kv.mid:update svc.d:trigger", "delete web, delete app, update mid", "reload d", "mid=2"},
+			"kv.site:delete kv.mid:update kv.site:delete svc.d:trigger", "delete web, update mid, delete app", "reload d", "mid=2"},
 		{"one of a for_each", []graph.Resource{instance("app"), mid("1"), d}, nil, []graph.Resource{instance("web"), mid("1"), d},
 			`kv.site["a"]:replace svc.d:trigger`, "create web, delete app", "reload d", "mid=1 web=1"},
 		{"no longer listed", []graph.Resource{site("app"), mid("1"), d}, nil, []graph.Resource{site("web"), mid("1"), unlisted},
@@ -329,14 +329,41 @@ func TestReplacedGoesBeforeWhatItTriggers(t *testing.T) {
 	}
 }
 
-// lastSource and unusedSource are sources that a daemon holds until its action.
+// lastSource and unusedSource are sources that a daemon holds until its action,
+// and firstSource is one whose old one makes way for the new one.
 type (
 	lastSource   struct{ dueSource }
 	unusedSource struct{ dueSource }
+	firstSource  struct{ dueSource }
 )
 
-func (lastSource) DeleteLast()     {}
-func (unusedSource) DeleteUnused() {}
+func (lastSource) DeleteLast()           {}
+func (unusedSource) DeleteUnused()       {}
+func (firstSource) DeleteBeforeReplace() {}
+
+// newOrderHost is a dueHost with those types.
+func newOrderHost(t *testing.T) *dueHost {
+	h := newDueHost(t)
+	src := dueSource{h.kv(), h}
+	h.engine.Registry["last"] = resource.Define[kvSpec, kvObserved, kvData]("last", "", false, lastSource{src})
+	h.engine.Registry["unused"] = resource.Define[kvSpec, kvObserved, kvData]("unused", "", false, unusedSource{src})
+	h.engine.Registry["first"] = resource.Define[kvSpec, kvObserved, kvData]("first", "", false, firstSource{src})
+	return h
+}
+
+// order applies rs and returns what it did, each "<address>:<action>", and the
+// error.
+func (h *dueHost) order(rs ...graph.Resource) (string, error) {
+	var order []string
+	h.engine.OnEvent = func(e Event) {
+		if e.Kind == "start" {
+			order = append(order, e.Address+":"+string(e.Action))
+		}
+	}
+	defer func() { h.engine.OnEvent = nil }()
+	_, err := h.tryApply(rs...)
+	return strings.Join(order, " "), err
+}
 
 // TestReplacedGoesAfterWhatHoldsIt: the removal of an image fails while a
 // container runs it, and that of a user while a service runs as them. The old one
@@ -344,44 +371,114 @@ func (unusedSource) DeleteUnused() {}
 // old one was made from. A source that nothing holds still goes before.
 func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
 	for _, typ := range []string{"last", "unused"} {
-		held := func(key, dep string) graph.Resource {
-			r := resOfType(t, typ, "image", key, "1")
+		held := func(name, key, dep string) graph.Resource {
+			r := resOfType(t, typ, name, key, "1")
 			r.TriggeredBy = []string{dep}
 			return r
 		}
 		d := daemon(t, "d", "d", typ+".image restart", "kv.conf restart")
 		sources := func(repo, image, conf string) []graph.Resource {
-			return []graph.Resource{res(t, "repo", repo, "1"), held(image, "kv.repo"), res(t, "conf", conf, "1"), d}
+			return []graph.Resource{res(t, "repo", repo, "1"), held("image", image, "kv.repo"), res(t, "conf", conf, "1"), d}
 		}
+		renamed := []graph.Resource{res(t, "repo", "r1", "1"), held("img", "i2", "kv.repo"), res(t, "conf", "c1", "1"),
+			daemon(t, "d", "d", typ+".img restart", "kv.conf restart")}
+		gone := []graph.Resource{res(t, "repo", "r1", "1"), res(t, "conf", "c1", "1"), daemon(t, "d", "d", "kv.conf restart")}
 		for _, tc := range []struct {
-			name  string
-			after []graph.Resource
-			want  string
+			name          string
+			failed, after []graph.Resource // the first in the action of the daemon
+			want          string
 		}{
-			{"alone", sources("r1", "i2", "c1"), "TYPE.image:replace svc.d:trigger TYPE.image:delete"},
-			{"with what it is made from", sources("r2", "i2", "c1"),
+			{"alone", nil, sources("r1", "i2", "c1"), "TYPE.image:replace svc.d:trigger TYPE.image:delete"},
+			{"with what it is made from", nil, sources("r2", "i2", "c1"),
 				"kv.repo:replace TYPE.image:replace svc.d:trigger TYPE.image:delete kv.repo:delete"},
-			{"with one that nothing holds", sources("r1", "i2", "c2"),
+			{"with one that nothing holds", nil, sources("r1", "i2", "c2"),
 				"TYPE.image:replace kv.conf:replace kv.conf:delete svc.d:trigger TYPE.image:delete"},
+			{"left by a failed apply", sources("r1", "i2", "c1"), sources("r1", "i2", "c1"), "svc.d:trigger TYPE.image:delete"},
+			{"left by a failed apply, and renamed", sources("r1", "i2", "c1"), renamed, "TYPE.img:move svc.d:trigger TYPE.image:delete"},
+			{"left by a failed apply, and gone from the config", sources("r1", "i2", "c1"), gone, "TYPE.image:delete svc.d:trigger TYPE.image:delete"},
 		} {
 			t.Run(typ+", "+tc.name, func(t *testing.T) {
-				h := newDueHost(t)
-				src := dueSource{h.kv(), h}
-				h.engine.Registry["last"] = resource.Define[kvSpec, kvObserved, kvData]("last", "", false, lastSource{src})
-				h.engine.Registry["unused"] = resource.Define[kvSpec, kvObserved, kvData]("unused", "", false, unusedSource{src})
+				h := newOrderHost(t)
 				h.apply(sources("r1", "i1", "c1")...)
-				var order []string
-				h.engine.OnEvent = func(e Event) {
-					if e.Kind == "start" {
-						order = append(order, e.Address+":"+string(e.Action))
-					}
+				if tc.failed != nil {
+					h.fail["trigger d"] = "before"
+					h.fails(tc.failed...)
 				}
-				h.apply(tc.after...)
-				if got, want := strings.Join(order, " "), strings.ReplaceAll(tc.want, "TYPE", typ); got != want {
-					t.Errorf("got  %s\nwant %s", got, want)
+				got, err := h.order(tc.after...)
+				if want := strings.ReplaceAll(tc.want, "TYPE", typ); got != want || err != nil {
+					t.Errorf("got  %s, %v\nwant %s", got, err, want)
 				}
 				h.settled(tc.after...)
 			})
 		}
+	}
+}
+
+// TestReplacedKeepsItsReplacedDependent: a source and what depends on it are both
+// replaced. The old dependent goes before the old source, but not before the new
+// dependent is there: what the source triggers in between waits for that, and
+// when it cannot wait, the old source stays until later.
+func TestReplacedKeepsItsReplacedDependent(t *testing.T) {
+	after := func(r graph.Resource, deps ...string) graph.Resource {
+		r.DependsOn = deps
+		return r
+	}
+	conf := func(v string) graph.Resource { return res(t, "conf", "conf"+v, "1") }
+	app := func(v string) graph.Resource { return after(res(t, "app", "app"+v, "1"), "kv.conf") }
+	first := func(v string) graph.Resource {
+		return after(resOfType(t, "first", "app", "app"+v, "1"), "kv.conf")
+	}
+	check := daemon(t, "check", "check", "kv.conf reload")
+	last := after(daemon(t, "last", "last", "kv.conf reload"), "kv.app")
+	for _, tc := range []struct {
+		name   string
+		config func(v string) []graph.Resource
+		want   string
+	}{
+		{"the action in between", func(v string) []graph.Resource { return []graph.Resource{conf(v), check, app(v)} },
+			"kv.conf:replace kv.app:replace kv.app:delete kv.conf:delete svc.check:trigger"},
+		{"the action after both", func(v string) []graph.Resource { return []graph.Resource{conf(v), app(v), check} },
+			"kv.conf:replace kv.app:replace kv.app:delete kv.conf:delete svc.check:trigger"},
+		{"the dependent needs the action", func(v string) []graph.Resource {
+			return []graph.Resource{conf(v), check, after(app(v), "kv.conf", "svc.check")}
+		}, "kv.conf:replace svc.check:trigger kv.app:replace kv.app:delete kv.conf:delete"},
+		{"the dependent needs one action, not the other", func(v string) []graph.Resource {
+			return []graph.Resource{conf(v), check, after(app(v), "kv.conf", "svc.check"), last}
+		}, "kv.conf:replace svc.check:trigger kv.app:replace kv.app:delete kv.conf:delete svc.last:trigger"},
+		{"another one does not", func(v string) []graph.Resource {
+			return []graph.Resource{res(t, "site", "site"+v, "1"), daemon(t, "web", "web", "kv.site reload"), conf(v), check,
+				after(app(v), "kv.conf", "svc.check"), after(res(t, "page", "page"+v, "1"), "kv.site")}
+		}, "kv.site:replace kv.page:replace kv.page:delete kv.site:delete svc.web:trigger kv.conf:replace svc.check:trigger kv.app:replace kv.app:delete kv.conf:delete"},
+		{"the dependent is what the source triggers", func(v string) []graph.Resource {
+			return []graph.Resource{conf(v), daemon(t, "d", "d"+v, "kv.conf reload")}
+		}, "kv.conf:replace svc.d:replace svc.d:delete kv.conf:delete"},
+		{"the dependent makes way for the new one", func(v string) []graph.Resource { return []graph.Resource{conf(v), check, first(v)} },
+			"kv.conf:replace first.app:delete first.app:replace kv.conf:delete svc.check:trigger"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOrderHost(t)
+			h.apply(tc.config("1")...)
+			got, err := h.order(tc.config("2")...)
+			if got != tc.want || err != nil {
+				t.Errorf("got  %s, %v\nwant %s", got, err, tc.want)
+			}
+			h.settled(tc.config("2")...)
+
+			// Whatever fails, a dependent is on the host, and the next apply ends it.
+			for _, failing := range []string{"trigger check", "create app2", "create d2", "delete app1", "delete conf1"} {
+				h := newOrderHost(t)
+				h.apply(tc.config("1")...)
+				h.fail[failing] = "before"
+				if _, err := h.order(tc.config("2")...); err == nil {
+					continue // it does not come to that
+				}
+				if h.host["app1"]+h.host["app2"]+h.host["d1"]+h.host["d2"] == "" && !strings.Contains(tc.want, "first.app") {
+					t.Errorf("after a failure to %s the host has neither dependent: %v", failing, h.host)
+				}
+				clear(h.fail)
+				h.apply(tc.config("2")...)
+				h.settled(tc.config("2")...)
+			}
+		})
 	}
 }

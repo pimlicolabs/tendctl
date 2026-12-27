@@ -87,10 +87,12 @@ type Ctx struct {
 	// removal.
 	Removing map[string]any
 	// RemovedLast holds "<type> <id>" of every record the plan deletes only
-	// once the resources in the config are applied, or, of a replaced
-	// resource, once the new one is and before what it triggers: its removal
-	// finds them on the host, as RemovalChecker's CheckRemovals must know. It
-	// is set for that call.
+	// once the resources in the config are applied, such as the old one of a
+	// replaced resource: its removal finds them on the host, as
+	// RemovalChecker's CheckRemovals must know. A replaced one that goes
+	// before what it triggers is in it too, and finds its own replacement but
+	// not all that comes later, unless its type is a DeleteUnused or
+	// DeleteLast one. It is set for that call.
 	RemovedLast map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
@@ -393,11 +395,13 @@ type DeleteLast interface{ DeleteLast() }
 
 // DeleteUnused marks a type whose removal fails, or leaves a part, while
 // something uses what it manages, such as a user who runs a process, or a
-// filesystem with an open file. A replaced record is otherwise removed before a
+// filesystem with an open file, or while there is no other, such as the last
+// key that logs root in. A replaced record is otherwise removed before a
 // resource whose triggered_by lists it is applied, so that the trigger's action
 // does not find the old beside the new. One of this type, or of a DeleteLast
 // type, is removed after the resources in the config are applied, and what it
-// depends on after it: that action can be the restart that lets go of it.
+// depends on after it: that action can be the restart that lets go of it, and a
+// later resource the other one.
 type DeleteUnused interface{ DeleteUnused() }
 
 // NeedsSystemd marks a type none of whose resources can be applied where

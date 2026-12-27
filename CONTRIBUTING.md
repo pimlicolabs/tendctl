@@ -70,8 +70,8 @@ one of three kinds, which can depend on the spec:
 - When the ID changes, the new one is made first, but for a `DeleteBeforeReplace` type. The
   old one goes before what lists the resource in `triggered_by`, so that a service does not
   read both, and otherwise at the end. A type whose removal fails while something uses the
-  thing says so (`DeleteUnused`, as `user` and `mount`, or `DeleteLast`): its old one always
-  goes at the end.
+  thing, or while there is no other, says so (`DeleteUnused`, as `user` and `authorized_key`,
+  or `DeleteLast`): its old one always goes at the end.
 - The plan says what a removal takes along or why it cannot go ahead (`RemovalChecker`).
   What stays because something needs it is logged.
 - A type that looks for what no resource declares, other than by path (`homebrew`), is a

@@ -104,11 +104,13 @@ systemd_service "nginx" {
 }
 
 // TestTriggerAfterAPathChanged: what a file triggers finds it at its new path
-// alone, also after an apply that failed before it deleted the old one.
+// alone, also after an apply that failed before it deleted the old one. So it is
+// with a file that depends on that one and moves too, though it comes later in
+// the config: its old one goes first, but not before the new one is there.
 func TestTriggerAfterAPathChanged(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		dir := h.scratch("moved")
-		h.sh("mkdir " + dir + "/conf")
+		h.sh("mkdir " + dir + "/conf " + dir + "/app")
 		cfg := func(name, between string) *graph.Graph {
 			return h.graph(between + `
 file "site" {
@@ -116,19 +118,24 @@ file "site" {
   content = "x"
 }
 exec "reader" {
-  command      = "ls ` + dir + `/conf > ` + dir + `/read && test $(ls ` + dir + `/conf | wc -l) -eq 1"
+  command      = "cd ` + dir + ` && ls conf app > read && test $(ls conf | wc -l) -eq 1"
   creates      = "` + dir + `/read"
   undo         = "rm -f ` + dir + `/read"
   triggered_by = file.site
+}
+file "app" {
+  path       = "` + dir + "/app/" + name + `"
+  content    = "x"
+  depends_on = file.site
 }`)
 		}
-		step := func(name, plan string) {
+		step := func(name, plan, app string) {
 			t.Helper()
 			want(t, "the plan", summary(h.apply(cfg(name, ""))), plan)
-			want(t, "what the exec read", h.sh("cat "+dir+"/read"), name+"\n")
+			want(t, "what the exec read", h.sh("cat "+dir+"/read"), "app:\n"+app+"\nconf:\n"+name+"\n")
 		}
-		step("app.conf", "file.site:create exec.reader:create")
-		step("web.conf", "file.site:replace exec.reader:trigger")
+		step("app.conf", "file.site:create exec.reader:create file.app:create", "")
+		step("web.conf", "file.site:replace file.app:replace exec.reader:trigger", "web.conf\n")
 
 		_, _, err := h.tryApply(cfg("www.conf", `
 exec "between" {
@@ -142,7 +149,7 @@ exec "between" {
 			t.Fatalf("err = %v", err)
 		}
 		want(t, "after the failure", h.sh("ls "+dir+"/conf"), "web.conf\nwww.conf\n")
-		step("www.conf", "file.site:delete exec.reader:trigger")
+		step("www.conf", "file.app:create file.app:delete file.site:delete exec.reader:trigger", "www.conf\n")
 	})
 }
 
