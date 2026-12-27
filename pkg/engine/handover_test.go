@@ -270,6 +270,98 @@ func TestFileTendMadeIsNotAdopted(t *testing.T) {
 	}
 }
 
+// TestHandedOverByAFailedApply: the text of a file resource goes into one that
+// was a setting until now, and the apply fails before that has its turn. tend
+// still knows that it made the file: the next apply makes the other its own, the
+// old config goes on as it was, and an empty one deletes the file.
+func TestHandedOverByAFailedApply(t *testing.T) {
+	const file = "file \"f\" {\n path = \"DIR/a.unit\"\n content = \"v\"\n OWN}\n"
+	unit := func(value string) string {
+		return "unit \"a\" {\n key = \"a\"\n value = \"" + value + "\"\n depends_on = fake_note.n\n}\n"
+	}
+	note := func(text, fail string) string {
+		return "fake_note \"n\" {\n name = \"DIR/n\"\n text = \"" + text + "\"\n fail = " + fail + "\n}\n"
+	}
+	for _, tc := range []struct {
+		name          string
+		before, value string // what is in the config with the file, and the text that takes its place
+		plan          string
+		handed        bool // the file stays for the unit, which was in the config
+	}{
+		{"a setting until now", unit(""), "v", "file.f:delete fake_note.n:update", true},
+		{"a setting until now, with other text", unit(""), "w", "file.f:delete fake_note.n:update unit.a:update", true},
+		{"new", "", "v", "file.f:delete fake_note.n:update unit.a:create", false},
+		{"new, with other text", "", "w", "file.f:delete fake_note.n:update unit.a:create", false},
+	} {
+		// failed is an engine whose apply of the text's move failed twice.
+		failed := func(t *testing.T) *watched {
+			w := watch(t)
+			w.e.Registry["unit"] = resource.Define[kvSpec, kvObserved, placedData]("unit", "", false,
+				diskImpl{files: func(key string) []string { return []string{w.dir + "/" + key + ".unit"} }})
+			w.apply("the file", file+note("1", "false")+tc.before)
+			after := note("2", "true") + unit(tc.value)
+			for i := range 2 {
+				want := tc.plan
+				if i > 0 && !tc.handed {
+					want = strings.TrimPrefix(want, "file.f:delete ") // it is gone
+				}
+				if got := actions(w.plan("the move", after)); got != want {
+					t.Errorf("plan %d: %s, want %s", i+1, got, want)
+				}
+				if _, err := w.e.Apply(context.Background(), w.graph(after), nil); err == nil || !strings.HasPrefix(err.Error(), "fake_note.n: ") {
+					t.Fatalf("got %v, want a failure of fake_note.n", err)
+				}
+			}
+			return w
+		}
+		there := func(w *watched) bool {
+			_, err := os.Lstat(w.dir + "/a.unit")
+			return err == nil
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			w := failed(t)
+			if there(w) != tc.handed {
+				t.Errorf("the file is there: %v", there(w))
+			}
+			w.apply("repaired", note("2", "false")+unit(tc.value))
+			if p := w.plan("repaired", note("2", "false")+unit(tc.value)); !p.Done() || p.HasDrift() {
+				t.Errorf("not converged: %s, drift %+v", actions(p), p.Drift)
+			}
+			st, err := w.e.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(allRecords(st)) != 2 || st.Resources["unit.a"].Ownership != state.Owned {
+				t.Errorf("records %+v", allRecords(st))
+			}
+			// apply fails when something needs a decision.
+			w.apply("removed", note("2", "false"))
+			if there(w) {
+				t.Error("the file is left")
+			}
+		})
+		t.Run(tc.name+", then the old config", func(t *testing.T) {
+			w := failed(t)
+			old := file + note("1", "false") + tc.before
+			if got := actions(w.plan("the old config", old)); tc.handed && got != "" || strings.Contains(got, "adopt") {
+				t.Errorf("plan: %s", got)
+			}
+			w.apply("the old config", old)
+			w.apply("removed", "")
+			if there(w) {
+				t.Error("the file is left")
+			}
+		})
+		t.Run(tc.name+", then neither", func(t *testing.T) {
+			w := failed(t)
+			w.apply("removed", "")
+			if there(w) {
+				t.Error("the file is left")
+			}
+		})
+	}
+}
+
 // laxImpl is diskImpl that takes a link for a file, as supervisor_program
 // does.
 type laxImpl struct{ diskImpl }

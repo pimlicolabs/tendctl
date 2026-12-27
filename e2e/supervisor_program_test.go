@@ -486,6 +486,41 @@ supervisor_program "p" {
 		h.undecided(h.graph(""), "supervisor_program.p")
 		apply("supervisor_program.p:delete", removed("supervisor_program.p", "delete"))
 		gone(path)
+
+		// The file resource comes before what the program's removal waits for,
+		// and loads the program again after it. An apply that fails then does
+		// not have the next one stop it.
+		other := "/run/tend-handed-other"
+		h.fixture("true", "rm -f "+other+" "+other+"-ready")
+		needed := `
+file "other" {
+  path    = "` + other + `"
+  content = ""
+}`
+		apply("file.other:create supervisor_program.p:create", needed, strings.Replace(program("tend-handed"), "\n}", "\n  depends_on = [file.other]\n}", 1))
+		h.sh("rm " + other)
+		after := h.graph(file("") + needed + `
+exec "load" {
+  command      = "supervisorctl -c ` + conf + ` update tend-handed"
+  creates      = "` + other + `"
+  irreversible = true
+  triggered_by = [file.program]
+  depends_on   = [file.other]
+}
+
+exec "fail" {
+  command      = "test -e ` + other + `-ready"
+  unless       = "test -e ` + other + `-ready"
+  irreversible = true
+  depends_on   = [exec.load]
+}`)
+		h.fails(after, "exec.fail")
+		pids := h.runningPids("tend-handed")
+		h.sh("touch " + other + "-ready")
+		h.apply(after)
+		if got := h.runningPids("tend-handed"); !slices.Equal(got, pids) {
+			t.Fatalf("the program was stopped again: pids %q, then %q", pids, got)
+		}
 	})
 }
 

@@ -511,7 +511,10 @@ func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, _
 	if err != nil {
 		return err
 	}
-	return l.remove(c, s.Name, leftToAnother(c, l.program(s.Name)))
+	keepFile := leftToAnother(c, l.program(s.Name))
+	// Once: the next apply would stop the program that the kept file runs by then.
+	c.Left = false
+	return l.remove(c, s.Name, keepFile)
 }
 
 // remove stops the program and unloads it, after deleting its file unless

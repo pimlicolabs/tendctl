@@ -675,6 +675,47 @@ func visitedBy(t *testing.T, walk func(*resource.Ctx, string, func(treeEntry) er
 	return got
 }
 
+// TestDeleteLeftToAnother: what another resource manages by now stays, and so
+// does the record that says tend made it, until that one has had its turn.
+func TestDeleteLeftToAnother(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x")
+	for name, tc := range map[string]struct {
+		make func() error
+		del  func(c *resource.Ctx) error
+	}{
+		"file": {
+			func() error { return os.WriteFile(path, nil, 0o644) },
+			func(c *resource.Ctx) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, placed{}) },
+		},
+		"download": {
+			func() error { return os.WriteFile(path, nil, 0o644) },
+			func(c *resource.Ctx) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, placed{}) },
+		},
+		"symlink": {
+			func() error { return os.Symlink("target", path) },
+			func(c *resource.Ctx) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, placed{}) },
+		},
+		"directory": {
+			func() error { return os.Mkdir(path, 0o755) },
+			func(c *resource.Ctx) error { return dirImpl{}.Delete(c, &DirectorySpec{Path: path}, placed{}) },
+		},
+	} {
+		must(t, tc.make())
+		at := map[string]bool{path: true}
+		c := &resource.Ctx{Context: context.Background(), Managed: at}
+		must(t, tc.del(c))
+		if _, err := os.Lstat(path); err != nil || !c.Left {
+			t.Errorf("%s of another resource: %v, Left %v", name, err, c.Left)
+		}
+		// It leaves the config too: nobody goes on with it.
+		c = &resource.Ctx{Context: context.Background(), Managed: at, Leaving: at}
+		must(t, tc.del(c))
+		if _, err := os.Lstat(path); !os.IsNotExist(err) || c.Left {
+			t.Errorf("%s of none: %v, Left %v", name, err, c.Left)
+		}
+	}
+}
+
 func TestWalkTree(t *testing.T) {
 	root, _, c := ownersTree(t)
 

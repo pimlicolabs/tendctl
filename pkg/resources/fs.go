@@ -112,12 +112,15 @@ func stayingUnder(c *resource.Ctx, dir string) bool {
 
 // leftToAnother reports whether the file at path stays when a resource's
 // removal would delete it: another resource, which stays in the config,
-// manages it by now.
+// manages it by now. That one may not have had its turn, such as a
+// systemd_service that gets a unit_file: the record of the removed one says
+// until then that tend made the file (resource.Ctx.Left).
 func leftToAnother(c *resource.Ctx, path string) bool {
 	if !staying(c, path) {
 		return false
 	}
 	c.Logf("keeping %s: another resource manages it", path)
+	c.Left = true
 	return true
 }
 
