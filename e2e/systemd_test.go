@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1660,10 +1661,11 @@ func TestSystemdServiceSocketOfARunningService(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.fixture(`cd /etc/systemd/system
 printf '[Unit]\nPartOf=tend-held.service\nStartLimitIntervalSec=0\n[Service]\nExecStart=/usr/bin/sleep 10002\n' > tend-held-worker.service
+printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStart=/usr/bin/sleep 10003\n' > tend-held-side.service
 printf '[Unit]\nStartLimitIntervalSec=0\n[Socket]\nListenStream=127.0.0.1:18112\nService=tend-held.service\n' > tend-held-other.socket
 systemctl daemon-reload`,
-			`for unit in tend-held-other.socket tend-held-worker.service tend-held.service; do systemctl stop $unit 2>/dev/null; done
-rm -f /etc/systemd/system/tend-held-worker.service /etc/systemd/system/tend-held-other.socket /run/tend-held.sock; systemctl daemon-reload`)
+			`for unit in tend-held-other.socket tend-held-worker.service tend-held-side.service tend-held.service; do systemctl stop $unit 2>/dev/null; done
+rm -f /etc/systemd/system/tend-held-worker.service /etc/systemd/system/tend-held-side.service /etc/systemd/system/tend-held-other.socket /run/tend-held.sock; systemctl daemon-reload`)
 		cfg := func(listen, conf string) *graph.Graph {
 			return h.graph(`
 file "conf" {
@@ -1678,6 +1680,7 @@ systemd_service "s" {
   unit_file = <<-EOT
     [Unit]
     StartLimitIntervalSec=0
+    PropagatesStopTo=tend-held-side.service
     [Service]
     ExecStartPre=/usr/bin/test ! -S /run/tend-held.sock
     ExecStart=/usr/bin/sleep 10001
@@ -1705,8 +1708,8 @@ systemd_service "socket" {
 		// all runs, the service anew, and the socket listens on one of the two ports.
 		check := func(what, listen string) {
 			t.Helper()
-			if got := h.sh("systemctl is-active tend-held.socket tend-held-other.socket tend-held.service tend-held-worker.service || true"); got != "active\nactive\nactive\nactive\n" {
-				t.Fatalf("%s: the socket, the other one, the service and its worker: %q", what, got)
+			if got := h.sh("systemctl is-active tend-held.socket tend-held-other.socket tend-held.service tend-held-worker.service tend-held-side.service || true"); got != "active\nactive\nactive\nactive\nactive\n" {
+				t.Fatalf("%s: the socket, the other one, the service and the two that stop with it: %q", what, got)
 			}
 			before := pid
 			if pid = h.sh("systemctl show -p MainPID --value tend-held.service"); pid == before {
@@ -1720,7 +1723,7 @@ systemd_service "socket" {
 		h.apply(cfg(first, "1"))
 		// A connection that nobody takes: the other socket would start the service
 		// again as soon as it stops.
-		h.sh("systemctl start tend-held-other.socket; bash -c ': < /dev/tcp/127.0.0.1/18112'; systemctl start tend-held.service tend-held-worker.service")
+		h.sh("systemctl start tend-held-other.socket; bash -c ': < /dev/tcp/127.0.0.1/18112'; systemctl start tend-held.service tend-held-worker.service tend-held-side.service")
 		check("before", first)
 
 		g := cfg(second, "1")
@@ -1836,6 +1839,150 @@ systemd_service "socket" {
 	})
 }
 
+// systemd forgets a socket that does not run and that nothing enables, and then
+// cannot reset its count of starts.
+func TestSystemdServiceSocketNotEnabled(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture(`printf '[Service]\nExecStart=/usr/bin/sleep 10001\n' > /etc/systemd/system/tend-lone.service
+systemctl daemon-reload; systemctl start tend-lone.service`,
+			`systemctl stop tend-lone.service; rm -f /etc/systemd/system/tend-lone.service; systemctl daemon-reload`)
+		cfg := func(listen, conf string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-lone.conf"
+  content = "` + conf + `"
+}
+
+systemd_service "socket" {
+  name         = "tend-lone.socket"
+  enabled      = false
+  unit_file    = "[Socket]\nListenStream=` + listen + `\n"
+  restarted_by = file.conf
+}`)
+		}
+		for _, k := range []struct{ listen, conf string }{{"127.0.0.1:18117", "1"}, {"127.0.0.1:18118", "1"}, {"127.0.0.1:18118", "2"}} {
+			h.apply(cfg(k.listen, k.conf))
+			if got := h.sh("systemctl is-active tend-lone.socket tend-lone.service || true"); got != "active\nactive\n" {
+				t.Fatalf("%+v: the socket and the service: %q", k, got)
+			}
+			if got := listening(h, "127.0.0.1:18117", "127.0.0.1:18118"); got != k.listen {
+				t.Fatalf("listens on %q, want %q", got, k.listen)
+			}
+		}
+	})
+}
+
+// Clients that keep connecting, and a path unit whose file is there, start the
+// service again as soon as they can. The socket and the others of the service all
+// come back, also when the old file does.
+func TestSystemdServiceSocketOfABusyService(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture(`cd /etc/systemd/system; touch /run/tend-busy.queue
+printf '[Service]\nExecStart=/usr/bin/sleep 10001\n' > tend-busy.service
+printf '[Socket]\nListenStream=127.0.0.1:18122\nService=tend-busy.service\n' > tend-busy-other.socket
+printf '[Path]\nPathExists=/run/tend-busy.queue\n' > tend-busy.path
+printf '[Service]\nStandardError=null\nExecStart=/bin/bash -c "while :; do timeout 0.2 bash -c \\": < /dev/tcp/127.0.0.1/%%i\\"; done"\n' > tend-busy-client@.service
+systemctl daemon-reload; systemctl start tend-busy-client@18120.service tend-busy-client@18121.service tend-busy-client@18122.service tend-busy-other.socket tend-busy.path`,
+			`systemctl stop 'tend-busy-client@*.service' tend-busy-other.socket tend-busy.path tend-busy.service
+cd /etc/systemd/system; rm -f /run/tend-busy.queue tend-busy.service tend-busy-other.socket tend-busy.path tend-busy-client@.service; systemctl daemon-reload`)
+		cfg := func(listen, conf string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-busy.conf"
+  content = "` + conf + `"
+}
+
+systemd_service "socket" {
+  name         = "tend-busy.socket"
+  unit_file    = <<-EOT
+    [Socket]
+    ListenStream=` + listen + `
+    [Install]
+    WantedBy=sockets.target
+  EOT
+  restarted_by = file.conf
+}`)
+		}
+		check := func(what string) {
+			t.Helper()
+			if got := h.sh("systemctl is-active tend-busy.socket tend-busy-other.socket tend-busy.path tend-busy.service || true"); got != "active\nactive\nactive\nactive\n" {
+				t.Fatalf("%s: the socket, the other one, the path and the service: %q", what, got)
+			}
+		}
+		const first, second = "127.0.0.1:18120", "127.0.0.1:18121"
+		for i, listen := range []string{first, second, first, second} {
+			h.apply(cfg(listen, "0"))
+			check("change " + strconv.Itoa(i))
+		}
+		for _, conf := range []string{"1", "2", "3", "4"} {
+			h.apply(cfg(second, conf))
+			check("trigger " + conf)
+		}
+		for i := range 3 {
+			if err := mountApplyErr(h, cfg("127.0.0.1:22", "4")); err == nil {
+				t.Fatal("listens on a port in use")
+			}
+			check("failure " + strconv.Itoa(i))
+			if p := h.plan(cfg(second, "4")); !p.Empty() || p.HasDrift() {
+				t.Fatalf("plan after failure %d: %+v", i, p)
+			}
+		}
+	})
+}
+
+// A socket gets another service, and the one it had does not start without it.
+// That one stays stopped, unless the old file goes back.
+func TestSystemdServiceSocketLeavesItsService(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture(`cd /etc/systemd/system
+for n in blue green; do printf '[Service]\nType=forking\nRestart=on-failure\nExecStart=/bin/bash -c "[[ $$LISTEN_FDS ]] && { sleep 10001 & }"\n' > tend-$n.service; done
+systemctl daemon-reload`,
+			`systemctl stop tend-blue.service tend-green.service; rm -f /etc/systemd/system/tend-blue.service /etc/systemd/system/tend-green.service; systemctl daemon-reload`)
+		cfg := func(listen, service string) *graph.Graph {
+			return h.graph(`
+systemd_service "socket" {
+  name      = "tend-front.socket"
+  unit_file = <<-EOT
+    [Socket]
+    ListenStream=` + listen + `
+    Service=` + service + `
+    [Install]
+    WantedBy=sockets.target
+  EOT
+}`)
+		}
+		check := func(what, want string) {
+			t.Helper()
+			if got := strings.Fields(h.sh("systemctl is-active tend-front.socket tend-blue.service tend-green.service || true")); strings.Join(got, " ") != want {
+				t.Fatalf("%s: the socket and the services: %q, want %q", what, got, want)
+			}
+		}
+		const addr = "127.0.0.1:18123"
+		h.apply(cfg(addr, "tend-blue.service"))
+		h.sh("systemctl start tend-blue.service")
+		check("before", "active active inactive")
+
+		if err := mountApplyErr(h, cfg("127.0.0.1:22", "tend-green.service")); err == nil {
+			t.Fatal("listens on a port in use")
+		}
+		check("a port in use", "active active inactive")
+
+		logs, err := mountApplyLogs(h, cfg(addr, "tend-green.service"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "leaving tend-blue.service stopped"; !strings.Contains(logs, want) {
+			t.Errorf("no %q in the log:\n%s", want, logs)
+		}
+		check("another service", "active inactive inactive")
+		if p := h.plan(cfg(addr, "tend-green.service")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		h.sh("systemctl start tend-green.service")
+		check("the other one starts", "active inactive active")
+	})
+}
+
 // With Accept=yes, a service serves one connection, such as the one tend came
 // through, and does not keep the socket from starting: it runs on, also when the
 // socket fails to start.
@@ -1901,7 +2048,7 @@ systemd_service "socket" {
 func TestUserServiceSocketOfARunningService(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.lingering("tend-linger")
-		h.as("tend-linger", `mkdir -p ~/.config/systemd/user && cd ~/.config/systemd/user && printf "[Service]\nExecStart=/usr/bin/sleep infinity\n" > tend-user.service && printf "[Socket]\nListenStream=%%t/tend-user.sock\n[Install]\nWantedBy=sockets.target\n" > tend-user.socket`)
+		h.as("tend-linger", `mkdir -p ~/.config/systemd/user && cd ~/.config/systemd/user && printf "[Service]\nExecStart=/usr/bin/sleep infinity\n" > tend-user.service && printf "[Socket]\nListenStream=%%t/tend-user.sock\n[Install]\nWantedBy=sockets.target\n" > tend-user.socket && printf "[Socket]\nListenStream=%%t/tend-user-2.sock\nService=tend-user.service\n" > tend-user-2.socket`)
 		userctl := func(cmd string) string {
 			t.Helper()
 			return h.as("tend-linger", "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user "+cmd)
@@ -1921,11 +2068,12 @@ systemd_service "mine" {
 }`)
 		}
 		h.apply(cfg("1"))
+		userctl("start tend-user-2.socket")
 		userctl("start tend-user.service")
 		pid := userctl("show -p MainPID tend-user.service")
 		h.apply(cfg("2"))
-		if got := userctl("is-active tend-user.socket tend-user.service || true"); got != "active\nactive\n" {
-			t.Fatalf("the socket and the service: %q", got)
+		if got := userctl("is-active tend-user.socket tend-user-2.socket tend-user.service || true"); got != "active\nactive\nactive\n" {
+			t.Fatalf("the socket, the other one and the service: %q", got)
 		}
 		if userctl("show -p MainPID tend-user.service") == pid {
 			t.Fatal("the service did not start again")

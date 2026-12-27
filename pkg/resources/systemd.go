@@ -76,7 +76,7 @@ type unitImpl struct{}
 
 // SystemdService manages a systemd unit.
 var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]("systemd_service",
-	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service, also one that is not in the config, and starts it again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
+	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service and its other sockets, also when they are not in the config, and starts them again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
 	false, unitImpl{})
 
 func (unitImpl) NeedsSystemd() {}
@@ -92,16 +92,16 @@ func (unitImpl) ID(s *SystemdServiceSpec) string {
 	return s.Name
 }
 
-// systemctl runs systemctl against the unit's service manager: the system's,
-// or the user's, as the user, through their runtime directory. (systemctl
-// --machine=<user>@.host would need systemd 248; EL8 has 239.)
+// systemctl runs systemctl against the unit's service manager.
 func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string, error) {
-	return s.systemctlEnv(c, nil, args...)
+	return s.run(c, nil, "systemctl", args...)
 }
 
-// systemctlEnv is systemctl with more variables in its environment.
-func (s *SystemdServiceSpec) systemctlEnv(c *resource.Ctx, env []string, args ...string) (string, error) {
-	cmd := resource.Command{Name: "systemctl", Args: args, Env: env}
+// run runs a tool of systemd, with env in its environment, against the unit's
+// service manager: the system's, or the user's, as the user, through their runtime
+// directory. (--machine=<user>@.host would need systemd 248; EL8 has 239.)
+func (s *SystemdServiceSpec) run(c *resource.Ctx, env []string, tool string, args ...string) (string, error) {
+	cmd := resource.Command{Name: tool, Args: args, Env: env}
 	if s.User != "" {
 		u, err := nss.Lookup(s.User)
 		if err != nil {
@@ -389,7 +389,7 @@ func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	// whose only alias is its own name is disabled. By itself cat shows what systemd
 	// has read, not a drop-in, or a file that hides a package's, that came since.
 	// With this variable it looks on disk, as is-enabled does.
-	text, err := s.systemctlEnv(c, []string{"SYSTEMCTL_INSTALL_CLIENT_SIDE=1"}, "cat", s.Name)
+	text, err := s.run(c, []string{"SYSTEMCTL_INSTALL_CLIENT_SIDE=1"}, "systemctl", "cat", s.Name)
 	if err != nil {
 		return false, err
 	}
@@ -470,8 +470,10 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 // there were, and the unit runs as cur shows it: a service stays up, and the
 // next apply does not adopt what a failed one left.
 func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink bool) error {
+	start := &socketStart{}
 	if s.UnitFile == "" || cur.UnitSHA256 == sha256Hex([]byte(s.UnitFile)) {
-		return convergeUnit(c, s, nil)
+		err := convergeUnit(c, s, nil, start)
+		return errors.Join(err, start.again(c, s))
 	}
 	change := &unitChange{undo: func() error { return nil }}
 	if relink {
@@ -483,12 +485,9 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 			return err
 		}
 	}
-	if isSocket(s.Name) {
-		props, err := s.properties(c, s.Name, "Accept,Triggers")
-		if err != nil {
-			return err
-		}
-		change.services = socketServices(props)
+	var err error
+	if start.former, err = socketServices(c, s); err != nil {
+		return err
 	}
 	putBack, err := saveUnitFile(s.unitPath())
 	if err != nil {
@@ -498,14 +497,17 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 		return err // nothing changed
 	}
 	if err = daemonReload(c); err == nil {
-		err = convergeUnit(c, s, change)
+		err = convergeUnit(c, s, change, start)
+	}
+	if err == nil {
+		err = start.again(c, s)
 	}
 	if err == nil {
 		return nil
 	}
-	halted := haltUnit(c, s)
-	replaced := replaceUnitFile(c, s, func() error { return errors.Join(change.undo(), putBack()) }, cur.Enabled, cur.Running)
-	return errors.Join(err, halted, replaced, startAgain(c, s, change.stopped))
+	halted := start.halt(c, s)
+	replaced := replaceUnitFile(c, s, func() error { return errors.Join(change.undo(), putBack()) }, cur.Enabled, cur.Running, start)
+	return errors.Join(err, halted, replaced, start.again(c, s))
 }
 
 // unitChange is what a new unit file changes about the links that enable its
@@ -519,11 +521,6 @@ type unitChange struct {
 	stale []string
 	// undo puts the links back as they were.
 	undo func() error
-	// services are those that a socket starts with the old file. They have its
-	// address open.
-	services []string
-	// stopped are the units that stopped for a socket to start.
-	stopped []string
 }
 
 // alsoLines finds the Also= lines of a unit file, with those that continue
@@ -730,8 +727,9 @@ func writeUnitFile(s *SystemdServiceSpec) error {
 
 // convergeUnit sets whether the unit starts at boot and runs; without Running
 // it neither starts nor stops it. change is what a new unit file changes, or
-// nil when the file did not change: a unit that is up is restarted for it.
-func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) error {
+// nil when the file did not change: a unit that is up is restarted for it. What
+// stops for that starts again with start.again.
+func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, start *socketStart) error {
 	props, err := showReloaded(c, s)
 	if err != nil {
 		return err
@@ -755,119 +753,16 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) er
 	switch {
 	case restart && unitUp(props) && (s.Running == nil || *s.Running):
 		c.Started = true
-		change.stopped, err = startUnit(c, s, "restart", change.services)
+		err = start.run(c, s, "restart")
 	case s.Running == nil:
 	case *s.Running && !unitActive(props):
 		// For one that is starting already, a start only waits for it.
 		c.Started = props["ActiveState"] != "activating"
-		change.stopped, err = startUnit(c, s, "start", change.services)
+		err = start.run(c, s, "start")
 	case !*s.Running && unitActive(props):
 		_, err = s.systemctl(c, "stop", s.Name)
 	}
-	if err != nil && restart {
-		return err // the old file goes back first
-	}
-	return errors.Join(err, startAgain(c, s, change.stopped))
-}
-
-// startUnit starts or restarts the unit. systemd does not start a socket while a
-// service of it runs, except that a restart takes along one that requires the
-// socket. Any other stops for it, and so does one of services, which the socket
-// started before. startUnit returns the units that ran and may have stopped, for
-// startAgain.
-func startUnit(c *resource.Ctx, s *SystemdServiceSpec, verb string, services []string) (stopped []string, err error) {
-	var stop []string
-	if isSocket(s.Name) {
-		if stop, stopped, err = heldBy(c, s, services); err != nil {
-			return nil, err
-		}
-	}
-	if _, err = s.systemctl(c, verb, s.Name); err == nil {
-		return nil, nil
-	} else if len(stop) == 0 || resource.Interrupted(err) {
-		return stopped, err
-	}
-	c.Logf("stopping %s: %s does not start while its service runs", strings.Join(stop, ", "), s.Name)
-	if _, err = s.systemctl(c, append([]string{"stop"}, stop...)...); err != nil {
-		return stopped, err
-	}
-	// The start that systemd refused counts for the limit of 5 in 10 s.
-	if _, err = s.systemctl(c, "reset-failed", s.Name); err == nil {
-		_, err = s.systemctl(c, "start", s.Name)
-	}
-	return stopped, err
-}
-
-// startAgain starts what stopped for a socket, each on its own: newer systemctl
-// starts none of several when it cannot start one.
-func startAgain(c *resource.Ctx, s *SystemdServiceSpec, units []string) error {
-	var errs []error
-	for _, unit := range units {
-		c.Logf("starting %s again", unit)
-		_, err := s.systemctl(c, "start", unit)
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
-}
-
-func isSocket(unit string) bool { return filepath.Ext(unit) == ".socket" }
-
-// socketServices returns the services that a socket with these properties starts.
-// With Accept, an instance serves one connection, such as the one tend came
-// through: it does not have the socket, and does not keep it from starting.
-func socketServices(props map[string]string) []string {
-	return slices.DeleteFunc(showList(props["Triggers"]), func(unit string) bool {
-		return props["Accept"] == "yes" && strings.Contains(unit, "@")
-	})
-}
-
-// heldBy returns what has to stop for the socket to start: its services, with
-// those given, and their other sockets, which could start them again at once. ran
-// is what runs of these and of the units that stop with them. Sockets come first
-// in both, as one starts only before its service.
-func heldBy(c *resource.Ctx, s *SystemdServiceSpec, services []string) (stop, ran []string, err error) {
-	add := func(list []string, unit string) []string {
-		if isSocket(unit) {
-			return slices.Insert(list, 0, unit)
-		}
-		return append(list, unit)
-	}
-	units := append([]string{s.Name}, services...)
-	for i := 0; i < len(units); i++ {
-		unit := units[i]
-		props, err := s.properties(c, unit, "ActiveState,Type,Accept,Triggers,TriggeredBy,RequiredBy,RequisiteOf,BoundBy,ConsistsOf")
-		if err != nil {
-			return nil, nil, err
-		}
-		service := slices.Contains(services, unit)
-		down := props["ActiveState"] == "inactive" || props["ActiveState"] == "failed"
-		if service && down {
-			continue
-		}
-		if i > 0 && !down && (service || isSocket(unit)) {
-			stop = add(stop, unit)
-		}
-		if i > 0 && unitUp(props) {
-			ran = add(ran, unit)
-		}
-		// These stop when the unit does.
-		with := showList(strings.Join([]string{props["RequiredBy"], props["RequisiteOf"], props["BoundBy"], props["ConsistsOf"]}, " "))
-		for _, by := range showList(props["TriggeredBy"]) {
-			if isSocket(by) {
-				with = append(with, by)
-			}
-		}
-		if isSocket(unit) {
-			started := socketServices(props)
-			services, with = append(services, started...), append(with, started...)
-		}
-		for _, unit := range with {
-			if !slices.Contains(units, unit) {
-				units = append(units, unit)
-			}
-		}
-	}
-	return stop, ran, nil
+	return err
 }
 
 // Update leaves an attribute that cur shows as converged as it is on the
@@ -921,8 +816,9 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 		_, err = s.systemctl(c, "reload", s.Name)
 		return err
 	}
-	stopped, err := startUnit(c, s, "restart", nil)
-	return errors.Join(err, startAgain(c, s, stopped))
+	start := &socketStart{}
+	err = start.run(c, s, "restart")
+	return errors.Join(err, start.again(c, s))
 }
 
 // Delete stops, disables and deletes the unit. Without unit_file it leaves
@@ -954,7 +850,9 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 	if staying(c, s.unitPath()) || forgottenFile(c, s.unitPath()) {
 		return nil // another resource's file, which stays
 	}
-	return replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running)
+	start := &socketStart{}
+	err := replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start)
+	return errors.Join(err, start.again(c, s))
 }
 
 // wroteUnit reports whether the unit's file is one tend wrote for this
@@ -978,8 +876,8 @@ func forgottenFile(c *resource.Ctx, path string) bool {
 
 // replaceUnitFile changes the file of a stopped unit with edit, and gives the
 // unit that is there then, if any, the state. One with nothing to enable only
-// runs.
-func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, enabled, running bool) error {
+// runs. What stops for that starts again with start.again.
+func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, enabled, running bool, start *socketStart) error {
 	if err := edit(); err != nil {
 		return err
 	}
@@ -1002,7 +900,7 @@ func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, 
 		}
 		enabled = can
 	}
-	return convergeUnit(c, &left, nil)
+	return convergeUnit(c, &left, nil, start)
 }
 
 // stopUnit stops and disables the unit. It fails when the unit still runs;

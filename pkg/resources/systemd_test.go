@@ -207,7 +207,7 @@ func TestConvergeUnitStarted(t *testing.T) {
 		onPath(t, dir)
 		args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=`+k.active+`\nType=simple\n'`+"\n")
 		c := &resource.Ctx{Context: context.Background()}
-		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change); err != nil {
+		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change, &socketStart{}); err != nil {
 			t.Fatal(err)
 		}
 		var cmds []string
@@ -219,82 +219,6 @@ func TestConvergeUnitStarted(t *testing.T) {
 		if got := strings.Join(cmds, " "); got != k.cmd || c.Started != k.started {
 			t.Errorf("%s: ran %q, started %v, want %q", k.name, got, c.Started, k.cmd)
 		}
-	}
-}
-
-// TestStartSocket: what stops for a socket to start is what systemd refuses to
-// start it for, and what runs again is all that stopped with that.
-func TestStartSocket(t *testing.T) {
-	const running, down = "ActiveState=active\nTriggeredBy=x.socket\n", "ActiveState=inactive\nTriggeredBy=x.socket\n"
-	for _, k := range []struct {
-		name, unit string
-		units      map[string]string // their properties
-		before     []string          // the services that the socket started before
-		refused    bool              // systemd refuses to start the socket while a service runs
-		cmds       string
-		stopped    string
-	}{
-		{name: "a service", unit: "x.service", units: map[string]string{"x.service": running}, cmds: "restart x.service"},
-		{name: "a socket whose service is down", units: map[string]string{"x.socket": "Triggers=x.service\n", "x.service": down}, cmds: "restart x.socket"},
-		{name: "one that fails by itself", units: map[string]string{"x.socket": "Triggers=x.service\n", "x.service": down}, refused: true, cmds: "restart x.socket"},
-		{name: "one whose service systemd restarts with it", units: map[string]string{"x.socket": "Triggers=x.service\nRequiredBy=x.service\n", "x.service": running}, cmds: "restart x.socket"},
-		{name: "one whose service runs", units: map[string]string{"x.socket": "Triggers=x.service\n", "x.service": running}, refused: true,
-			cmds: "restart x.socket, stop x.service, reset-failed x.socket, start x.socket", stopped: "x.service"},
-		{name: "a service that is starting", units: map[string]string{"x.socket": "Triggers=x.service\n", "x.service": "ActiveState=activating\nType=notify\n"}, refused: true,
-			cmds: "restart x.socket, stop x.service, reset-failed x.socket, start x.socket", stopped: "x.service"},
-		{name: "a oneshot at work, which the next connection starts", units: map[string]string{"x.socket": "Triggers=x.service\n", "x.service": "ActiveState=activating\nType=oneshot\n"}, refused: true,
-			cmds: "restart x.socket, stop x.service, reset-failed x.socket, start x.socket"},
-		{name: "a service with another name", units: map[string]string{"x.socket": "Triggers=y@1.service\nAccept=no\n", "y@1.service": running}, refused: true,
-			cmds: "restart x.socket, stop y@1.service, reset-failed x.socket, start x.socket", stopped: "y@1.service"},
-		{name: "connections that have a service each", units: map[string]string{"x.socket": "Triggers=x@1.service x@2.service\nAccept=yes\n", "x@1.service": running, "x@2.service": running}, refused: true, cmds: "restart x.socket"},
-		{name: "a service that it started before", units: map[string]string{"x.socket": "Triggers=x.service\n", "x.service": down, "y.service": "ActiveState=active\n"}, before: []string{"y.service"}, refused: true,
-			cmds: "restart x.socket, stop y.service, reset-failed x.socket, start x.socket", stopped: "y.service"},
-		{name: "a service with more sockets, and units that stop with it", units: map[string]string{
-			"x.socket":        "Triggers=x.service\nConsistsOf=mine.service\n",
-			"x.service":       "ActiveState=active\nTriggeredBy=x.socket x.timer y.socket z.socket\nRequiredBy=a.service\nBoundBy=b.service\nConsistsOf=c.service\n",
-			"y.socket":        "ActiveState=active\nTriggers=x.service\n",
-			"z.socket":        "ActiveState=inactive\nTriggers=x.service\n",
-			"a.service":       "ActiveState=active\nRequiredBy=x.service\n",
-			"b.service":       "ActiveState=inactive\nConsistsOf=late.service\n",
-			"c.service":       "ActiveState=failed\n",
-			"late.service":    "ActiveState=active\n",
-			"mine.service":    "ActiveState=active\n",
-			"another.service": "ActiveState=active\n",
-		}, refused: true, cmds: "restart x.socket, stop y.socket x.service, reset-failed x.socket, start x.socket", stopped: "y.socket mine.service x.service a.service late.service"},
-	} {
-		t.Run(k.name, func(t *testing.T) {
-			dir := t.TempDir()
-			onPath(t, dir)
-			for unit, props := range k.units {
-				if err := os.WriteFile(filepath.Join(dir, unit), []byte(props), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			restarts := "0"
-			if k.refused {
-				restarts = "1"
-			}
-			args := fakeTool(t, dir, "systemctl", `case $1 in
-show) cat `+dir+`/$2 ;;
-restart) exit `+restarts+` ;;
-esac
-`)
-			s := SystemdServiceSpec{Name: "x.socket"}
-			if k.unit != "" {
-				s.Name = k.unit
-			}
-			stopped, err := startUnit(&resource.Ctx{Context: t.Context()}, &s, "restart", k.before)
-			if failed := k.refused && !strings.Contains(k.cmds, "stop"); (err != nil) != failed {
-				t.Fatal(err)
-			}
-			cmds := slices.DeleteFunc(readLines(t, args), func(cmd string) bool { return strings.HasPrefix(cmd, "show") })
-			if got := strings.Join(cmds, ", "); got != k.cmds {
-				t.Errorf("systemctl ran with %q, want %q", got, k.cmds)
-			}
-			if got := strings.Join(stopped, " "); got != k.stopped {
-				t.Errorf("stopped %q, want %q", got, k.stopped)
-			}
-		})
 	}
 }
 
@@ -440,7 +364,7 @@ esac
 			if err := os.RemoveAll(args); err != nil {
 				t.Fatal(err)
 			}
-			if err := convergeUnit(c, &s, nil); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
+			if err := convergeUnit(c, &s, nil, &socketStart{}); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
 				t.Errorf("apply: %v", err)
 			}
 			started := slices.Contains(readLines(t, args), "start "+s.Name)
