@@ -98,21 +98,25 @@ func (localeImpl) Read(c *resource.Ctx, s *LocaleSpec) (localeObserved, bool, er
 	}
 	id := normalizeLocale(s.Name)
 	if host.Family == "debian" {
-		// Without the locales package: absent, so that one apply can
-		// install it first.
-		installed, err := localesInstalled()
-		if err != nil || !installed {
-			return o, false, err
-		}
-		content, exists, err := readText(localeGen)
-		if err != nil || !exists {
+		// The locales package may be missing: one apply can install it
+		// first. Its removal leaves /etc/locale.gen, and installing it again
+		// compiles what is enabled there, so that is there before tend.
+		content, _, err := readText(localeGen)
+		if err != nil {
 			return o, false, err
 		}
 		_, enabled := genLine(content, id, true)
 		o.Enabled = &enabled
 		if _, listed := genLine(content, id, false); !listed {
-			if _, err := supportedLine(s.Name, id); err != nil {
+			// SUPPORTED goes with the package.
+			installed, err := localesInstalled()
+			if err != nil {
 				return o, false, err
+			}
+			if installed {
+				if _, err := supportedLine(s.Name, id); err != nil {
+					return o, false, err
+				}
 			}
 		}
 	}
