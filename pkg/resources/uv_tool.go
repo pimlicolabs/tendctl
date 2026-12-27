@@ -294,7 +294,7 @@ func refuseOthersUv(sc scope) error {
 	}
 	var envs []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Type()&fs.ModeSymlink != 0 { // uv installs through a link
 			envs = append(envs, filepath.Join(tools, e.Name()))
 		}
 	}

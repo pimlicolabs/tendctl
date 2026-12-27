@@ -80,14 +80,17 @@ func (pipImpl) Systems() []string { return linuxAndMacOS }
 
 func (pipImpl) ID(s *PipPackageSpec) string { return s.Venv + ": " + s.Name }
 
-// Needs: installer pip runs the venv's pip, so a pip_package of that pip
-// comes first, and is removed last. Removed before them, it would leave
-// tend unable to uninstall the others.
+// Needs: a python_venv of the environment comes first, as it can rebuild it empty
+// or give it to another user, which Read counts on (madeAnew, givenAway). Installer
+// pip runs the venv's pip, so a pip_package of that pip comes first too, and is
+// removed last. Removed before them, it would leave tend unable to uninstall the
+// others.
 func (pipImpl) Needs(s *PipPackageSpec) []resource.Need {
-	if s.Installer != "pip" || s.Name == "pip" {
-		return nil
+	needs := []resource.Need{{Type: "python_venv", ID: s.Venv, What: "the environment it is in"}}
+	if s.Installer == "pip" && s.Name != "pip" {
+		needs = append(needs, resource.Need{Type: "pip_package", ID: s.Venv + ": pip", What: "the pip it runs"})
 	}
-	return []resource.Need{{Type: "pip_package", ID: s.Venv + ": pip", What: "the pip it runs"}}
+	return needs
 }
 
 // pipMinDryRun is the first pip with install --dry-run, which checks extras.
@@ -109,31 +112,43 @@ var errNoOwner = errors.New("which no user has")
 // errNotRoots is the error of a venv of root's that not only root can change.
 type errNotRoots struct {
 	venv, who string
-	// managed says that others can change only what resources of the config
-	// manage in it, which a rebuild keeps, and ignored that a python_venv for
-	// root leaves it as it is, since its lifecycle ignores the owners.
-	managed, ignored bool
+	// above says that others can put another one there, managed that they can
+	// change only what resources of the config manage in it, which a rebuild
+	// keeps, and ignored that a python_venv for root leaves it as it is, since its
+	// lifecycle ignores the owners.
+	above, managed, ignored bool
 }
 
 func (e errNotRoots) Error() string {
 	const kept = "as a new mode or owner would keep what others put there"
+	const give = "; or give it to the user it is for, with user on its python_venv or with chown -R"
 	switch {
+	case e.above: // which no python_venv puts right
+		return noPython(e.venv, e.who) + "delete it, and build it anew where only root can change it, " + kept + give
 	case e.managed:
 		return noPython(e.venv, e.who) + "another resource manages that: have it let only root change it, and name it in depends_on here"
 	case e.ignored:
 		return noPython(e.venv, e.who) + "take owners out of the ignore_changes of its python_venv, which then builds it anew, " + kept
 	}
-	return noPython(e.venv, e.who) + "build it anew, with a python_venv for root or after deleting it, " + kept + "; or give it to the user it is for, with user on its python_venv or with chown -R"
+	return noPython(e.venv, e.who) + "build it anew, with a python_venv for root or after deleting it, " + kept + give
 }
 
 // notRoots is errNotRoots for venv, of which who can change something.
 func notRoots(c *resource.Ctx, venv, who string) error {
-	others, err := new(othersCheck).env(venv, c.Managed)
+	var o othersCheck
+	above, err := o.way(filepath.Dir(venv))
+	if err != nil {
+		return err
+	}
+	others, err := o.env(venv, c.Managed)
 	if err != nil {
 		return err
 	}
 	s := itsVenv(c, venv)
-	return errNotRoots{venv, who, others == "", s != nil && s.User == "root" && ignoresOwners(c, venv)}
+	return errNotRoots{
+		venv: venv, who: who, above: above != "", managed: others == "",
+		ignored: s != nil && s.User == "root" && ignoresOwners(c, venv),
+	}
 }
 
 // venvAt finds s's virtual environment. found is false when it has no

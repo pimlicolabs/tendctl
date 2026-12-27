@@ -1155,7 +1155,7 @@ func pvPlant(h *host, venv, user string) {
 
 // An environment for root that another user owns, or something in it, is rebuilt
 // rather than given to root, who would run what they left in it. The plan says
-// that its packages go.
+// what goes.
 func TestPythonVenvTakenFromAUser(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.user("tend-tester")
@@ -1182,7 +1182,7 @@ func TestPythonVenvTakenFromAUser(t *testing.T) {
 		taken := func(g *graph.Graph, action, owned, venv string) {
 			t.Helper()
 			p := h.plan(g)
-			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tend-tester a rebuild removes its packages, since tend-tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
+			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tend-tester a rebuild removes everything in it that no other resource manages, since tend-tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
 				t.Fatalf("%s: plan %s: %s", venv, summary(p), got)
 			}
 			h.apply(g)

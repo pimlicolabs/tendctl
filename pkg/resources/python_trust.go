@@ -276,13 +276,33 @@ func refuseOthersApps(dirs, envs []string) error {
 	return nil
 }
 
-// removeApp removes an application of sc's with the environment env and the links
-// to its commands, where others can change that: pipx and uv would do what its
-// records say by now.
+// removeApp removes the links to the commands of an application of sc's with the
+// environment env, and env, where others can change that: pipx and uv would do what
+// its records say by now. What others put in place of the directory, such as a link,
+// stays, and so do the links that lead where theirs does.
 func removeApp(c *resource.Ctx, sc scope, env string) error {
-	c.Logf("remove %s and the links to its commands", env)
-	if _, err := pipxUnlink(sc, env); err != nil {
+	prefixes := []string{env + "/"}
+	e, werr := walkTo(env)
+	if werr == nil {
+		defer e.Close()
+		// As pipx links them: by where root's links lead.
+		prefixes = append(prefixes, e.path+"/")
+	}
+	links, err := pipxUnlinkTo(sc, prefixes)
+	for _, l := range links {
+		c.Logf("remove %s: it leads to %s", filepath.Join(l.Dir, l.Name), l.Target)
+	}
+	if err := errors.Join(err, werr); err != nil {
 		return err
 	}
-	return removeTree(env)
+	fi, err := e.lstat()
+	if err != nil || fi == nil {
+		return err
+	}
+	if !fi.IsDir() {
+		c.Logf("keeping %s: it is no longer a directory", env)
+		return nil
+	}
+	c.Logf("remove %s", env)
+	return e.removeAll()
 }

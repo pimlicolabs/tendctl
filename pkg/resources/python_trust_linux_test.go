@@ -2,6 +2,7 @@ package resources
 
 import (
 	"os"
+	"os/user"
 	"runtime"
 	"testing"
 
@@ -11,6 +12,9 @@ import (
 // inRoot runs do on a thread of its own whose / is dir.
 func inRoot(t *testing.T, dir string, do func()) {
 	t.Helper()
+	// It keeps its first answer for the whole process, and dir has no users.
+	_, err := user.Current()
+	must(t, err)
 	done := make(chan error)
 	var run func()
 	run = func() {

@@ -2,9 +2,10 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"os"
-	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,7 +29,7 @@ func testGroups(t *testing.T) {
 	mustWrite(t, filepath.Join(dir, "getent"), `#!/bin/sh
 case "$1 $2" in
 "group ") printf 'root:x:0:\ntend-shared:x:12346:root,tend-walk\ntend-alone:x:12347:root\n' ;;
-"passwd ") printf 'root:x:0:0::/root:/bin/sh\n' ;;
+"passwd " | "passwd root") printf 'root:x:0:0::/root:/bin/sh\n' ;;
 *) exit 2 ;;
 esac
 `, 0o755)
@@ -345,18 +346,23 @@ func TestPipOthersEnv(t *testing.T) {
 	// What a rebuild does not help is an error.
 	must(t, os.Chmod(cfg, 0o644))
 	must(t, os.Chmod(dir+"/app", 0o777))
-	want.who = "every user can write " + dir + "/app"
-	if _, _, err := (pipImpl{}).Read(declared("root"), s); err != want {
+	want.who, want.above = "every user can write "+dir+"/app", true
+	if _, _, err := (pipImpl{}).Read(declared("root"), s); err != want || !strings.Contains(err.Error(), "/app): delete it, and build it anew where only root can change it, ") {
 		t.Errorf("the directory above: %v", err)
+	}
+	// Whatever its lifecycle ignores.
+	c = declared("root")
+	c.Ignoring = map[string]map[string]any{"python_venv " + venv: {"owners": []string{"root"}}}
+	if _, err := needVenv(c, s); err == nil || err.Error() != want.Error() {
+		t.Errorf("the directory above, owners ignored: %v", err)
 	}
 }
 
-// The first of every user's applications that others can change is named, and
-// it can be removed without what it holds.
+// The first of every user's applications that others can change is named.
 func TestRefuseOthersApps(t *testing.T) {
 	testGroups(t)
 	dir := strict(t)
-	mkTree(t, dir, "apps/a/bin/a", "apps/b/bin/b", "apps/b/pipx_metadata.json", "bin/b>"+dir+"/apps/b/bin/b", "bin/a>"+dir+"/apps/a/bin/a", "bin/other>/bin/true")
+	mkTree(t, dir, "apps/a/bin/a", "apps/b/bin/b", "apps/b/pipx_metadata.json")
 	apps := dir + "/apps"
 	check := func(want error) {
 		t.Helper()
@@ -371,15 +377,63 @@ func TestRefuseOthersApps(t *testing.T) {
 	must(t, os.Chmod(apps, 0o777))
 	check(errOthersApp{apps, "every user can write " + apps})
 
-	c := &resource.Ctx{Context: context.Background(), Log: func(string) {}}
-	me, err := user.Current()
-	must(t, err)
-	must(t, removeApp(c, scope{Owner: account{Name: me.Username}, Prefix: dir, Bin: dir + "/bin"}, apps+"/b"))
-	for p, there := range map[string]bool{"apps/b": false, "bin/b": false, "apps/a/bin/a": true, "bin/a": true, "bin/other": true} {
-		if _, err := os.Lstat(filepath.Join(dir, p)); (err == nil) != there {
-			t.Errorf("%s: %v", p, err)
-		}
+}
+
+// removeApp removes the application and the links to its commands, also those that
+// name it by where a link of root's leads. What others put in its place stays, and so
+// does each link that leads where theirs does.
+func TestRemoveApp(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// replace puts something at apps/b, or at apps.
+		replace func(dir string) error
+		stays   string
+		logs    []string
+		err     string
+	}{
+		"as it was": {func(string) error { return nil }, "a other tool", []string{"remove %/bin/b: it leads to %/apps/b/bin/b", "remove %/bin/b2: it leads to %/real/b/bin/b", "remove %/apps/b"}, ""},
+		"a link": {func(dir string) error {
+			return errors.Join(os.RemoveAll(dir+"/real/b"), os.Symlink(dir+"/opt", dir+"/real/b"), os.Lchown(dir+"/real/b", walkUID, 0))
+		}, "a other tool", []string{"remove %/bin/b: it leads to %/apps/b/bin/b", "remove %/bin/b2: it leads to %/real/b/bin/b", "keeping %/apps/b: it is no longer a directory"}, ""},
+		"a link above": {func(dir string) error {
+			return errors.Join(os.Remove(dir+"/apps"), os.Symlink(dir+"/opt", dir+"/apps"), os.Lchown(dir+"/apps", walkUID, 0))
+		}, "a b2 other tool", []string{"remove %/bin/b: it leads to %/apps/b/bin/b"}, "%/apps is a symbolic link that not only root can change (12345 owns it)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := strict(t)
+			mkTree(t, dir, "real/a/bin/a", "real/b/bin/b", "apps>"+dir+"/real", "opt/b/bin/tool", "opt/bin/tool",
+				"bin/a>"+dir+"/apps/a/bin/a", "bin/b>"+dir+"/apps/b/bin/b", "bin/b2>"+dir+"/real/b/bin/b", "bin/other>/bin/true", "bin/tool>"+dir+"/opt/b/bin/tool")
+			must(t, tc.replace(dir))
+			var logs []string
+			c := &resource.Ctx{Context: context.Background(), Log: func(msg string) { logs = append(logs, strings.ReplaceAll(msg, dir, "%")) }}
+			err := removeApp(c, scope{Owner: account{Name: "root"}, Prefix: dir, Bin: dir + "/bin"}, dir+"/apps/b")
+			if want := strings.ReplaceAll(tc.err, "%", dir); (err == nil) != (want == "") || !strings.HasPrefix(errText(err), want) {
+				t.Errorf("err = %v, want %q", err, want)
+			}
+			if !slices.Equal(logs, tc.logs) {
+				t.Errorf("logged %q, want %q", logs, tc.logs)
+			}
+			if got := dirNames(t, dir+"/bin"); got != tc.stays {
+				t.Errorf("links left: %s, want %s", got, tc.stays)
+			}
+			for p, there := range map[string]bool{"real/a/bin/a": true, "real/b/bin/b": false, "opt/b/bin/tool": true, "opt/bin/tool": true} {
+				if _, err := os.Lstat(filepath.Join(dir, p)); (err == nil) != (there || tc.err != "") {
+					t.Errorf("%s: %v", p, err)
+				}
+			}
+		})
 	}
+}
+
+// dirNames is the names of what is in the directory dir, sorted.
+func dirNames(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, " ")
 }
 
 // Of a user, also when that is root, whose home the tools then install in.
@@ -413,6 +467,13 @@ func TestRefuseOthersAppsOfAUser(t *testing.T) {
 	must(t, os.Chmod(venv+"/pyvenv.cfg", 0o666))
 	must(t, os.Chown(tool+"/pyvenv.cfg", walkUID, 0))
 	check("a file", errOthersApp{venv, "every user can write " + venv + "/pyvenv.cfg"}.Error(), errOthersApp{tool, "12345 owns " + tool + "/pyvenv.cfg"}.Error())
+	// uv follows a link in a tool's place when it installs that tool.
+	must(t, os.Chown(tool+"/pyvenv.cfg", 0, 0))
+	must(t, os.Rename(tool, dir+"/elsewhere"))
+	must(t, os.Symlink(dir+"/elsewhere", tool))
+	check("root's link", errOthersApp{venv, "every user can write " + venv + "/pyvenv.cfg"}.Error(), "")
+	must(t, os.Lchown(tool, walkUID, 0))
+	check("a link", errOthersApp{venv, "every user can write " + venv + "/pyvenv.cfg"}.Error(), errOthersApp{tool, "12345 owns " + tool}.Error())
 	must(t, os.Chown(dir, walkUID, 0))
 	check("the home", errOthersApp{filepath.Dir(venv), "12345 owns " + dir}.Error(), errOthersApp{tools, "12345 owns " + dir}.Error())
 }
@@ -428,16 +489,7 @@ func TestUvUnlinkGone(t *testing.T) {
 	mkTree(t, home, ".local/bin/a>"+env+"/bin/a", ".local/bin/b>"+uvToolEnv(sc, "b")+"/bin/b", ".local/bin/f")
 	var logged []string
 	c := &resource.Ctx{Context: context.Background(), Log: func(msg string) { logged = append(logged, msg) }}
-	names := func() string {
-		t.Helper()
-		entries, err := os.ReadDir(sc.Bin)
-		must(t, err)
-		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		return strings.Join(names, " ")
-	}
+	names := func() string { return dirNames(t, sc.Bin) }
 	user := sc
 	user.User, user.Owner.UID = "tend-walk", walkUID
 	must(t, uvUnlinkGone(c, user, "a"))
@@ -457,6 +509,19 @@ func TestUvUnlinkGone(t *testing.T) {
 	must(t, uvUnlinkGone(c, user, "a"))
 	must(t, os.Remove(sc.Bin))
 	must(t, uvUnlinkGone(c, sc, "a"))
+}
+
+// The plan says what goes when others can change root's environment: all of it.
+func TestVenvTaken(t *testing.T) {
+	testGroups(t)
+	dir := strict(t)
+	venv := testEnv(t, dir)
+	must(t, os.Chown(venv+"/var/log", walkUID, 0))
+	o, ok, err := venvImpl{}.Read(&resource.Ctx{Context: context.Background()}, &PythonVenvSpec{Path: venv, Python: "python3", User: "root"})
+	want := []string{"12345", "root", "a rebuild removes everything in it that no other resource manages, since 12345 owns " + venv + "/var/log"}
+	if err != nil || !ok || !slices.Equal(o.Owners, want) {
+		t.Errorf("read %q, %v, %v, want %q", o.Owners, ok, err, want)
+	}
 }
 
 // An environment of root's whose bin/python is a loop of links is one to rebuild.

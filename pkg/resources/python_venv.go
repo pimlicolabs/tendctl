@@ -67,7 +67,8 @@ type venvObserved struct {
 	SystemSitePackages bool   `json:"system_site_packages"`
 	// Owners are the distinct owners of everything in it, sorted, except
 	// what other resources manage. When tend rebuilds root's environment for
-	// them (takenPython), the last one says so instead.
+	// them (takenPython), the last one says so instead, and what goes: that can
+	// be more than packages, such as an application's data.
 	Owners []string `json:"owners"`
 }
 
@@ -119,7 +120,7 @@ func (venvImpl) Read(c *resource.Ctx, s *PythonVenvSpec) (venvObserved, bool, er
 		return venvObserved{}, false, err
 	}
 	if taken != "" {
-		o.Owners = append(o.Owners, "a rebuild removes its packages, since "+taken)
+		o.Owners = append(o.Owners, "a rebuild removes everything in it that no other resource manages, since "+taken)
 	}
 	return o, true, nil
 }
@@ -546,7 +547,7 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 		if taken != "" {
 			why = taken
 		}
-		c.Logf("rebuild %s: %s; its packages are removed", s.Path, why)
+		c.Logf("rebuild %s: %s; everything in it that no other resource manages is removed", s.Path, why)
 		return rebuildVenv(c, r, func() error { return makeVenv(c, &build) })
 	case current.SystemSitePackages != s.SystemSitePackages:
 		// Python reads the line at each start.

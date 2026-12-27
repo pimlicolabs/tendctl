@@ -437,7 +437,7 @@ pip_package "six" {
   name = "six"
 }
 `
-		if _, err := tryApply(h, h.graph(pip)); err == nil || !strings.Contains(err.Error(), "root runs no Python in "+home+"/venv, as not only root can change it (tend-alice owns "+home+"): build it anew, ") {
+		if _, err := tryApply(h, h.graph(pip)); err == nil || !strings.Contains(err.Error(), "root runs no Python in "+home+"/venv, as not only root can change it (tend-alice owns "+home+"): delete it, and build it anew where only root can change it, ") {
 			t.Errorf("without a python_venv: err = %v", err)
 		}
 		check(h.graph(repo + `

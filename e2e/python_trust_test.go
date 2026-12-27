@@ -89,7 +89,7 @@ func TestPythonVenvOthersCanChange(t *testing.T) {
 			pvMarker(h, venv, "root")
 			h.sh(w.cmd)
 			p := h.plan(g)
-			if summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root a rebuild removes its packages, since "+w.who+"] -> [root]" {
+			if summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root a rebuild removes everything in it that no other resource manages, since "+w.who+"] -> [root]" {
 				t.Errorf("%s: plan %s: %+v", w.what, summary(p), p.Changes)
 				continue
 			}
@@ -275,6 +275,19 @@ pip_package "six" {
 		}
 		notPwned(h, "rebuilt again")
 
+		// A rebuild does not help when they can put another environment there.
+		h.sh("chmod 777 " + dir)
+		othersPython(h, "the directory above", both, "root runs no Python in "+venv+", as not only root can change it (every user can write "+dir+"): delete it, and build it anew where only root can change it, ")
+		h.sh("chmod 755 " + dir)
+
+		// A package that names the environment by its path must still wait for that.
+		othersPython(h, "by its path", h.graph(`
+pip_package "six" {
+  venv = "`+venv+`"
+  name = "six"
+}
+`+app), "pip_package.six must come after python_venv.app, the environment it is in: refer to it or list it in depends_on")
+
 		// A program in it that the config gives to tend-tester: root runs nothing
 		// then, which is an error only once it has to. Given back to root, it is.
 		six116 := func(owner, version string) *graph.Graph {
@@ -333,6 +346,25 @@ pip_package "six" {
 			t.Error("the environment stayed")
 		}
 	})
+}
+
+// linkInPlace has tend-tester put a link to /opt in place of env, an application's
+// environment there, and gives an admin a command below /opt. The function it returns
+// fails the test unless the removal of the application took only its own link.
+func linkInPlace(h *host, env string) (check func()) {
+	h.t.Helper()
+	const admins, command = "/usr/local/bin/tend-admins", "/usr/local/bin/pycowsay"
+	h.fixture("mkdir -p /opt/tend-other/bin && ln -s /bin/true /opt/tend-other/bin/tool && ln -s /opt/tend-other/bin/tool "+admins, "rm -rf /opt/tend-other "+admins)
+	h.sh("chmod 777 $(dirname " + env + ")")
+	h.as("tend-tester", "mv "+env+" "+env+".was && ln -s /opt "+env)
+	return func() {
+		h.t.Helper()
+		notPwned(h, "a link in its place")
+		if got := h.sh("readlink " + admins + " " + command + " " + env + " || true"); got != "/opt/tend-other/bin/tool\n/opt\n" {
+			h.t.Errorf("a link in its place: the links left lead to %q", got)
+		}
+		h.sh("rm -rf " + env + " " + env + ".was")
+	}
 }
 
 // Every user's applications are root's: root runs nothing of them that someone
@@ -408,6 +440,10 @@ func TestPipxPackageOthersCanChange(t *testing.T) {
 		if pipxPresent(h, venv) || pipxPresent(h, "/usr/local/bin/pycowsay") {
 			t.Error("pycowsay is left")
 		}
+		h.apply(cow)
+		check := linkInPlace(h, venv)
+		h.apply(h.graph(""))
+		check()
 	})
 }
 
@@ -519,5 +555,15 @@ uv_tool "theirs" {
 		if uvToolPresent(h, env) || uvToolPresent(h, "/usr/local/bin/pycowsay") {
 			t.Error("pycowsay is left")
 		}
+		h.apply(cow)
+		check := linkInPlace(h, env)
+		h.apply(uvGraph(h, uvToolUv, ""))
+		check()
+
+		// uv lists no tool through a link, but installs one through it.
+		h.sh("chmod 755 /opt/uv/tools")
+		h.as("tend-tester", "mkdir -p ~/tend-env/bin && echo 'home = /usr/bin' > ~/tend-env/pyvenv.cfg && ln -s "+theirs+" ~/tend-env/bin/python3 && ln -s python3 ~/tend-env/bin/python")
+		h.sh("ln -s /home/tend-tester/tend-env " + env + " && chown -h tend-tester " + env)
+		refused("a link in its place", cow, env, "tend-tester owns "+env)
 	})
 }

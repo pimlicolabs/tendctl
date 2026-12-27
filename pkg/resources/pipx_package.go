@@ -1176,6 +1176,12 @@ func pipxUnlink(sc scope, venv string) ([]pipxLink, error) {
 	if real, err := filepath.EvalSymlinks(venv); err == nil && real != venv {
 		prefixes = append(prefixes, real+"/")
 	}
+	return pipxUnlinkTo(sc, prefixes)
+}
+
+// pipxUnlinkTo is pipxUnlink for the links whose targets start with one of
+// prefixes.
+func pipxUnlinkTo(sc scope, prefixes []string) ([]pipxLink, error) {
 	dirs := []string{sc.Bin}
 	for i := 1; i <= 9; i++ {
 		dirs = append(dirs, filepath.Join(pipxManDir(sc), fmt.Sprintf("man%d", i)))
@@ -1360,13 +1366,17 @@ func (impl pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, _ struct{}) err
 	if err != nil || !ok {
 		return err
 	}
-	if fi, err := lstatPlain(pipxVenv(sc, s.Name)); err != nil || fi == nil || !fi.IsDir() {
+	fi, err := lstatPlain(pipxVenv(sc, s.Name))
+	if err != nil || fi == nil {
 		return err
 	}
 	err = refuseOthersPipx(sc, s.Name)
-	if _, others := errors.AsType[errOthersApp](err); others {
+	switch _, others := errors.AsType[errOthersApp](err); {
+	case others:
 		return removeApp(c, sc, pipxVenv(sc, s.Name))
-	} else if err != nil {
+	case !fi.IsDir():
+		return nil
+	case err != nil:
 		return err
 	}
 	pipx, ok := sc.lookTool("pipx")
