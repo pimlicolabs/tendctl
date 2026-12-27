@@ -3,6 +3,7 @@ package resources
 import (
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -24,7 +25,7 @@ type NpmPackageSpec struct {
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.6.3\". Omit it to accept any version, so upgrades are not drift."`
 	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the registry: the absolute path of a tarball (.tgz, .tar.gz or .tar), such as npm pack makes or a download resource's path, or a URL npm accepts, such as \"git+https://github.com/org/tool.git#v1.2.0\". It must hold the package named name. Set version to its version, so that a new source is installed, or list what makes it in triggered_by. npm 12 and later refuse a package whose own dependencies are git repositories or URLs, unless .npmrc has allow-git=all or allow-remote=all."`
 
-	BuildScripts bool `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a program need. Without it, npm 12 and later refuse a package with such scripts, unless .npmrc allows them, and the apply fails. npm 7 to 11 always run them. Nothing is recorded in npm's config. Only used when tend installs the package. Default false."`
+	BuildScripts bool `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a program need. Without it, a package with such scripts fails to install with npm 12 and later, unless .npmrc allows them. npm 7 to 11 always run them. Nothing is recorded in npm's config. Only used when tend installs the package. Default false."`
 }
 
 var (
@@ -421,10 +422,12 @@ func npmCommand(sc scope, npm, sub string, args ...string) resource.Command {
 func npmRun(c *resource.Ctx, sc scope, npm, sub string, args ...string) error {
 	_, err := c.Run(npmCommand(sc, npm, sub, args...))
 	if npmRefusedScripts(err) {
-		return fmt.Errorf("%w\nnpm 12 and later run only the install scripts that are allowed: set build_scripts = true to run those of the package and its dependencies", err)
+		return fmt.Errorf("%w\n%s", err, npmScriptsHint)
 	}
 	return err
 }
+
+const npmScriptsHint = "npm 12 and later run only the install scripts that are allowed: set build_scripts = true to run those of the package and its dependencies"
 
 // npmStrict is the flag with which npm 12 and later fail for a package whose
 // install scripts are not allowed. Without it they leave the scripts out and
@@ -527,12 +530,16 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm npmProgram, s *NpmPackageSpec,
 	case version != "" && p.Version != version:
 		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, version)
 	}
-	if slices.Contains(npm.allow, npmStrict) {
-		// A binding.gyp makes "node-gyp rebuild" an install script. When only the
-		// file says so, not what npm read about the package before it unpacked it,
-		// npm leaves that script out and succeeds: asked again, it finds the file.
-		check := slices.Concat(npm.allow, []string{"--dry-run", "--prefer-offline", target})
-		if err := npmRun(c, pl.sc, npm.path, "install", check...); err != nil {
+	// npm itself has no such scripts, and npm.path may now be one that cannot be
+	// asked: a failure would remove it.
+	if npm.strict() && s.Name != "npm" {
+		err := npmLeftOut(c, pl, npm, s.Name, target)
+		if resource.Interrupted(err) {
+			// No answer, for a package that may well work. After an interrupt,
+			// commands run to their end.
+			err = npmLeftOut(c, pl, npm, s.Name, target)
+		}
+		if err != nil {
 			// It reads as installed: the next plan would be empty.
 			return npmUndo(c, pl, npm.path, s.Name, err)
 		}
@@ -543,6 +550,77 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm npmProgram, s *NpmPackageSpec,
 		return npmRebuild(c, pl, npm.path, s.Name, "--ignore-scripts")
 	}
 	return npmLinked(pl, s.Name, p, "npm install "+target)
+}
+
+// npmLeftOut is the error for install scripts that npm, with npmStrict, left out
+// when it installed the package name as target, and succeeded. It changes
+// nothing.
+func npmLeftOut(c *resource.Ctx, pl npmPlace, npm npmProgram, name, target string) error {
+	// A binding.gyp makes "node-gyp rebuild" an install script. When only the
+	// file says so, not what npm read about the package before it unpacked it,
+	// npm leaves that script out: asked again, it finds the file.
+	check := slices.Concat(npm.allow, []string{"--dry-run", "--prefer-offline", target})
+	if err := npmRun(c, pl.sc, npm.path, "install", check...); err != nil {
+		return err
+	}
+	return npmBundledScripts(c, pl, npm, name)
+}
+
+// npmBundledScripts is the error for packages with install scripts among those
+// that the package name, which is installed, and its dependencies bring along
+// (bundleDependencies). npm 12 and later do not run these scripts, whichever
+// packages .npmrc allows, unless all scripts may run, and npmStrict does not
+// tell.
+func npmBundledScripts(c *resource.Ctx, pl npmPlace, npm npmProgram, name string) error {
+	out, err := c.Output(npmCommand(pl.sc, npm.path, "query", `[name="`+name+`"] .bundled`))
+	if err != nil {
+		return err
+	}
+	var bundled []struct {
+		ID       string `json:"pkgid"`
+		Location string `json:"location"` // from the directory above node_modules
+		Scripts  any    `json:"scripts"`
+		GypFile  any    `json:"gypfile"`
+	}
+	if err := json.Unmarshal([]byte(out), &bundled); err != nil {
+		return c.Misread("npm", fmt.Errorf("npm query: %w", err))
+	}
+	d, err := openWithin(pl.within, pl.dir)
+	if err != nil || d == nil {
+		return err
+	}
+	defer d.Close()
+	var left []string
+	for _, b := range bundled {
+		// Another package can depend on one of this name.
+		dir, ok := strings.CutPrefix(b.Location, "node_modules/"+name+"/")
+		if !ok {
+			continue
+		}
+		var has []string
+		scripts, _ := b.Scripts.(map[string]any)
+		for _, event := range []string{"preinstall", "install", "postinstall"} {
+			if script, _ := scripts[event].(string); script != "" {
+				has = append(has, event+": "+script)
+			}
+		}
+		if _, err := d.Stat(filepath.Join(dir, "binding.gyp")); err == nil && len(has) == 0 && b.GypFile != false {
+			has = append(has, "install: node-gyp rebuild")
+		}
+		if len(has) > 0 {
+			left = append(left, fmt.Sprintf("  %s (%s)", b.ID, strings.Join(has, "; ")))
+		}
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	// .npmrc may have npm run all scripts, or none.
+	out, err = c.Output(npmCommand(pl.sc, npm.path, "config", "get", "dangerously-allow-all-scripts", "ignore-scripts"))
+	if err != nil || strings.Contains(out, "=true") {
+		return err
+	}
+	slices.Sort(left)
+	return fmt.Errorf("npm leaves out the install scripts of packages that %s bundles:\n%s\n%s", name, c.Shown(strings.Join(left, "\n")), npmScriptsHint)
 }
 
 // npmRebuild has npm build the package name that is there again, which runs
@@ -671,6 +749,9 @@ type npmProgram struct {
 	allow []string
 }
 
+// strict reports whether npm fails for install scripts that are not allowed.
+func (n npmProgram) strict() bool { return slices.Contains(n.allow, npmStrict) }
+
 // npmReady finds what an install of s needs: the package's place, cleaned
 // up, and npm.
 func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, npmProgram, error) {
@@ -728,6 +809,11 @@ func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, current npmObserved) (err 
 	case s.Source != "":
 		// The source holds another version than the one there, and the
 		// registry may hold another package of this name.
+		if npm.strict() {
+			if err := npmBundledScripts(c, pl, npm, s.Name); err != nil {
+				return err
+			}
+		}
 		err := npmRebuild(c, pl, npm.path, s.Name, npm.allow...)
 		if npmRefusedScripts(err) && !strings.Contains(resource.Printed(err), " "+s.Name+"@") {
 			// npm looks at every package in node_modules, and refused the

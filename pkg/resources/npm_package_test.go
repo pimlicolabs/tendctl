@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -858,64 +859,100 @@ func TestNpmAllow(t *testing.T) {
 	}
 }
 
-// Install scripts with an npm that is 11 at first and then 12, whose
-// --strict-allow-scripts needs the prefix's lib, at a rebuild looks at every
-// package that is there, and sees x's binding.gyp only once x is unpacked.
-func TestNpmPackageBuildScripts(t *testing.T) {
+// fakeNpm is an npm of the user who runs the test. Files in tools say what it does:
+// version is its version, and config what npm config get prints. The scripts of
+// the package in refused are not allowed; with gyp, x has a binding.gyp, which
+// npm sees once x is unpacked. --strict-allow-scripts needs the prefix's lib, and
+// says nothing of bundled packages, which query lists. The first run with the
+// argument in slow hangs.
+type fakeNpm struct {
+	t                             *testing.T
+	home, modules, tools, argsLog string
+}
+
+func newFakeNpm(t *testing.T, version string) fakeNpm {
+	t.Helper()
 	home := realTempDir(t)
 	goFakeUser(t, goCurrentUser(t), home)
 	modules := home + "/.local/lib/node_modules"
 	tools := t.TempDir()
 	argsLog := fakeTool(t, tools, "npm", `
 strict() {
-	case " $* " in *" --strict-allow-scripts "*) ;; *) return ;; esac
+	case " $* " in *" --strict-allow-scripts "*) ;; *) return 0 ;; esac
 	[ -d `+home+`/.local/lib ] || { echo 'npm error code ENOENT' >&2; exit 254; }
 	if [ -e `+tools+`/refused ]; then
 		scripts="$(cat `+tools+`/refused) (postinstall: node install.js)"
 	elif [ -e `+modules+`/x/binding.gyp ]; then
 		scripts='x@1.0.0 (install: node-gyp rebuild)'
 	else
-		return
+		return 0
 	fi
 	echo 'npm error code ESTRICTALLOWSCRIPTS' >&2
 	echo "npm error   $scripts" >&2
 	exit 1
 }
+case " $* " in *" $(cat `+tools+`/slow 2>/dev/null || echo none) "*)
+	rm `+tools+`/slow
+	sleep 60 ;;
+esac
+for name; do :; done
+name=${name%@*}
 case $1 in
 --version) cat `+tools+`/version ;;
 install)
 	strict "$@"
 	case " $* " in *" --dry-run "*) exit 0 ;; esac
-	mkdir -p `+modules+`/x
+	mkdir -p `+modules+`/$name
 	[ ! -e `+tools+`/gyp ] || echo '{}' > `+modules+`/x/binding.gyp
-	echo '{"name":"x","version":"1.0.0"}' > `+modules+`/x/package.json ;;
+	echo '{"name":"'$name'","version":"1.0.0"}' > `+modules+`/$name/package.json ;;
+query) cat `+tools+`/bundled 2>/dev/null || echo '[]' ;;
+config) cat `+tools+`/config ;;
 rebuild) strict "$@" ;;
-uninstall) rm -rf `+modules+`/x ;;
+uninstall) rm -rf `+modules+`/$name ;;
 esac
 `)
 	onPath(t, tools)
-	version := func(v string) { npmWriteFile(t, tools+"/version", v) }
-	refuses := func(pkg string) { npmWriteFile(t, tools+"/refused", pkg) }
-	// ran are the subcommands that npm ran since the last call, each with its
-	// own flags.
-	ran := func() (cmds []string) {
-		t.Helper()
-		for _, l := range readLines(t, argsLog) {
-			if sub, rest, ok := strings.Cut(l, " --global --prefix "+home+"/.local --no-fund --no-audit --no-update-notifier "); ok {
-				cmds = append(cmds, sub+" "+rest)
-			}
+	n := fakeNpm{t, home, modules, tools, argsLog}
+	n.set("version", version)
+	return n
+}
+
+func (n fakeNpm) set(file, content string) {
+	n.t.Helper()
+	npmWriteFile(n.t, n.tools+"/"+file, content)
+}
+
+// ran are the subcommands that npm ran since the last call, each with its own
+// flags.
+func (n fakeNpm) ran() (cmds []string) {
+	n.t.Helper()
+	for _, l := range readLines(n.t, n.argsLog) {
+		if sub, rest, ok := strings.Cut(l, " --global --prefix "+n.home+"/.local --no-fund --no-audit --no-update-notifier "); ok {
+			cmds = append(cmds, sub+" "+rest)
 		}
-		os.Remove(argsLog)
-		return cmds
 	}
+	os.Remove(n.argsLog)
+	return cmds
+}
+
+// What npm 12 runs to install x 1.0.0 without build_scripts, and to find what it
+// left out then.
+const (
+	npmInstallX = "install --strict-allow-scripts x@1.0.0"
+	npmCheckX   = "install --strict-allow-scripts --dry-run --prefer-offline x@1.0.0"
+	npmBundledX = `query [name="x"] .bundled`
+)
+
+// Install scripts with an npm that is 11 at first and then 12.
+func TestNpmPackageBuildScripts(t *testing.T) {
+	n := newFakeNpm(t, "11.21.3")
+	home, modules, tools, ran := n.home, n.modules, n.tools, n.ran
 	c := &resource.Ctx{Context: context.Background()}
 	g := npmImpl{}
 	s := &NpmPackageSpec{Name: "x", User: goCurrentUser(t)}
-	const hint = "npm 12 and later run only the install scripts that are allowed: set build_scripts = true to run those of the package and its dependencies"
 
 	// Up to 11 npm runs them, and is told nothing.
-	version("11.21.3")
-	refuses("x@1.0.0")
+	n.set("refused", "x@1.0.0")
 	if _, err := g.Create(c, s, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -927,8 +964,8 @@ esac
 	}
 
 	// Another npm in the same run.
-	version("12.2.3")
-	if _, err := g.Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "x@1.0.0 (postinstall: node install.js)") || !strings.HasSuffix(err.Error(), hint) {
+	n.set("version", "12.2.3")
+	if _, err := g.Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "x@1.0.0 (postinstall: node install.js)") || !strings.HasSuffix(err.Error(), npmScriptsHint) {
 		t.Fatalf("npm 12: %v", err)
 	}
 	if got := ran(); !slices.Equal(got, []string{"install --strict-allow-scripts x"}) {
@@ -947,18 +984,18 @@ esac
 	// again.
 	kept := &NpmPackageSpec{Name: "x", User: s.User, Version: "2.0.0", Source: "/var/tmp/x.tgz"}
 	current := npmObserved{Version: "2.0.0"}
-	if err := g.Update(c, kept, current, struct{}{}); err == nil || !strings.HasSuffix(err.Error(), hint) {
+	if err := g.Update(c, kept, current, struct{}{}); err == nil || !strings.HasSuffix(err.Error(), npmScriptsHint) {
 		t.Fatalf("rebuild: %v", err)
 	}
-	if got := ran(); !slices.Equal(got, []string{"rebuild --strict-allow-scripts x"}) {
+	if got := ran(); !slices.Equal(got, []string{npmBundledX, "rebuild --strict-allow-scripts x"}) {
 		t.Fatalf("rebuild: %q", got)
 	}
 	// The scripts of another package, which npm does not build.
-	refuses("@s/x@1.0.0")
+	n.set("refused", "@s/x@1.0.0")
 	if err := g.Update(c, kept, current, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := ran(); !slices.Equal(got, []string{"rebuild --strict-allow-scripts x", "rebuild x"}) {
+	if got := ran(); !slices.Equal(got, []string{npmBundledX, "rebuild --strict-allow-scripts x", "rebuild x"}) {
 		t.Fatalf("rebuild beside another: %q", got)
 	}
 	keptAllowed := *kept
@@ -974,17 +1011,17 @@ esac
 	if err := os.Remove(tools + "/refused"); err != nil {
 		t.Fatal(err)
 	}
-	const install, again = "install --strict-allow-scripts x@1.0.0", "install --strict-allow-scripts --dry-run --prefer-offline x@1.0.0"
 	pinned := &NpmPackageSpec{Name: "x", User: s.User, Version: "1.0.0"}
 	if err := g.Update(c, pinned, npmObserved{Version: "0.9.0"}, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := ran(); !slices.Equal(got, []string{install, again}) {
+	if got := ran(); !slices.Equal(got, []string{npmInstallX, npmCheckX, npmBundledX}) {
 		t.Fatalf("without scripts: %q", got)
 	}
+
 	// A binding.gyp that npm meets only then. Neither an update nor a create
 	// leaves x, which would read as installed.
-	npmWriteFile(t, tools+"/gyp", "")
+	n.set("gyp", "")
 	for what, apply := range map[string]func() error{
 		"update": func() error { return g.Update(c, pinned, npmObserved{Version: "0.9.0"}, struct{}{}) },
 		"create": func() error { _, err := g.Create(c, pinned, nil); return err },
@@ -995,14 +1032,122 @@ esac
 		if what == "update" {
 			npmWriteFile(t, modules+"/x/package.json", `{"name":"x","version":"0.9.0"}`)
 		}
-		if err := apply(); err == nil || !strings.Contains(err.Error(), "x@1.0.0 (install: node-gyp rebuild)") || !strings.HasSuffix(err.Error(), hint) {
+		if err := apply(); err == nil || !strings.Contains(err.Error(), "x@1.0.0 (install: node-gyp rebuild)") || !strings.HasSuffix(err.Error(), npmScriptsHint) {
 			t.Fatalf("%s with a binding.gyp: %v", what, err)
 		}
-		if got := ran(); !slices.Equal(got, []string{install, again, "uninstall x"}) {
+		if got := ran(); !slices.Equal(got, []string{npmInstallX, npmCheckX, "uninstall x"}) {
 			t.Fatalf("%s with a binding.gyp: %q", what, got)
 		}
 		if _, exists, err := g.Read(c, pinned); err != nil || exists {
 			t.Fatalf("%s with a binding.gyp: x is there: %v", what, err)
+		}
+	}
+}
+
+// npm 12 leaves out the install scripts of what x and its dependencies bundle, and
+// does not tell.
+func TestNpmPackageBundledScripts(t *testing.T) {
+	n := newFakeNpm(t, "12.2.3")
+	c := &resource.Ctx{Context: context.Background()}
+	g := npmImpl{}
+	user := goCurrentUser(t)
+	x := &NpmPackageSpec{Name: "x", User: user, Version: "1.0.0"}
+	// A version that ignore_changes keeps, of a source that has another: built
+	// again.
+	kept := &NpmPackageSpec{Name: "x", User: user, Version: "2.0.0", Source: "/var/tmp/x.tgz"}
+	const config = "config get dangerously-allow-all-scripts ignore-scripts"
+	const none = "dangerously-allow-all-scripts=false\nignore-scripts=false\n"
+	for _, tc := range []struct {
+		name, bundled string
+		config        string // "" when npm is not asked
+		left          string // what the error names; "" for none
+	}{
+		{"nothing", `[]`, "", ""},
+		{"install scripts", `[{"pkgid":"b@1.0.0","location":"node_modules/x/node_modules/b","scripts":{"postinstall":"node install.js"}},
+			{"pkgid":"@s/a@2.0.0","location":"node_modules/x/node_modules/o/node_modules/@s/a","scripts":{"preinstall":"true","postinstall":"make"}}]`, none, "  @s/a@2.0.0 (preinstall: true; postinstall: make)\n  b@1.0.0 (postinstall: node install.js)"},
+		{"a binding.gyp", `[{"pkgid":"gyp@1.0.0","location":"node_modules/x/node_modules/gyp"}]`, none, "  gyp@1.0.0 (install: node-gyp rebuild)"},
+		{"a binding.gyp that npm does not build", `[{"pkgid":"gyp@1.0.0","location":"node_modules/x/node_modules/gyp","gypfile":false}]`, "", ""},
+		{"other scripts", `[{"pkgid":"b@1.0.0","location":"node_modules/x/node_modules/b","scripts":{"prepare":"tsc","test":"true"}}]`, "", ""},
+		{"another package's x", `[{"pkgid":"b@1.0.0","location":"node_modules/y/node_modules/x/node_modules/b","scripts":{"install":"true"}}]`, "", ""},
+		{".npmrc, which allows all", `[{"pkgid":"b@1.0.0","location":"node_modules/x/node_modules/b","scripts":{"install":"true"}}]`,
+			"dangerously-allow-all-scripts=true\nignore-scripts=false\n", ""},
+	} {
+		n.set("bundled", tc.bundled)
+		n.set("config", tc.config)
+		asked := []string{npmBundledX}
+		if tc.config != "" {
+			asked = append(asked, config)
+		}
+		npmWriteFile(t, n.modules+"/x/package.json", `{"name":"x","version":"1.0.0"}`)
+		npmWriteFile(t, n.modules+"/x/node_modules/gyp/binding.gyp", "{}")
+		rebuild, update := asked, slices.Concat([]string{npmInstallX, npmCheckX}, asked)
+		want := ""
+		if tc.left == "" {
+			rebuild = append(slices.Clone(rebuild), "rebuild --strict-allow-scripts x")
+		} else {
+			want = "npm leaves out the install scripts of packages that x bundles:\n" + tc.left + "\n" + npmScriptsHint
+			update = append(update, "uninstall x")
+		}
+		// The rebuild first: it leaves x there.
+		for _, step := range []struct {
+			name string
+			err  error
+			ran  []string
+			want []string
+		}{
+			{"rebuild", g.Update(c, kept, npmObserved{Version: "2.0.0"}, struct{}{}), n.ran(), rebuild},
+			{"update", g.Update(c, x, npmObserved{Version: "0.9.0"}, struct{}{}), n.ran(), update},
+		} {
+			if (step.err == nil) != (want == "") || step.err != nil && step.err.Error() != want || !slices.Equal(step.ran, step.want) {
+				t.Errorf("%s, %s: %v, ran %q; want %q, %q", tc.name, step.name, step.err, step.ran, want, step.want)
+			}
+		}
+		if _, exists, err := g.Read(c, x); err != nil || exists != (want == "") {
+			t.Errorf("%s: x is there: %v, %v", tc.name, exists, err)
+		}
+	}
+
+	// npm itself is not asked: it may now be one that does not know the question,
+	// and would be removed.
+	if _, err := g.Create(c, &NpmPackageSpec{Name: "npm", User: user, Version: "1.0.0"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.ran(); !slices.Equal(got, []string{"install --strict-allow-scripts npm@1.0.0"}) {
+		t.Fatalf("npm itself: %q", got)
+	}
+}
+
+// The run is stopped while npm is asked what it left out: that is no answer, and x,
+// which works, stays.
+func TestNpmPackageInterruptedCheck(t *testing.T) {
+	n := newFakeNpm(t, "12.2.3")
+	g := npmImpl{}
+	x := &NpmPackageSpec{Name: "x", User: goCurrentUser(t), Version: "1.0.0"}
+	for slow, want := range map[string][]string{
+		"--dry-run": {npmInstallX, npmCheckX, npmCheckX, npmBundledX},
+		"query":     {npmInstallX, npmCheckX, npmBundledX, npmCheckX, npmBundledX},
+	} {
+		npmWriteFile(t, n.modules+"/x/package.json", `{"name":"x","version":"0.9.0"}`)
+		n.set("slow", slow)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(n.tools + "/slow"); err != nil {
+					cancel() // npm hangs
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}()
+		c := &resource.Ctx{Context: resource.WithInterrupt(ctx)}
+		if err := g.Update(c, x, npmObserved{Version: "0.9.0"}, struct{}{}); err != nil {
+			t.Errorf("%s: %v", slow, err)
+		}
+		if got := n.ran(); !slices.Equal(got, want) {
+			t.Errorf("%s: ran %q", slow, got)
+		}
+		if o, exists, err := g.Read(c, x); err != nil || !exists || o.Version != "1.0.0" {
+			t.Errorf("%s: x is %+v, %v, %v", slow, o, exists, err)
 		}
 	}
 }

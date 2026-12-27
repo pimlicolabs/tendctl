@@ -1255,8 +1255,9 @@ npm_package "p" {
 // With npm 12: a user without a ~/.local, a tarball with commands in a directory,
 // which npm links when it builds the package again, a package of a source that
 // has another version, which a trigger builds again: there npm looks at the
-// scripts of every package in node_modules; and a binding.gyp, which npm sees only
-// once it has unpacked the tarball.
+// scripts of every package in node_modules; a binding.gyp, which npm sees only
+// once it has unpacked the tarball; and a bundled package, whose script npm leaves
+// out and does not tell.
 func TestNpmPackageNpm12(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		nodeInLocal(h)
@@ -1329,25 +1330,34 @@ npm_package "p" {
 		}
 
 		// tend-npm-gyp has a binding.gyp from 2.0.0 on, which makes npm build it, and
-		// no script in its package.json. tend-npm-native depends on it. What npm
-		// did not build is not left there, also not by an update.
-		native := func(name, version string) *graph.Graph {
+		// no script in its package.json. tend-npm-native depends on it.
+		// tend-npm-bundle has tend-npm-post in its tarball. What npm did not build is
+		// not left there, also not by an update.
+		native := func(name, version, more string) *graph.Graph {
 			return h.graph(npm12 + `
 npm_package "p" {
   name    = "` + name + `"
   version = "` + version + `"
-  source  = "` + npmFiles + `/` + name + `-` + version + `.tgz"` + s.attr() + `
+  source  = "` + npmFiles + `/` + name + `-` + version + `.tgz"
+  ` + more + s.attr() + `
 }`)
 		}
+		const bundle = npmFiles + "/src/tend-npm-bundle-1.0.0/package/node_modules"
+		h.sh("mkdir -p " + bundle + " && cp -R " + npmFiles + "/src/tend-npm-post-1.0.0/package " + bundle + "/tend-npm-post" +
+			" && " + npmPack("tend-npm-bundle", "1.0.0", `{"tend-npm-bundle":"bin/cmd.js"}`, "1.0.0", `,"dependencies":{"tend-npm-post":"1.0.0"},"bundleDependencies":["tend-npm-post"]`))
 		h.sh(npmPack("tend-npm-gyp", "1.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "1.0.0", "") +
 			" && mkdir -p " + npmFiles + "/src/tend-npm-gyp-2.0.0/package && echo '{\"targets\":[]}' > " + npmFiles + "/src/tend-npm-gyp-2.0.0/package/binding.gyp" +
 			" && " + npmPack("tend-npm-gyp", "2.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "2.0.0", "") +
 			" && " + npmPack("tend-npm-native", "1.0.0", `{"tend-npm-native":"bin/cmd.js"}`, "1.0.0", `,"dependencies":{"tend-npm-gyp":"file:`+npmFiles+`/tend-npm-gyp-2.0.0.tgz"}`))
-		h.apply(native("tend-npm-gyp", "1.0.0"))
-		for _, p := range [][2]string{{"tend-npm-gyp", "2.0.0"}, {"tend-npm-native", "1.0.0"}} {
+		h.apply(native("tend-npm-gyp", "1.0.0", ""))
+		for _, p := range [][3]string{
+			{"tend-npm-gyp", "2.0.0", "tend-npm-gyp@2.0.0"},
+			{"tend-npm-native", "1.0.0", "tend-npm-gyp@2.0.0"},
+			{"tend-npm-bundle", "1.0.0", "tend-npm-post@1.0.0"},
+		} {
 			name, version := p[0], p[1]
-			refused := native(name, version)
-			npmRefuses(h, refused, "tend-npm-gyp@2.0.0")
+			refused := native(name, version, "")
+			npmRefuses(h, refused, p[2])
 			if npmPresent(h, nm+"/"+name) || npmPresent(h, s.bin+"/"+name) {
 				t.Fatal(s.run("ls -l " + s.bin + " " + nm))
 			}
@@ -1355,6 +1365,10 @@ npm_package "p" {
 				t.Fatalf("%s, next plan: %s", name, got)
 			}
 			h.apply(h.graph(npm12))
+		}
+		h.apply(native("tend-npm-bundle", "1.0.0", "build_scripts = true"))
+		if got := s.run("cat " + nm + "/tend-npm-bundle/node_modules/tend-npm-post/ran"); got != "ran\n" {
+			t.Fatalf("bundled: %q", got)
 		}
 	})
 }
