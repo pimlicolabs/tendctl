@@ -55,7 +55,18 @@ Their home stays, because of `on_remove = "forget"`.
 A key that leaves the config is deleted before new ones are added. So when you
 swap the last key that logs in as root, or as the user tend connects as, the
 plan fails instead of risking a lockout. Do it in two applies: add the new key
-beside the old one, log in with it, then remove the old one.
+beside the old one, log in with it, then remove the old one. The same goes for
+`absent = true` on that last key, and for a `command` in its `options`, with
+which it no longer gives a shell.
+
+To leave root no key at all, keep the whole file off the host instead:
+
+```hcl
+file "root_keys" {
+  path   = "/root/.ssh/authorized_keys"
+  absent = true
+}
+```
 
 A new user gets a group of the same name. If the config also has that `group`,
 the user must refer to it (`name = group.app.name`) or list it in `depends_on`.

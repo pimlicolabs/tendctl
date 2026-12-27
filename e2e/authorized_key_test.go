@@ -344,6 +344,99 @@ authorized_key "root" {
 	})
 }
 
+// Nor does absent delete the last key that logs root in, or a change of its
+// options make it one that only runs a command: the plan fails. Only the keys
+// that log in before the apply count, so a swap takes two.
+func TestAuthorizedKeyLastOfRootAbsent(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const keys = "/root/.ssh/authorized_keys"
+		h.fixture("mkdir -p -m 0700 /root/.ssh && if [ -e "+keys+" ]; then mv "+keys+" "+keys+".tend-saved; fi",
+			"rm -f "+keys+"; if [ -e "+keys+".tend-saved ]; then mv "+keys+".tend-saved "+keys+"; fi")
+		block := func(name, key, more string) string {
+			return "authorized_key \"" + name + "\" {\n  user = \"root\"\n  key  = \"" + key + "\"\n" + more + "}\n"
+		}
+		const (
+			absent  = "  absent = true\n"
+			command = "  options = [\"command=\\\"/bin/true\\\"\"]\n"
+			lockout = " the last key that logs in from " + keys + " could lock root out of the host: add another key first, in an apply of its own"
+		)
+		holds := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + keys); got != want {
+				t.Fatalf("authorized_keys: %q, want %q", got, want)
+			}
+		}
+		refused := func(src, want string) {
+			t.Helper()
+			before := h.sh("cat " + keys)
+			g := h.graph(src)
+			h.refused(g, want)
+			h.fails(g, want)
+			holds(before)
+		}
+
+		// By absent, by a forced command, and swapped for a new key.
+		h.sh("echo '" + akEd25519 + " old' > " + keys)
+		refused(block("old", akEd25519, absent), "authorized_key.old: preview: deleting"+lockout)
+		refused(block("old", akEd25519, command), "authorized_key.old: preview: setting command on"+lockout)
+		refused(block("new", akECDSA, "")+block("old", akEd25519, absent), "authorized_key.old: preview: deleting"+lockout)
+		// The swap takes two applies. A key that is not there loses nothing.
+		h.apply(h.graph(block("new", akECDSA, "") + block("never", akRSA, absent)))
+		h.apply(h.graph(block("new", akECDSA, "") + block("old", akEd25519, absent)))
+		holds(akECDSA + "\n")
+
+		// Two at once: each would leave the other.
+		h.sh("echo '" + akEd25519 + "' >> " + keys)
+		refused(block("a", akECDSA, absent)+block("b", akEd25519, command), "could lock root out of the host")
+		// One leaves the config, and is deleted before the other one is.
+		both := block("new", akECDSA, "") + block("old", akEd25519, "")
+		h.sh("rm " + keys)
+		h.apply(h.graph(both))
+		p := h.undecided(h.graph(block("old", akEd25519, absent)), "authorized_key.new")
+		if !strings.Contains(p.Problems[0].Message, "deleting the last key that logs in from "+keys) {
+			t.Fatalf("problem: %s", p.Problems[0].Message)
+		}
+		holds(akECDSA + "\n" + akEd25519 + "\n")
+		// Forgotten, it stays, and the other one can go.
+		h.apply(h.graph(block("old", akEd25519, absent) + removed("authorized_key.new", "forget")))
+		holds(akECDSA + "\n")
+
+		// The file can change after the plan: here an earlier resource of the
+		// apply takes the other key.
+		h.sh("echo '" + akEd25519 + "' >> " + keys)
+		dir := h.scratch("ak-last")
+		h.fails(h.graph(`
+exec "other" {
+  command = "sed -i /ecdsa/d `+keys+` && touch `+dir+`/done"
+  creates = "`+dir+`/done"
+
+  irreversible = true
+}
+`+block("old", akEd25519, absent+"  depends_on = [exec.other]\n")), "authorized_key.old", "deleting"+lockout)
+		holds(akEd25519 + "\n")
+
+		// Options that ignore_changes lists stay as someone changed them, so
+		// that nothing is lost.
+		ignoring := func(comment string) *graph.Graph {
+			return h.graph(block("old", akEd25519+" "+comment, command+"  lifecycle {\n    ignore_changes = [\"options\"]\n  }\n"))
+		}
+		h.sh("rm " + keys)
+		h.apply(ignoring("a"))
+		h.sh("echo '" + akEd25519 + " a' > " + keys)
+		if p := h.plan(ignoring("a")); !p.Empty() {
+			t.Fatalf("got %s", summary(p))
+		}
+		h.apply(ignoring("b"))
+		holds(akEd25519 + " b\n")
+
+		// Whoever wants no key at all says so of the file.
+		h.apply(h.graph("file \"keys\" {\n  path   = \"" + keys + "\"\n  absent = true\n}\n" + removed("authorized_key.old", "forget")))
+		if h.exists(keys) {
+			t.Fatal("authorized_keys not deleted")
+		}
+	})
+}
+
 // Nor is the last key of the user tend connects as.
 func TestAuthorizedKeyOfTheLoginUserStays(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
@@ -364,6 +457,15 @@ func TestAuthorizedKeyOfTheLoginUserStays(t *testing.T) {
 			if !strings.Contains(p.Problems[0].Message, "could lock "+login+" out of the host") {
 				t.Fatalf("problem: %s", p.Problems[0].Message)
 			}
+		}
+		// Nor by absent, by a forced command, or beside a new one.
+		for _, tc := range []struct{ more, what string }{
+			{"  absent = true\n}\n", "deleting"},
+			{"  options = [\"command=\\\"/bin/true\\\"\"]\n}\n", "setting command on"},
+			{fmt.Sprintf("  absent = true\n}\nauthorized_key \"new\" {\n  user = %q\n  key  = %q\n}\n", login, akEd25519), "deleting"},
+		} {
+			h.refused(h.graph(fmt.Sprintf("authorized_key \"login\" {\n  user = %q\n  key  = %q\n", login, key)+tc.more),
+				tc.what+" the last key that logs in from "+keys+" could lock "+login+" out of the host")
 		}
 		if got := h.sh("cat " + keys); got != before {
 			t.Fatalf("authorized_keys: %q, want %q", got, before)
