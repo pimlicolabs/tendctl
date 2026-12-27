@@ -49,7 +49,7 @@ Package that provides the executables, such as `"ruff"`. Case and runs of `"-"`,
 
 ### `user`
 
-Install it for this user: uv runs as them, with the tool in `~/.local/share/uv/tools` and its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user, as root: in `/opt/uv/tools`, with its commands in `/usr/local/bin` and Pythons uv downloads in `/opt/uv/python`.
+Install it for this user: uv runs as them, with the tool in `~/.local/share/uv/tools` and its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user, as root: in `/opt/uv/tools`, with its commands in `/usr/local/bin` and Pythons uv downloads in `/opt/uv/python`. When root owns the environment, let only root change anything in it: tend runs its Python as root.
 
 </Attribute>
 

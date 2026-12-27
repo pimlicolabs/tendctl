@@ -283,7 +283,8 @@ exec "gopls" {
 
 The same goes for `git_repo`: with `user` it uses Homebrew's git if you have one, and
 without it Apple's. A command that names a full path, such as `/opt/homebrew/bin/go`,
-runs it also as root. That is your choice then. [How it
+runs it also as root. That is your choice then. A `python_venv` for root is the
+exception: its `python` cannot be one of Homebrew's. [How it
 works](/docs/how-it-works/#the-environment-commands-run-in) has the whole rule.
 
 ## Homebrew packages

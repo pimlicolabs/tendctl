@@ -45,6 +45,23 @@ func systemXattr(name string, err error) bool { return false }
 // mode, as its mask is the group's bits.
 func aclLetsChange(f *os.File) (bool, error) { return false, nil }
 
+// aclLetsChangeAt reports whether the group's bits of what is at path, which st
+// describes, let somebody change it as the mask of an ACL, which names others than
+// the group.
+func aclLetsChangeAt(path string, st *unix.Stat_t) (bool, error) {
+	if st.Mode&0o020 == 0 {
+		return false, nil
+	}
+	_, err := unix.Lgetxattr(path, "system.posix_acl_access", nil)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOENT) || unsupported(err):
+		return false, nil
+	}
+	return false, fmt.Errorf("read the ACL of %s: %w", path, err)
+}
+
 // aclDeniesRead: on Linux, the mode alone says who may read (mayRead).
 func aclDeniesRead(f *os.File) (bool, error) { return false, nil }
 

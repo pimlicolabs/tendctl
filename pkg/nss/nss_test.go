@@ -151,3 +151,53 @@ func TestLookupWithoutGetent(t *testing.T) {
 		t.Errorf("GroupIDs(root) = %q, %v", ids, err)
 	}
 }
+
+func TestOthersIn(t *testing.T) {
+	// The host's own group 0, as getent lists it, and its users.
+	const users = "root:x:0:0:root:/root:/bin/sh\\ntoor:x:0:0::/root:/bin/sh\\ndaemon:x:1:1::/:/bin/sh\\n"
+	for name, tc := range map[string]struct {
+		gid           int
+		group, passwd string
+		want          bool
+	}{
+		"nobody":                     {0, "root:x:0:\\n", users, false},
+		"root":                       {0, "root:x:0:root\\n", users, false},
+		"a member":                   {0, "root:x:0:root,tend-nss\\n", users, true},
+		"of another name of the gid": {0, "root:x:0:\\nwheel:x:0:tend-nss\\n", users, true},
+		"by the primary group":       {0, "root:x:0:\\n", users + "operator:x:11:0::/:/bin/sh\\n", true},
+		"of another group":           {0, "root:x:0:\\nadm:x:4:tend-nss\\n", users, false},
+		"of a directory server":      {3999000002, "root:x:0:\\n", users, true},
+		"of no group":                {3999000009, "root:x:0:\\n", users, false},
+		"of no group, by its gid":    {3999000009, "root:x:0:\\n", users + "tend-new:*:3999000008:3999000009::/:/bin/sh\\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeGetent(t, `case "$1 $2" in
+"group ") printf '`+tc.group+`'; exit ;;
+"passwd ") printf '`+tc.passwd+`'; exit ;;
+esac
+`+directory)
+			if got, err := OthersIn(tc.gid); err != nil || got != tc.want {
+				t.Errorf("OthersIn(%d) = %v, %v", tc.gid, got, err)
+			}
+		})
+	}
+
+	// What cannot be told counts.
+	calls := fakeGetent(t, "exit 2")
+	HasGetent = false
+	if got, err := OthersIn(0); err != nil || !got {
+		t.Errorf("on macOS: %v, %v", got, err)
+	}
+	if got := calls(); got[0] != "" {
+		t.Errorf("getent ran: %q", got)
+	}
+	HasGetent = true
+	t.Setenv("PATH", t.TempDir())
+	if got, err := OthersIn(0); err != nil || !got {
+		t.Errorf("without getent: %v, %v", got, err)
+	}
+	fakeGetent(t, `echo "server down" >&2; exit 1`)
+	if _, err := OthersIn(0); err == nil || !strings.HasPrefix(err.Error(), "getent group: exit status 1\nserver down") {
+		t.Errorf("err = %v", err)
+	}
+}

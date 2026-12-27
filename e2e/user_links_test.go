@@ -375,7 +375,7 @@ func TestRootWorkInAHome(t *testing.T) {
 		}
 		pip := h.graph("pip_package \"x\" {\n  venv = \"" + srv + "/checkout/venv\"\n  name = \"six\"\n}")
 		h.sh("mkdir -p " + srv + "/checkout && cp -a /var/tmp/tend-x " + srv + "/checkout/venv && chown root:tend-alice " + srv + "/checkout/venv && chmod 775 " + srv + "/checkout/venv")
-		if _, err := tryApply(h, pip); err == nil || !strings.Contains(err.Error(), srv+"/checkout/venv is root's, but not only root can change it (group tend-alice, or an ACL's users, can write "+srv+"/checkout/venv)") {
+		if _, err := tryApply(h, pip); err == nil || !strings.Contains(err.Error(), "root runs no Python in "+srv+"/checkout/venv, as not only root can change it (group tend-alice, or an ACL's users, can write "+srv+"/checkout/venv)") {
 			t.Errorf("a venv tend-alice can write: err = %v", err)
 		}
 		if h.exists("/etc/tend-pwned") {
@@ -437,7 +437,7 @@ pip_package "six" {
   name = "six"
 }
 `
-		if _, err := tryApply(h, h.graph(pip)); err == nil || !strings.Contains(err.Error(), home+"/venv is root's, but not only root can change it (tend-alice owns "+home+"), and root would run its Python: give it to the user it is for, with user on its python_venv resource or with chown -R") {
+		if _, err := tryApply(h, h.graph(pip)); err == nil || !strings.Contains(err.Error(), "root runs no Python in "+home+"/venv, as not only root can change it (tend-alice owns "+home+"): build it anew, ") {
 			t.Errorf("without a python_venv: err = %v", err)
 		}
 		check(h.graph(repo + `

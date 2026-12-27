@@ -144,6 +144,44 @@ func GroupIDs(u *user.User) ([]string, error) {
 	return ids, nil
 }
 
+// OthersIn reports whether a user besides root is in the group gid, as one of its
+// members or by their own primary group. What cannot be told counts: a group of
+// another source than the host's files, which may not list who is in it, and
+// every group on macOS, where nothing here asks.
+func OthersIn(gid int) (bool, error) {
+	id := strconv.Itoa(gid)
+	if !HasGetent {
+		return true, nil
+	}
+	if _, err := user.LookupGroupId(id); err != nil {
+		if f, err := entry("group", id, 4); err != nil || f != nil {
+			return true, err
+		}
+	}
+	// Two groups can have one gid, and root's name is not the only one of uid 0.
+	for _, db := range []string{"group", "passwd"} {
+		out, err := getent(db)
+		if errors.Is(err, exec.ErrNotFound) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		for line := range strings.Lines(out) {
+			f := strings.Split(strings.TrimSuffix(line, "\n"), ":")
+			switch {
+			case db == "group" && len(f) == 4 && f[2] == id:
+				if slices.ContainsFunc(strings.Split(f[3], ","), func(name string) bool { return name != "" && name != "root" }) {
+					return true, nil
+				}
+			case db == "passwd" && len(f) == 7 && f[3] == id && f[2] != "0":
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func passwdUser(f []string) *user.User {
 	name, _, _ := strings.Cut(f[4], ",")
 	return &user.User{Uid: f[2], Gid: f[3], Username: f[0], Name: name, HomeDir: f[5]}
@@ -181,23 +219,24 @@ func entry(db, key string, fields int) ([]string, error) {
 	return f, nil
 }
 
-// getent runs getent and returns what it prints. A directory server that does
-// not answer must not hold up the run for good.
-func getent(db, key string) (string, error) {
+// getent runs getent and returns what it prints: the entry of a key, or all of the
+// database without one. A directory server that does not answer must not hold up
+// the run for good.
+func getent(args ...string) (string, error) {
 	if !HasGetent {
 		return "", exec.ErrNotFound
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "getent", db, key)
+	cmd := exec.CommandContext(ctx, "getent", args...)
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
 		err = errors.New("no answer within a minute")
 	}
 	if err != nil {
-		return "", fmt.Errorf("getent %s %s: %w%s", db, key, err, strings.TrimRight("\n"+stderr.String(), "\n"))
+		return "", fmt.Errorf("getent %s: %w%s", strings.Join(args, " "), err, strings.TrimRight("\n"+stderr.String(), "\n"))
 	}
 	return string(out), nil
 }

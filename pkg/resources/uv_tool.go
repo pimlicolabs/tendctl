@@ -19,7 +19,7 @@ import (
 // UvToolSpec is a Python application uv installs in its own environment.
 type UvToolSpec struct {
 	Name    string   `hcl:"name" json:"name" doc:"Package that provides the executables, such as \"ruff\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
-	User    string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: uv runs as them, with the tool in ~/.local/share/uv/tools and its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root: in /opt/uv/tools, with its commands in /usr/local/bin and Pythons uv downloads in /opt/uv/python."`
+	User    string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: uv runs as them, with the tool in ~/.local/share/uv/tools and its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root: in /opt/uv/tools, with its commands in /usr/local/bin and Pythons uv downloads in /opt/uv/python. When root owns the environment, let only root change anything in it: tend runs its Python as root."`
 	Version string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"0.14.4\"; as with ==, \"0.14\" is also 0.14.0. Omit it to accept any version, so upgrades are not drift; tend's own reinstalls keep the installed one, and a pin made with uv tool install."`
 	Extras  []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras of the package to install, such as [\"socks\"]."`
 	With    []string `hcl:"with,optional" json:"with,omitempty" doc:"Other packages for the tool's environment, such as plugins: a name, or name==version to pin it, such as [\"mkdocs-material==9.6.0\"]. It is the whole list: uv drops what an install does not name."`
@@ -265,9 +265,48 @@ func uvToolEnv(sc scope, name string) string {
 	return filepath.Join(tools, name)
 }
 
+// refuseOthersUv refuses to run uv in sc for a tool when it is root's, and not only
+// root can change a Python that uv may run (errOthersApp): to list the tools, uv
+// runs that of each, and to install one it tries those it downloaded.
+func refuseOthersUv(sc scope) error {
+	if sc.User != "" {
+		return nil
+	}
+	pythons, tools, _ := uvDirs(sc.User, sc.Owner.Home)
+	if err := refuseOthersApps([]string{tools, pythons}, nil); err != nil {
+		return err
+	}
+	interpreters, err := filepath.Glob(filepath.Join(pythons, "*", "bin", "python3"))
+	if err != nil {
+		return err
+	}
+	var o othersCheck
+	for _, python := range interpreters {
+		if who, err := o.way(python); err != nil {
+			return err
+		} else if who != "" {
+			return errOthersApp{pythons, who}
+		}
+	}
+	entries, err := os.ReadDir(tools)
+	if err != nil && !isGone(err) {
+		return err
+	}
+	var envs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			envs = append(envs, filepath.Join(tools, e.Name()))
+		}
+	}
+	return refuseOthersApps(nil, envs)
+}
+
 // listUvTool lists the tools uv has in sc, as sc's owner, and returns
 // name's. --no-cache: a listing would otherwise make the cache directory.
 func listUvTool(c *resource.Ctx, sc scope, name string) (t uvListed, ok bool, err error) {
+	if err := refuseOthersUv(sc); err != nil {
+		return uvListed{}, false, err
+	}
 	out, err := c.Output(uvCmd(c, sc, "tool", "list", "--no-cache", "--show-with", "--show-extras", "--show-python"))
 	if err != nil {
 		return uvListed{}, false, err
@@ -460,6 +499,9 @@ func (in uvInstall) args() []string {
 // with in's specifier, none or a range, so uv tool upgrade upgrades it as
 // before; when that specifier is ==keep, the first install is all.
 func uvToolInstall(c *resource.Ctx, sc scope, in uvInstall, keep string) error {
+	if err := refuseOthersUv(sc); err != nil {
+		return err
+	}
 	run := func(in uvInstall) error {
 		args := in.args()
 		c.Logf("uv %s%s", strings.Join(args, " "), uvScopeNote(sc))
@@ -555,6 +597,15 @@ func (impl uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolOb
 	}
 	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return struct{}{}, err
+	}
+	// uv links no command over what is there, also a link that an environment
+	// deleted by hand left, as errOthersApp asks for.
+	if fi, err := lstatPlain(uvToolEnv(sc, s.Name)); err != nil {
+		return struct{}{}, err
+	} else if fi == nil {
+		if _, err := pipxUnlink(sc, uvToolEnv(sc, s.Name)); err != nil {
+			return struct{}{}, err
+		}
 	}
 	// A failed install leaves nothing: uv removes the environment it was
 	// making.
@@ -733,6 +784,12 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 		return err
 	}
 	t, listed, err := listUvTool(c, sc, s.Name)
+	if _, others := errors.AsType[errOthersApp](err); others {
+		if err := removeApp(c, sc, env); err != nil {
+			return err
+		}
+		return uvPythonDropKept(c, sc)
+	}
 	if err != nil || !listed && !uvEnvBroken(env) {
 		return err // not a tool uv knows
 	}

@@ -20,7 +20,7 @@ import (
 
 // PipPackageSpec is a Python package in a virtual environment.
 type PipPackageSpec struct {
-	Venv      string   `hcl:"venv" json:"venv" doc:"Absolute path of the virtual environment, such as python_venv.app.path. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory."`
+	Venv      string   `hcl:"venv" json:"venv" doc:"Absolute path of the virtual environment, such as python_venv.app.path. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory. When root owns the environment, let only root change anything in it: tend runs its Python as root."`
 	Name      string   `hcl:"name" json:"name" doc:"Package name, such as \"requests\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
 	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\"; as with ==, \"1.0\" is also 1.0.0. Omit it to accept any version, so upgrades are not drift."`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras to install with it, such as [\"socks\"]: their dependencies are kept installed. Checking them needs pip 22.2 or later in the venv, or uv."`
@@ -110,13 +110,13 @@ var errNoOwner = errors.New("which no user has")
 type errNotRoots struct{ venv, who string }
 
 func (e errNotRoots) Error() string {
-	return fmt.Sprintf("%s is root's, but not only root can change it (%s), and root would run its Python: give it to the user it is for, with user on its python_venv resource or with chown -R, or let only root change it", e.venv, e.who)
+	return noPython(e.venv, e.who) + "build it anew, with a python_venv for root or after deleting it, as a new mode or owner would keep what others put there; or give it to the user it is for, with user on its python_venv or with chown -R"
 }
 
 // venvAt finds s's virtual environment. found is false when it has no
 // pyvenv.cfg: not a venv, or not one yet. The owner of its directory must
-// be a user, as whom its Python runs. A venv of root's that someone else could
-// put their own Python in is found with errNotRoots.
+// be a user, as whom its Python runs. A venv of root's whose Python someone else
+// can change is found with errNotRoots.
 func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
 	r, err := openRoot(s.Venv)
 	if isGone(err) {
@@ -137,10 +137,7 @@ func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
 	}
 	uid := statOf(fi).Uid
 	if uid == 0 {
-		who, err := swappable(s.Venv)
-		if err == nil && who == "" {
-			who, err = writableBy(s.Venv)
-		}
+		who, err := new(othersCheck).env(s.Venv)
 		if err != nil {
 			return pipVenv{}, false, err
 		}
@@ -374,8 +371,15 @@ func (st pipState) observed(s *PipPackageSpec) pipObserved {
 
 func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, error) {
 	v, found, err := venvAt(s)
-	if _, ok := errors.AsType[errNotRoots](err); ok && givenAway(c, s.Venv) {
-		return s.readFiles()
+	if _, ok := errors.AsType[errNotRoots](err); ok {
+		switch made, terr := madeAnew(c, s.Venv); {
+		case terr != nil:
+			return pipObserved{}, false, terr
+		case made:
+			return pipObserved{}, false, nil // the same apply rebuilds it first, empty
+		case givenAway(c, s.Venv):
+			return s.readFiles()
+		}
 	}
 	if err != nil || !found {
 		return pipObserved{}, false, err
@@ -409,15 +413,31 @@ func (s *PipPackageSpec) readFiles() (pipObserved, bool, error) {
 	return st.observed(s), true, nil
 }
 
+// itsVenv is the python_venv in the config that manages venv, nil when none does.
+func itsVenv(c *resource.Ctx, venv string) *PythonVenvSpec {
+	for key, d := range c.Declared {
+		if s, ok := d.(*PythonVenvSpec); ok && s.Path == venv && !c.Forgotten[key] {
+			return s
+		}
+	}
+	return nil
+}
+
 // givenAway reports whether a python_venv in the config gives venv to a user
 // other than root, which the same apply then does first.
 func givenAway(c *resource.Ctx, venv string) bool {
-	for _, d := range c.Declared {
-		if s, ok := d.(*PythonVenvSpec); ok && s.Path == venv && s.User != "root" {
-			return true
-		}
+	s := itsVenv(c, venv)
+	return s != nil && s.User != "root"
+}
+
+// madeAnew reports whether a python_venv in the config rebuilds venv for root
+// because others can change it, which the same apply then does first.
+func madeAnew(c *resource.Ctx, venv string) (bool, error) {
+	if s := itsVenv(c, venv); s == nil || s.User != "root" {
+		return false, nil
 	}
-	return false
+	taken, err := takenPython(c, venv, account{Name: "root"})
+	return taken != "", err
 }
 
 func (pipImpl) Desired(c *resource.Ctx, s *PipPackageSpec) (pipObserved, error) {
@@ -722,6 +742,15 @@ func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
 		// Nobody is left to run the installer as.
 		c.Logf("keeping %s: %v", s.Name, err)
 		return nil
+	}
+	if _, ok := errors.AsType[errNotRoots](err); ok {
+		// Root runs nothing in it, but it can go with the environment.
+		made, merr := madeAnew(c, s.Venv)
+		if made || c.Leaving[s.Venv] {
+			c.Logf("%s goes with %s", s.Name, s.Venv)
+			return nil
+		}
+		err = errors.Join(err, merr)
 	}
 	if err != nil || !found {
 		return err

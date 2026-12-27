@@ -160,6 +160,16 @@ Other rules for a place where someone besides root can write:
   [`pip_package`](/docs/reference/resources/pip_package/) runs as the owner of its
   environment, so give an environment that root made to its user, with the `user`
   of a `python_venv` or with `chown -R`.
+- Root runs a Python only when nobody else can change what it runs: the
+  environment, the packages in it and the interpreter. Anyone who can, as the
+  owner, by the mode or by an ACL, could run code as root. A group counts when a
+  user besides root is in it, and on a Mac always. tend rebuilds such an
+  environment of a `python_venv` for root, empty. For a `pip_package`, and a
+  [`pipx_package`](/docs/reference/resources/pipx_package/) or
+  [`uv_tool`](/docs/reference/resources/uv_tool/) for every user, it is an error:
+  build the environment anew, because a new mode or owner keeps what others put
+  there. tend does not look at a project that `pip install -e` links to, so
+  install none from a user's directory in root's environment.
 - [`swap_file`](/docs/reference/resources/swap_file/) and
   [`mount`](/docs/reference/resources/mount/) refuse to work there. Mount at a
   path only root can change, such as `/srv/share`, and put a
