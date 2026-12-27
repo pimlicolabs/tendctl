@@ -69,7 +69,7 @@ Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a u
 
 ### `enabled`
 
-Start at boot. Default true.
+Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false.
 
 </Attribute>
 

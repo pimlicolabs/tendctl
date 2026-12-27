@@ -736,6 +736,10 @@ systemd_service "mine" {
 		if got := userctl(); got != "enabled\nactive\n" {
 			t.Fatalf("after removal: %q", got)
 		}
+
+		h.as("tend-linger", "sed -i '/Install/,$d' ~/.config/systemd/user/tend-user.service")
+		h.as("tend-linger", "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable tend-user 2>/dev/null")
+		nothingToEnable(h, g, "tend-user.service")
 	})
 }
 
@@ -1182,6 +1186,219 @@ func TestSystemdServiceInstallKilled(t *testing.T) {
 			}
 		}
 		h.apply(h.graph(""))
+	})
+}
+
+// nothingToEnable checks that the plan of g fails because the unit has nothing
+// that systemctl enable could do.
+func nothingToEnable(h *host, g *graph.Graph, unit string) {
+	h.t.Helper()
+	if _, err := h.target.Plan(h.t.Context(), g); err == nil || !strings.Contains(err.Error(), nothingToEnableText(unit)) {
+		h.t.Errorf("plan: %v, want %q", err, nothingToEnableText(unit))
+	}
+}
+
+func nothingToEnableText(unit string) string {
+	return unit + " has nothing to enable: set enabled = false, or give the unit an [Install] section with a WantedBy="
+}
+
+// A unit that is to start at boot and has nothing to enable fails the plan,
+// whoever its file is from. With enabled = false it is applied.
+func TestSystemdServiceNothingToEnable(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const vendor = "/usr/lib/systemd/system/"
+		h.unit("/etc/systemd/system/tend-install-also.service", "infinity")
+		write := func(path, install string) {
+			t.Helper()
+			h.unit(path, "10001")
+			h.sh("printf '[Service]\nExecStart=/usr/bin/sleep 10001\n" + install + "' > " + path + " && systemctl daemon-reload")
+		}
+		write(vendor+"tend-static.service", "")
+		write(vendor+"tend-indirect.service", `[Install]\nAlso=tend-install-also.service\n`)
+		write(vendor+"tend-static@.service", "")
+		without := func(name, extra string) *graph.Graph {
+			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  " + extra + "\n}")
+		}
+
+		for what, g := range map[string]func(extra string) (*graph.Graph, string){
+			"no section": func(extra string) (*graph.Graph, string) {
+				return h.graph("systemd_service \"s\" {\n  name = \"tend-install\"\n  unit_file = \"[Service]\\nExecStart=/usr/bin/sleep 10001\\n\"\n  " + extra + "\n}"), "tend-install.service"
+			},
+			"an empty section": func(extra string) (*graph.Graph, string) {
+				return installService(h, "10001", extra), "tend-install.service"
+			},
+			"other units alone": func(extra string) (*graph.Graph, string) {
+				return installService(h, "10001", extra, "Also=tend-install-also.service"), "tend-install.service"
+			},
+			"a package's unit": func(extra string) (*graph.Graph, string) {
+				return without("tend-static", extra), "tend-static.service"
+			},
+			"a package's unit that names other units": func(extra string) (*graph.Graph, string) {
+				return without("tend-indirect", extra), "tend-indirect.service"
+			},
+			"an instance": func(extra string) (*graph.Graph, string) {
+				return without("tend-static@1", extra), "tend-static@1.service"
+			},
+		} {
+			t.Log(what)
+			g1, unit := g("")
+			nothingToEnable(h, g1, unit)
+			if got := installLinks(h); got != "" {
+				t.Fatalf("%s: links %q", what, got)
+			}
+			// apply fails the test unless the plan after it is empty.
+			g2, _ := g("enabled = false")
+			h.apply(g2)
+			if got := sleeping(h, unit); got != "10001" {
+				t.Fatalf("%s: with enabled = false it sleeps for %q", what, got)
+			}
+			nothingToEnable(h, g1, unit)
+			h.apply(h.graph(""))
+			h.sh("systemctl stop " + unit + " 2>/dev/null || true")
+		}
+		// One of the host's own.
+		nothingToEnable(h, without("systemd-journald", ""), "systemd-journald.service")
+	})
+}
+
+// What gives a unit something to enable need not be a target in its own file, and
+// systemd can call a unit static or indirect that has a target.
+func TestSystemdServiceSomethingToEnable(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const dir, vendor = "/etc/systemd/system/", "/usr/lib/systemd/system/"
+		h.fixture("true", "rm -rf "+dir+"tend-install.service.d "+dir+"tend-given.service.d; systemctl daemon-reload")
+		noTarget := func(extra string) string {
+			return "systemd_service \"s\" {\n  name = \"tend-install\"\n  unit_file = \"[Service]\\nExecStart=/usr/bin/sleep 10001\\n\"\n  " + extra + "\n}\n"
+		}
+		enabled := func(what, name string, g *graph.Graph) {
+			t.Helper()
+			h.apply(g)
+			if got := serviceState(h, name); got != "enabled active 10001" {
+				t.Errorf("%s: %q", what, got)
+			}
+			h.apply(h.graph(""))
+		}
+
+		enabled("an alias alone", "tend-install", installService(h, "10001", "", "Alias=tend-install-alias.service"))
+
+		// A drop-in in the same config, whose directory is new too.
+		dropIn := func(name string) string {
+			return `
+directory "d" {
+  path = "` + dir + name + `.service.d"
+}
+
+file "d" {
+  path    = "${directory.d.path}/boot.conf"
+  content = "[Install]\nWantedBy=multi-user.target\n"
+}
+`
+		}
+		enabled("a drop-in of the config", "tend-install", h.graph(dropIn("tend-install")+noTarget("depends_on = [file.d]")))
+		// One that is on the host.
+		h.sh("mkdir " + dir + "tend-install.service.d && printf '[Install]\\nWantedBy=multi-user.target\\n' > " + dir + "tend-install.service.d/boot.conf")
+		enabled("a drop-in on the host", "tend-install", h.graph(noTarget("")))
+		h.sh("rm -r " + dir + "tend-install.service.d; systemctl daemon-reload")
+		// A link that another resource makes.
+		enabled("a link of the config", "tend-install", h.graph(`
+symlink "boot" {
+  path   = "`+dir+multiUserLink+`"
+  target = "`+dir+`tend-install.service"
+}
+`+noTarget("depends_on = [symlink.boot]")))
+
+		// Links that an earlier section made stay, also when someone deletes the file.
+		h.apply(installService(h, "10001", "", "WantedBy=multi-user.target"))
+		installStep(h, h.graph(noTarget("")), "systemd_service.s:update", multiUserLink, "enabled active 10001")
+		h.sh("rm " + dir + "tend-install.service && systemctl daemon-reload")
+		installStep(h, h.graph(noTarget("")), "systemd_service.s:create", multiUserLink, "enabled active 10001")
+		h.apply(h.graph(""))
+		// Those of an alias alone do not start it at boot.
+		h.apply(installService(h, "10001", "", "Alias=tend-install-alias.service"))
+		nothingToEnable(h, h.graph(noTarget("")), "tend-install.service")
+		h.apply(h.graph(""))
+
+		// A package's unit without a section gets one in a drop-in.
+		h.unit(vendor+"tend-given.service", "10001")
+		h.sh("sed -i '/Install/,$d' " + vendor + "tend-given.service && systemctl daemon-reload")
+		given := func(extra string) string {
+			return "systemd_service \"s\" {\n  name = \"tend-given\"\n  " + extra + "\n}\n"
+		}
+		nothingToEnable(h, h.graph(given("")), "tend-given.service")
+		enabled("a drop-in for a package's unit", "tend-given", h.graph(dropIn("tend-given")+given("depends_on = [file.d]")))
+		h.sh("systemctl disable --now tend-given 2>/dev/null; systemctl daemon-reload")
+		// By hand, and nobody told systemd.
+		h.sh("systemctl start tend-given; mkdir " + dir + "tend-given.service.d && printf '[Install]\\nWantedBy=multi-user.target\\n' > " + dir + "tend-given.service.d/boot.conf")
+		enabled("a drop-in that systemd did not read", "tend-given", h.graph(given("")))
+
+		// An instance that a package's link starts is static, and a unit with an
+		// alias made by hand indirect. Both have a target, for which tend enables them.
+		h.unit(vendor+"tend-given@.service", "10001")
+		h.fixture("mkdir -p "+vendor+"rescue.target.wants && ln -s ../tend-given@.service "+vendor+"rescue.target.wants/tend-given@1.service && systemctl daemon-reload",
+			"rm -f "+vendor+"rescue.target.wants/tend-given@1.service; rmdir --ignore-fail-on-non-empty "+vendor+"rescue.target.wants; systemctl disable --now tend-given@1 2>/dev/null; systemctl daemon-reload")
+		h.unit(vendor+"tend-named.service", "10001")
+		h.fixture("ln -s "+vendor+"tend-named.service "+dir+"tend-by-hand.service && systemctl daemon-reload", "rm -f "+dir+"tend-by-hand.service; systemctl daemon-reload")
+		if got := h.sh("systemctl is-enabled tend-given@1 tend-named"); got != "static\nindirect\n" {
+			t.Errorf("systemd calls them %q", got)
+		}
+		enabled("a static instance", "tend-given@1", h.graph("systemd_service \"s\" {\n  name = \"tend-given@1\"\n}"))
+		enabled("an indirect unit", "tend-named", h.graph("systemd_service \"s\" {\n  name = \"tend-named\"\n}"))
+	})
+}
+
+// A unit whose file comes with the same apply fails there, before anything of it is
+// enabled or started, and then in the plan, until the file has a target. With
+// enabled ignored, a unit file can lose its section.
+func TestSystemdServiceNothingToEnableLater(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const unit = "/etc/systemd/system/tend-install.service"
+		h.unit("/etc/systemd/system/tend-install-also.service", "infinity")
+		cfg := func(install string) *graph.Graph {
+			return h.graph(`
+file "unit" {
+  path    = "` + unit + `"
+  content = "[Service]\nExecStart=/usr/bin/sleep 10001\n` + install + `"
+}
+
+systemd_service "s" {
+  name       = "tend-install"
+  depends_on = [file.unit]
+}`)
+		}
+		const also = `[Install]\nAlso=tend-install-also.service\n`
+		if err := mountApplyErr(h, cfg(also)); err == nil || !strings.Contains(err.Error(), nothingToEnableText("tend-install.service")) {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := installLinks(h) + strings.TrimSpace(serviceState(h, "tend-install")); got != "indirect inactive" {
+			t.Errorf("after the failed apply: %q", got)
+		}
+		nothingToEnable(h, cfg(also), "tend-install.service")
+		installStep(h, cfg(`[Install]\nWantedBy=multi-user.target\n`), "file.unit:update systemd_service.s:create", multiUserLink, "enabled active 10001")
+		h.sh("systemctl disable --now tend-install 2>/dev/null")
+		h.apply(h.graph(""))
+
+		// Whether it starts at boot is not tend's to say, so neither is this.
+		ignored := "lifecycle {\n    ignore_changes = [\"enabled\"]\n  }"
+		h.apply(installService(h, "10001", ignored, "WantedBy=multi-user.target"))
+		h.sh("systemctl disable tend-install 2>/dev/null")
+		installStep(h, installService(h, "10002", ignored), "systemd_service.s:update", "", "static active 10002")
+		h.apply(h.graph(""))
+	})
+}
+
+// The removal of a file of tend's that hides a package's unit gives that unit the
+// state, as far as it can have it: one with nothing to enable only runs.
+func TestSystemdUnitFileDroppedNothingToEnable(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const vendor = "/usr/lib/systemd/system/tend-install.service"
+		h.unit(vendor, "10002")
+		h.sh("sed -i '/Install/,$d' " + vendor + " && systemctl daemon-reload")
+		h.apply(installService(h, "10001", "", "WantedBy=multi-user.target"))
+		h.apply(h.graph("systemd_service \"s\" {\n  name = \"tend-install\"\n}"))
+		h.apply(h.graph(""))
+		if got := installLinks(h) + serviceState(h, "tend-install"); got != "static active 10002" {
+			t.Errorf("the package's unit: %q", got)
+		}
 	})
 }
 

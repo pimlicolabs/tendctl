@@ -583,7 +583,7 @@ type Preview struct {
 
 // Previewer is implemented by resource types whose changes have content
 // worth reviewing, such as a file's text. Preview shows what Update or Create
-// will write: no change to an attribute in c.Ignored.
+// will write: no change to an attribute in c.Ignored. An error fails the plan.
 type Previewer[S any] interface {
 	Preview(c *Ctx, s *S) (Preview, error)
 }
