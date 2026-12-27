@@ -394,14 +394,14 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 type DeleteLast interface{ DeleteLast() }
 
 // DeleteUnused marks a type whose removal fails, or leaves a part, while
-// something uses what it manages, such as a user who runs a process, or a
-// filesystem with an open file, or while there is no other, such as the last
-// key that logs root in. A replaced record is otherwise removed before a
-// resource whose triggered_by lists it is applied, so that the trigger's action
-// does not find the old beside the new. One of this type, or of a DeleteLast
-// type, is removed after the resources in the config are applied, and what it
-// depends on after it: that action can be the restart that lets go of it, and a
-// later resource the other one.
+// something uses what it manages, such as a user who runs a process, a
+// filesystem with an open file, or a directory in which a service writes, or
+// while there is no other, such as the last key that logs root in. A replaced
+// record is otherwise removed before a resource whose triggered_by lists it is
+// applied, so that the trigger's action does not find the old beside the new.
+// One of this type, or of a DeleteLast type, is removed after the resources in
+// the config are applied, and what it depends on after it: that action can be
+// the restart that lets go of it, and a later resource the other one.
 type DeleteUnused interface{ DeleteUnused() }
 
 // NeedsSystemd marks a type none of whose resources can be applied where

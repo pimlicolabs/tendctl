@@ -129,6 +129,9 @@ var Archive = resource.Define[ArchiveSpec, archiveObserved, archiveData]("archiv
 
 func (archiveImpl) Refills() {}
 
+// DeleteUnused: as a directory.
+func (archiveImpl) DeleteUnused() {}
+
 func (archiveImpl) Systems() []string { return linuxAndMacOS }
 
 func (archiveImpl) ID(s *ArchiveSpec) string { return s.Path }

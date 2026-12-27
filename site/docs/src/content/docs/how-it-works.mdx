@@ -132,8 +132,10 @@ When a resource is replaced, such as a `file` that gets another `path`, the new 
 mostly made first. The old one is then deleted before the [trigger](#triggers) actions of
 the resources that list it, so a service does not load both files, and otherwise at the end
 of the apply. If something that depends on it is replaced too, that also gets its new one
-before either old one goes. Some can be in use until a service or container has restarted,
-such as a user, a mounted filesystem or a Docker image: the old one of these goes at the end.
+before either old one goes. Some can be in use until a service or container has restarted:
+a user, a mounted filesystem, a Docker image, or the whole directory of a `directory`, an
+`archive` or a `git_repo`. The old one of these goes at the end. An old `file` in that
+directory still goes before the actions of the resources that list it.
 
 The plan also says what else a removal, or `absent`, takes along, under "takes along". One that
 cannot go ahead, or that would take what the config has to decide about, fails

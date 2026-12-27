@@ -416,6 +416,27 @@ func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
 	}
 }
 
+// TestReplacedFileGoesBeforeItsDirectory: a directory that a daemon writes in gets
+// another path, and so does the file in it. The old file goes before the action,
+// which would read both, and the old directory after it.
+func TestReplacedFileGoesBeforeItsDirectory(t *testing.T) {
+	h := newOrderHost(t)
+	src := dueSource{h.kv(), h}
+	h.engine.Registry["file"] = resource.Define[kvSpec, kvObserved, kvData]("file", "", true, src)
+	h.engine.Registry["dir"] = resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, unusedSource{src})
+	config := func(path string) []graph.Resource {
+		page := resOfType(t, "file", "page", path+"/page", "1")
+		page.DependsOn = []string{"dir.site"}
+		return []graph.Resource{resOfType(t, "dir", "site", path, "1"), page, daemon(t, "d", "d", "dir.site restart", "file.page restart")}
+	}
+	h.apply(config("/old")...)
+	got, err := h.order(config("/new")...)
+	if want := "dir.site:replace file.page:replace file.page:delete svc.d:trigger dir.site:delete"; got != want || err != nil {
+		t.Errorf("got  %s, %v\nwant %s", got, err, want)
+	}
+	h.settled(config("/new")...)
+}
+
 // TestReplacedKeepsItsReplacedDependent: a source and what depends on it are both
 // replaced. The old dependent goes before the old source, but not before the new
 // dependent is there: what the source triggers in between waits for that, and

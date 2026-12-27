@@ -193,6 +193,66 @@ systemd_service "s" {
 	})
 }
 
+// TestTriggerLetsGoOfDirectories: a service writes in directories that the
+// config moves, makes one again that is gone, and has a filesystem mounted in
+// the first. The old ones can only go once it has restarted with the new ones.
+func TestTriggerLetsGoOfDirectories(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.installGit()
+		h.installVenv()
+		dir := h.scratch("written")
+		h.sh(`cd ` + dir + ` && git init -q --bare -b main origin.git && git clone -q origin.git w 2>/dev/null &&
+git -C w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one && git -C w push -q origin HEAD:main && rm -r w
+cat > serve <<'EOF'
+mkdir -p "$1/mnt" && mount -t tmpfs tmpfs "$1/mnt" || exit
+trap 'umount "$1/mnt"; exit' TERM
+while :; do
+  for d; do mkdir -p "$d/run" && echo x > "$d/run/x"; done
+  sleep 0.05
+done
+EOF`)
+		tar, sum := putArchive(h, "written.tar", tarOf(t, []archiveEntry{{name: "tool", mode: 0o755, body: "tool"}}))
+		cfg := func(name string) *graph.Graph {
+			return h.graph(`
+directory "data" {
+  path = "` + dir + "/data-" + name + `"
+}
+git_repo "src" {
+  url  = "` + dir + `/origin.git"
+  path = "` + dir + "/src-" + name + `"
+}
+git_bare_repo "bare" {
+  path = "` + dir + "/bare-" + name + `"
+}
+python_venv "env" {
+  path = "` + dir + "/env-" + name + `"
+}` + archiveBlock("app", dir+"/app-"+name, tar, sum, 0) + `
+systemd_service "s" {
+  name         = "tend-written"
+  unit_file    = <<-EOT
+    [Service]
+    KillMode=mixed
+    ExecStart=/bin/sh ` + dir + `/serve ${directory.data.path} ${git_repo.src.path} ${git_bare_repo.bare.path} ${python_venv.env.path} ${archive.app.path}
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  restarted_by = [directory.data, git_repo.src, git_bare_repo.bare, python_venv.env, archive.app]
+}`)
+		}
+		writes := func(name string) {
+			t.Helper()
+			h.sh("for i in $(seq 100); do test -e " + dir + "/app-" + name + "/run/x && exit; sleep 0.1; done; systemctl status tend-written; exit 1")
+		}
+		h.apply(cfg("old"))
+		writes("old")
+		want(t, "the plan", summary(h.apply(cfg("new"))),
+			"directory.data:replace git_repo.src:replace git_bare_repo.bare:replace python_venv.env:replace archive.app:replace systemd_service.s:update")
+		writes("new")
+		want(t, "what is there", h.sh("ls "+dir), "app-new\nbare-new\ndata-new\nenv-new\norigin.git\nserve\nsrc-new\n")
+	})
+}
+
 // dueConfig is a systemd_service.s that logs what happens to it, and reloads
 // for file.reloaded and restarts for file.restarted, after what is in between.
 func dueConfig(h *host, reloaded, restarted, between string) *graph.Graph {
