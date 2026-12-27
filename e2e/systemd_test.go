@@ -1224,6 +1224,7 @@ func TestSystemdServiceNothingToEnable(t *testing.T) {
 		}
 		write(vendor+"tend-static.service", "")
 		write(vendor+"tend-indirect.service", `[Install]\nAlso=tend-install-also.service\n`)
+		write(vendor+"tend-named.service", `[Install]\nAlias=tend-named.service\n`)
 		write(vendor+"tend-static@.service", "")
 		linkedUnits(h)
 		write(linkedDir+"tend-linked.service", "")
@@ -1242,11 +1243,17 @@ func TestSystemdServiceNothingToEnable(t *testing.T) {
 			"other units alone": func(extra string) (*graph.Graph, string) {
 				return installService(h, "10001", extra, "Also=tend-install-also.service"), "tend-install.service"
 			},
+			"an alias of its own name alone": func(extra string) (*graph.Graph, string) {
+				return installService(h, "10001", extra, "Alias=tend-install.service"), "tend-install.service"
+			},
 			"a package's unit": func(extra string) (*graph.Graph, string) {
 				return without("tend-static", extra), "tend-static.service"
 			},
 			"a package's unit that names other units": func(extra string) (*graph.Graph, string) {
 				return without("tend-indirect", extra), "tend-indirect.service"
+			},
+			"a package's unit with an alias of its own name alone": func(extra string) (*graph.Graph, string) {
+				return without("tend-named", extra), "tend-named.service"
 			},
 			"an instance": func(extra string) (*graph.Graph, string) {
 				return without("tend-static@1", extra), "tend-static@1.service"
@@ -1356,6 +1363,29 @@ exec "section" {
 		// By hand, and nobody told systemd.
 		h.sh("systemctl start tend-given; mkdir " + dir + "tend-given.service.d && printf '[Install]\\nWantedBy=multi-user.target\\n' > " + dir + "tend-given.service.d/boot.conf")
 		enabled("a drop-in that systemd did not read", "tend-given", h.graph(given("")))
+
+		// A file of the config that hides the package's, of which systemd has read only
+		// the package's.
+		h.unit(vendor+"tend-hidden.service", "10002")
+		h.sh("sed -i '/Install/,$d' " + vendor + "tend-hidden.service && systemctl daemon-reload && systemctl start tend-hidden")
+		enabled("a file that hides a package's unit", "tend-hidden", h.graph(`
+file "unit" {
+  path    = "`+dir+`tend-hidden.service"
+  content = "[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+systemd_service "s" {
+  name         = "tend-hidden"
+  restarted_by = file.unit
+}`))
+
+		// Another unit named it before its file was there. systemd 239 takes it for
+		// missing until it reads its files again.
+		h.unit(vendor+"tend-late.service", "10001")
+		h.fixture("printf '[Unit]\\nWants=tend-late.service\\n[Service]\\nExecStart=/usr/bin/sleep infinity\\n' > "+dir+"tend-early.service",
+			"systemctl stop tend-early; rm -f "+dir+"tend-early.service; systemctl daemon-reload")
+		h.sh("cd " + vendor + " && mv tend-late.service tend-late && systemctl daemon-reload && systemctl start tend-early && mv tend-late tend-late.service")
+		enabled("a unit that systemd took for missing", "tend-late", h.graph("systemd_service \"s\" {\n  name = \"tend-late\"\n}"))
 
 		// An instance that a package's link starts is static, and a unit with an
 		// alias made by hand indirect. Both have a target, for which tend enables them.

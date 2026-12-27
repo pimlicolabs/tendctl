@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -96,6 +97,7 @@ func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
 	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
+	const section = "is-enabled x.service, cat x.service, --root=/ enable x.service"
 	for _, k := range []struct {
 		name      string
 		s         SystemdServiceSpec
@@ -113,7 +115,9 @@ func TestSystemdServiceDelete(t *testing.T) {
 		{name: "a setting", left: true},
 		{name: "unit_file dropped", marked: true, cmds: gone + ", " + props},
 		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: "disabled",
-			cmds: gone + ", " + props + ", is-enabled x.service, " + props + ", show -p UnitPath, is-enabled x.service, enable x.service, start x.service"},
+			cmds: gone + ", " + props + ", " + section + ", " + props + ", show -p UnitPath, " + section + ", enable x.service, start x.service"},
+		{name: "unit_file dropped with enabled = false, a package's unit under it", s: SystemdServiceSpec{Enabled: new(bool)}, marked: true, hidden: "disabled",
+			cmds: gone + ", " + props + ", " + props + ", show -p UnitPath, start x.service"},
 		{name: "unit_file dropped, one with nothing to enable under it", marked: true, hidden: "static",
 			cmds: gone + ", " + props + ", is-enabled x.service, cat x.service, " + props + ", show -p UnitPath, start x.service"},
 		{name: "a file from before tend", d: unitData{HadFile: true}, marked: true, left: true},
@@ -135,6 +139,8 @@ func TestSystemdServiceDelete(t *testing.T) {
 			args := fakeTool(t, dir, "systemctl", `case $1 in
 show) printf 'LoadState=`+load+`\nUnitFileState=`+k.hidden+`\nActiveState=inactive\n' ;;
 is-enabled) echo `+k.hidden+` ;;
+cat) [ `+k.hidden+` = static ] || echo '[Install]' ;;
+--root=*) wants=${1#--root=}/etc/systemd/system/a.target.wants && mkdir -p $wants && ln -s /x $wants/x.service ;;
 esac
 `)
 			s := k.s
@@ -161,7 +167,7 @@ esac
 			}
 			var got string
 			if _, err := os.Stat(args); err == nil {
-				got = strings.Join(readLines(t, args), ", ")
+				got = regexp.MustCompile(`--root=\S+`).ReplaceAllString(strings.Join(readLines(t, args), ", "), "--root=/")
 			}
 			if got != k.cmds {
 				t.Errorf("systemctl ran with %q, want %q", got, k.cmds)
@@ -225,7 +231,7 @@ func TestNothingToEnable(t *testing.T) {
 		t.Skip("no systemctl")
 	}
 	const none, target = "[Service]\nExecStart=/bin/x\n", "[Install]\nWantedBy=multi-user.target\n"
-	const also = none + "[Install]\nAlso=y.socket\n"
+	const also, self = none + "[Install]\nAlso=y.socket\n", none + "[Install]\nAlias=x.service\n"
 	yes, no := true, false
 	for _, k := range []struct {
 		name     string
@@ -249,6 +255,7 @@ func TestNothingToEnable(t *testing.T) {
 		{name: "a section with other units alone", unitFile: also},
 		{name: "a target", unitFile: none + target, plan: true},
 		{name: "an alias alone", unitFile: none + "[Install]\nAlias=y.service\n", plan: true},
+		{name: "an alias of its own name alone", unitFile: self},
 		{name: "a section that systemctl refuses", unitFile: none + "[Install]\nWantedBy=a/b\n", plan: true},
 		{name: "a section lost by a unit that is enabled", unitFile: none, link: "multi-user.target.wants/x.service", plan: true},
 		{name: "a section lost by one that has an alias alone", unitFile: none, link: "y.service"},
@@ -276,6 +283,7 @@ func TestNothingToEnable(t *testing.T) {
 		{name: "one that is enabled until the next boot", state: "enabled-runtime", host: none},
 		{name: "one with a target that is enabled until the next boot", state: "enabled-runtime", host: none + target, plan: true, apply: true},
 		{name: "one with a target", state: "disabled", host: none + target, plan: true, apply: true},
+		{name: "one with an alias of its own name alone", state: "disabled", host: self},
 		{name: "one that is enabled", state: "enabled", host: none, plan: true, apply: true},
 		{name: "one that is not there yet", state: "not-found", plan: true, apply: true},
 		{name: "an init script", state: "generated", host: none, plan: true, apply: true},
@@ -319,10 +327,11 @@ func TestNothingToEnable(t *testing.T) {
 			if err := os.WriteFile(host, []byte(k.host), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			// Without the variable, cat shows what systemd has read: not yet this.
 			args := fakeTool(t, dir, "systemctl", `case "$*" in
 --root=*) exec `+real+` "$@" ;;
 is-enabled*) echo "`+k.state+`"; case "`+k.state+`" in linked*|disabled) exit 1 ;; esac ;;
-cat*) cat `+host+` ;;
+cat*) [ "$SYSTEMCTL_INSTALL_CLIENT_SIDE" != 1 ] || cat `+host+` ;;
 "show -p UnitPath") echo "UnitPath=`+unitDir+`" ;;
 show*) printf 'LoadState=loaded\nUnitFileState=`+k.state+`\nActiveState=inactive\n' ;;
 esac
@@ -466,6 +475,7 @@ func TestCompareInstall(t *testing.T) {
 		{"one more unit", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=a.target\nAlso=x.socket\n", true},
 		{"a specifier", "[Install]\nWantedBy=%p.target\n", "[Install]\nWantedBy=x.target\n", false},
 		{"the first section", unit, "[Install]\nWantedBy=a.target\n", true},
+		{"an alias of its own name", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=a.target\nAlias=x.service\n", false},
 		{"commented out", "[Install]\nWantedBy=a.target\n", "[Install]\n#WantedBy=a.target\n", false},
 		{"no section", "[Install]\nWantedBy=a.target\n", unit, false},
 		{"other units alone", "[Install]\nWantedBy=a.target\n", "[Install]\nAlso=x.socket\n", false},

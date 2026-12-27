@@ -96,19 +96,22 @@ func (unitImpl) ID(s *SystemdServiceSpec) string {
 // or the user's, as the user, through their runtime directory. (systemctl
 // --machine=<user>@.host would need systemd 248; EL8 has 239.)
 func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string, error) {
-	if s.User == "" {
-		return c.Exec("systemctl", args...)
+	return s.systemctlEnv(c, nil, args...)
+}
+
+// systemctlEnv is systemctl with more variables in its environment.
+func (s *SystemdServiceSpec) systemctlEnv(c *resource.Ctx, env []string, args ...string) (string, error) {
+	cmd := resource.Command{Name: "systemctl", Args: args, Env: env}
+	if s.User != "" {
+		u, err := nss.Lookup(s.User)
+		if err != nil {
+			return "", err
+		}
+		cmd.Args = append([]string{"--user"}, args...)
+		cmd.Env = append([]string{"XDG_RUNTIME_DIR=/run/user/" + u.Uid}, env...)
+		cmd.User = s.User
 	}
-	u, err := nss.Lookup(s.User)
-	if err != nil {
-		return "", err
-	}
-	return c.Run(resource.Command{
-		Name: "systemctl",
-		Args: append([]string{"--user"}, args...),
-		Env:  []string{"XDG_RUNTIME_DIR=/run/user/" + u.Uid},
-		User: s.User,
-	})
+	return c.Run(cmd)
 }
 
 // show reads unit properties. With SELinux, systemd denies access to a loaded
@@ -368,14 +371,18 @@ func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 		return false, err
 	}
 	switch strings.TrimSpace(state) {
-	case "static", "indirect", "linked", "linked-runtime", "enabled-runtime":
+	case "disabled", "static", "indirect", "linked", "linked-runtime", "enabled-runtime":
 	default:
 		return true, nil // or enabling it fails, and says why
 	}
-	// Any of these can have a target all the same: an instance that a package's
-	// link starts is static, a unit with an alias made by hand indirect, and one
-	// whose file is linked from elsewhere is linked until it is enabled.
-	text, err := s.systemctl(c, "cat", s.Name) // its file and its drop-ins
+	// Each of these can have something to enable or nothing, so its file and its
+	// drop-ins decide. An instance that a package's link starts is static, a unit
+	// with an alias made by hand is indirect, and one whose file is linked from
+	// elsewhere is linked until it is enabled, all three also with a target. One
+	// whose only alias is its own name is disabled. By itself cat shows what systemd
+	// has read, not a drop-in, or a file that hides a package's, that came since.
+	// With this variable it looks on disk, as is-enabled does.
+	text, err := s.systemctlEnv(c, []string{"SYSTEMCTL_INSTALL_CLIENT_SIDE=1"}, "cat", s.Name)
 	if err != nil {
 		return false, err
 	}
@@ -534,13 +541,17 @@ func (ch *unitChange) compareInstall(c *resource.Ctx, unit string, old, new []by
 // sectionLinks returns the links that enabling a unit with this file makes, as
 // linksIn does, or nil when systemctl refuses the file. systemctl makes them,
 // in an empty root: it alone knows the specifiers and names it takes.
+//
+// An alias of the unit's own name does not count, as it starts nothing. systemd 239
+// makes a link for it, for which the file has to be out of the way, where a
+// package's is. Newer ones make none.
 func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string, error) {
 	root, err := os.MkdirTemp("", "tend-unit-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(root)
-	dir := filepath.Join(root, "etc/systemd/system")
+	dir := filepath.Join(root, "usr/lib/systemd/system")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -553,7 +564,9 @@ func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string,
 		c.Logf("cannot tell the links of an [Install] section of %s: %v", unit, err)
 		return nil, nil
 	}
-	return linksIn(dir), nil
+	links := linksIn(filepath.Join(root, "etc/systemd/system"))
+	delete(links, unit)
+	return links, nil
 }
 
 // sectionEnables reports whether enabling the unit makes a link for the [Install]
@@ -858,11 +871,13 @@ func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, 
 	if _, exists, err := (unitImpl{}).Read(c, &left); err != nil || !exists {
 		return err
 	}
-	can, err := canEnable(c, &left)
-	if err != nil {
-		return err
+	if enabled {
+		can, err := canEnable(c, &left)
+		if err != nil {
+			return err
+		}
+		enabled = can
 	}
-	enabled = enabled && can
 	return convergeUnit(c, &left, nil)
 }
 
