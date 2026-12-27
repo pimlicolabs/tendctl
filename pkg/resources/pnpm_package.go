@@ -31,9 +31,9 @@ type PnpmPackageSpec struct {
 var pnpmGroups = regexp.MustCompile(`/global/v[0-9]+/[^/]+$`)
 
 // pnpmItself are the names of pnpm's own commands. pnpm setup puts them beside
-// those of the packages, partly as scripts that lead to no package, and tend may
-// run the one there. corepack has commands of these names too: whether they give
-// way to its own is left to pnpm.
+// those of the packages, partly as scripts that lead to no package. corepack has
+// commands of these names too, which pnpm add puts in their place: pnpm's there
+// are no problem, but a removal of corepack leaves them.
 var pnpmItself = []string{"pn", "pnpm", "pnpx", "pnx"}
 
 func (s *PnpmPackageSpec) Normalize() error {
@@ -73,7 +73,7 @@ type pnpmPackageImpl struct{}
 
 // PnpmPackage manages a package pnpm installs globally for a user.
 var PnpmPackage = resource.Define[PnpmPackageSpec, pnpmObserved, struct{}]("pnpm_package",
-	"A Node.js package installed globally with pnpm for a user, in pnpm's default home: ~/.local/share/pnpm, or on a Mac ~/Library/pnpm. Its commands go in bin there (pnpm 10: in the home itself), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH, such as Homebrew's on a Mac. Packages for every user are npm_package's. tend manages its version when set, and that its commands are linked: the plan shows another program at the path of one as a problem, and the apply replaces it, unless ignore_changes lists \"problems\". What is at such a path before pnpm installs the package, or a version that brings the command, pnpm replaces without a word: keep your own programs elsewhere. Removing it uninstalls the package; another program at one of its commands' paths stays. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
+	"A Node.js package installed globally with pnpm for a user, in pnpm's default home: ~/.local/share/pnpm, or on a Mac ~/Library/pnpm. Its commands go in bin there (pnpm 10: in the home itself), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH, such as Homebrew's on a Mac. Packages for every user are npm_package's. tend manages its version when set, and that its commands are linked: the plan shows another program at the path of one as a problem, and the apply replaces it, unless ignore_changes lists \"problems\". What is at such a path before pnpm installs the package, or a version that brings the command, pnpm replaces without a word: keep your own programs elsewhere. Removing it uninstalls the package; another program at one of its commands' paths stays. A script of pnpm's that you edit in place still counts as pnpm's. What is at the names of pnpm's own commands (pnpm, pnpx, pn, pnx) is no problem: an update of a package that has them too, such as corepack, replaces it, and a removal leaves it. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
 	false, pnpmPackageImpl{})
 
 func (pnpmPackageImpl) Systems() []string { return linuxAndMacOS }
@@ -156,7 +156,10 @@ func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) err
 	}
 	keep := ignored(c, "problems")
 	if keep {
-		if err := p.setAside(c, g.BinDir, g.Others); err != nil {
+		// Not the commands of other packages, which pnpm add leaves alone while
+		// they are there: with a project-aware one gone, it would replace or
+		// delete the file beside it (leadsTo).
+		if err := p.setAside(c, g.BinDir, g.Foreign); err != nil {
 			return err
 		}
 	}
@@ -165,7 +168,7 @@ func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) err
 		err = errors.Join(err, p.unlinkLeft(c, g, now.Bins))
 	}
 	if keep {
-		err = errors.Join(err, p.unlinkAgain(c, now, g.Missing), p.putBack(c, g.BinDir, g.Others))
+		err = errors.Join(err, p.unlinkAgain(c, now, g.Missing), p.putBack(c, g.BinDir, g.Foreign))
 	}
 	return err
 }
@@ -426,7 +429,7 @@ func (p pnpm) leads(c *resource.Ctx, paths []string) ([]pnpmLead, error) {
 	}
 	fields := strings.Split(out, "\x00")
 	if len(fields) != 2*len(paths)+1 {
-		return nil, fmt.Errorf("looking at %s printed %q", strings.Join(paths, ", "), out)
+		return nil, fmt.Errorf("looking at %s printed %q", strings.Join(paths, ", "), c.Shown(out))
 	}
 	leads := make([]pnpmLead, len(paths))
 	for i := range leads {
@@ -478,15 +481,24 @@ func (p pnpm) setAside(c *resource.Ctx, bin string, cmds []string) error {
 		}
 	}
 	if _, err = c.Run(p.sc.command("sh", append([]string{"-c", setAsideScript, "sh", bin}, cmds...))); err != nil {
-		return errors.Join(err, p.putBack(c, bin, nil))
+		return errors.Join(err, p.putBack(c, bin, cmds))
 	}
 	return nil
 }
 
-// setAsideScript has the directory in $1, and the names after it.
+// setAsideScript has the directory in $1, and the names after it. The pnpm there
+// is the one that tend runs meanwhile, so it stays, and a copy waits.
 const setAsideScript = `cd "$1" || exit
 shift
-for cmd; do mv -f "./$cmd" "` + keptPrefix + `$cmd" || exit; done`
+for cmd; do
+	aside="` + keptPrefix + `$cmd"
+	if [ "$cmd" != pnpm ]; then
+		mv -f "./$cmd" "$aside" || exit
+	elif ! cp -pRP ./pnpm "$aside"; then
+		rm -rf "$aside"
+		exit 1
+	fi
+done`
 
 // putBack gives what waits aside in the directory bin its name back: the
 // programs cmds, which this run set aside, whatever pnpm has put there since, and
@@ -540,11 +552,10 @@ type pnpmGlobal struct {
 	BinDir string            `json:"-"`
 	Bins   map[string]string `json:"-"`
 	// Each command is Missing from BinDir, or it is the package's Own, with
-	// where it leads (pnpmLead.To), or there is something else at its name:
-	// pnpm itself (pnpmItself), or one of Others. Of these, the command of
-	// another global package is no problem: of two that have one, pnpm links
-	// that of the package it finds the name belongs to. The rest are Foreign.
-	// Lists are sorted.
+	// where it leads (pnpmLead.To), or something else is at its name, one of
+	// Others. Of these, pnpm itself (pnpmItself) is no problem, nor the command of
+	// another global package: of two that have one, pnpm links that of the package
+	// it finds the name belongs to. The rest are Foreign. Lists are sorted.
 	Missing []string          `json:"-"`
 	Own     map[string]string `json:"-"`
 	Others  []string          `json:"-"`
@@ -633,7 +644,7 @@ func (p pnpm) commands(c *resource.Ctx, pkgs map[string]pnpmGlobal, name string)
 			g.Missing = append(g.Missing, cmd)
 		case l.in(leads[0]):
 			g.Own[cmd] = l.To
-		case !slices.Contains(pnpmItself, cmd):
+		default:
 			g.Others, others[cmd] = append(g.Others, cmd), l
 		}
 	}
@@ -650,7 +661,7 @@ func (p pnpm) commands(c *resource.Ctx, pkgs map[string]pnpmGlobal, name string)
 		return g, err
 	}
 	for _, cmd := range g.Others {
-		if !slices.ContainsFunc(leads, others[cmd].in) {
+		if !slices.Contains(pnpmItself, cmd) && !slices.ContainsFunc(leads, others[cmd].in) {
 			g.Foreign = append(g.Foreign, cmd)
 		}
 	}

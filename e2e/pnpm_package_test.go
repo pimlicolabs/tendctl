@@ -910,21 +910,23 @@ func TestPnpmPackagePlanLeavesPnpmHome(t *testing.T) {
 	})
 }
 
-// pnpmRegistry serves three packages to tend-tester, as a registry on this
+// pnpmRegistry serves four packages to tend-tester, as a registry on this
 // host, each in 1.0.0, which is the latest, 2.0.0, and 3.0.0 without its command
 // -b. The commands print the version, and are
 //   - the files of a directory (directories.bin) of tend-pnpm-dir:
 //     tend-pnpm-dir-a and -b;
 //   - in bin of tend-pnpm-bin: tend-pnpm-bin-a, -b, and tend-pnpm-two, which
 //     pnpm gives to the next package when that is there too, for its name;
-//   - in bin of tend-pnpm-two: tend-pnpm-two-a, -b, and tend-pnpm-two.
+//   - in bin of tend-pnpm-two: tend-pnpm-two-a, -b, and tend-pnpm-two;
+//   - in bin of tend-pnpm-core: tend-pnpm-core-a, -b, and pnpm's own, as corepack
+//     has them.
 func pnpmRegistry(h *host) {
 	h.t.Helper()
 	const dir = "/var/tmp/tend-pnpm-registry"
 	const server = `const fs = require("fs"), http = require("http"), crypto = require("crypto");
 const url = "http://127.0.0.1:47873/", old = "2020-01-01T00:00:00.000Z";
 const docs = {};
-for (const name of ["tend-pnpm-dir", "tend-pnpm-bin", "tend-pnpm-two"]) {
+for (const name of ["tend-pnpm-dir", "tend-pnpm-bin", "tend-pnpm-two", "tend-pnpm-core"]) {
   const doc = docs["/" + name] = {name, modified: old, time: {created: old, modified: old}, "dist-tags": {latest: "1.0.0"}, versions: {}};
   for (const v of ["1.0.0", "2.0.0", "3.0.0"]) {
     const at = name + "-" + v, tgz = fs.readFileSync(at + ".tgz");
@@ -939,13 +941,14 @@ http.createServer((req, res) => {
   res.statusCode = 404; res.end("{}");
 }).listen(47873, "127.0.0.1", () => fs.writeFileSync("ready", ""));
 `
+	more := map[string][]string{"tend-pnpm-bin": {"tend-pnpm-two"}, "tend-pnpm-two": {"tend-pnpm-two"}, "tend-pnpm-core": {"pn", "pnpm", "pnpx", "pnx"}}
 	pack := "cd " + dir
-	for _, name := range []string{"tend-pnpm-dir", "tend-pnpm-bin", "tend-pnpm-two"} {
+	for _, name := range []string{"tend-pnpm-dir", "tend-pnpm-bin", "tend-pnpm-two", "tend-pnpm-core"} {
 		for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
 			at := name + "-" + v
 			cmds, bins := at+"/package/cmds", []string{`"` + name + `-a":"cmds/` + name + `-a"`}
-			if name != "tend-pnpm-dir" {
-				bins = append(bins, `"tend-pnpm-two":"cmds/`+name+`-a"`)
+			for _, cmd := range more[name] {
+				bins = append(bins, `"`+cmd+`":"cmds/`+name+`-a"`)
 			}
 			if v != "3.0.0" {
 				bins = append(bins, `"`+name+`-b":"cmds/`+name+`-b"`)
@@ -985,6 +988,9 @@ pnpm_package "` + name + `" {
   ` + lifecycle + `
 }`
 }
+
+// pnpmIgnoring is a lifecycle that ignores the problems of a pnpm_package.
+const pnpmIgnoring = "lifecycle {\n    ignore_changes = [\"problems\"]\n  }"
 
 // pnpmDir is pnpmLocal of tend-pnpm-dir.
 func pnpmDir(h *host, version, lifecycle string) *graph.Graph {
@@ -1057,7 +1063,7 @@ func (o pnpmOwn) cfg(version string, ignore bool) *graph.Graph {
 	o.h.t.Helper()
 	lifecycle := ""
 	if ignore {
-		lifecycle = "lifecycle {\n    ignore_changes = [\"problems\"]\n  }"
+		lifecycle = pnpmIgnoring
 	}
 	return o.h.graph(pnpmLocal(o.name, version, lifecycle))
 }
@@ -1231,6 +1237,54 @@ func TestPnpmPackageProjectAware(t *testing.T) {
 		h.apply(h.graph(""))
 		if got := o.look(); got != was || left() != path.Base(o.b)+"\n" {
 			t.Fatalf("removed: %q, was %q, left: %s", got, was, left())
+		}
+		h.sh("rm " + o.b)
+
+		// Another package's command stays as pnpm has it, with the file beside it.
+		two := path.Dir(o.b) + "/tend-pnpm-two"
+		for _, aware := range []string{`{"tend-pnpm-bin":true,"tend-pnpm-two":true}`, `{"tend-pnpm-two":true}`} {
+			pnpmAs(h, "tend-tester", "config set --global --json globalShims '"+aware+"'")
+			for _, bin := range []string{pnpmLocal("bin", "1.0.0", pnpmIgnoring), pnpmLocal("bin", "2.0.0", pnpmIgnoring), ""} {
+				h.apply(h.graph(pnpmLocal("two", "3.0.0", "") + bin))
+				if got := h.as("tend-tester", two); got != "3.0.0\n" {
+					t.Fatalf("%s, %s: %s: %q, %s", aware, bin, two, got, left())
+				}
+			}
+			h.apply(h.graph(""))
+			if got := left(); got != "" {
+				t.Fatalf("%s: left after a removal: %s", aware, got)
+			}
+		}
+	})
+}
+
+// TestPnpmPackageNamesOfPnpm: what is at the names of pnpm's own commands is no
+// problem of a package that has them too, and stays at its removal, also the pnpm
+// that tend runs.
+func TestPnpmPackageNamesOfPnpm(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tend-tester")
+		pnpmRegistry(h)
+		pnpm, bin := pnpmOnPath(h), pnpmBinDir(h, "tend-tester")
+		// By hand: tend's create fails, since it then finds the package's pnpm.
+		pnpmAs(h, "tend-tester", "add --global tend-pnpm-core@1.0.0")
+		h.as("tend-tester", "rm "+bin+"/pnpm "+bin+"/pnpx && ln -s "+pnpm+" "+bin+"/pnpm && "+pnpmOwnScript(bin+"/pnpx", ""))
+		cfg := h.graph(pnpmLocal("core", "1.0.0", "lifecycle {\n    on_remove = \"delete\"\n  }"))
+		if p := h.apply(cfg); len(p.Drift) > 0 {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(h.graph(""))
+		if got := h.sh("readlink " + bin + "/pnpm; " + bin + "/pnpx"); got != pnpm+"\nmine\n" {
+			t.Fatalf("removed: %q, %s", got, h.sh("ls -lA "+bin))
+		}
+		for _, f := range []string{"pn", "pnx", "tend-pnpm-core-a", ".tend-kept-pnpm", ".tend-kept-pnpx"} {
+			if h.exists(bin + "/" + f) {
+				t.Errorf("%s is left", f)
+			}
+		}
+		if v := pnpmVersion(h, "tend-tester", "tend-pnpm-core"); v != "" {
+			t.Errorf("tend-pnpm-core %s is left", v)
 		}
 	})
 }

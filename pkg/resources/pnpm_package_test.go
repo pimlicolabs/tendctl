@@ -541,7 +541,7 @@ func TestPnpmCommands(t *testing.T) {
 				if want := []string{"gone"}; !slices.Equal(g.Missing, want) {
 					t.Errorf("missing %q, want %q", g.Missing, want)
 				}
-				if want := []string{"dead", "dir", "elf", "mine", "old", "other", "runs"}; !slices.Equal(g.Others, want) {
+				if want := []string{"dead", "dir", "elf", "mine", "old", "other", "pnpx", "runs"}; !slices.Equal(g.Others, want) {
 					t.Errorf("others %q, want %q", g.Others, want)
 				}
 				if want := []string{"dead", "dir", "elf", "mine", "old", "runs"}; !slices.Equal(g.Foreign, want) {
@@ -607,14 +607,14 @@ esac
 }
 
 // Programs wait aside, and come back over what pnpm put at their names
-// meanwhile; those of a killed run only where nothing is.
+// meanwhile; those of a killed run only where nothing is. pnpm stays there, too.
 func TestPnpmSetAside(t *testing.T) {
 	bin := t.TempDir()
 	p := pnpm{sc: scope{Owner: account{Name: goCurrentUser(t)}}}
 	c := &resource.Ctx{Context: context.Background()}
 	npmWriteFile(t, bin+"/-mine", "mine")
 	npmWriteFile(t, bin+"/dir/file", "in dir")
-	if err := os.Symlink("/nowhere", bin+"/link"); err != nil {
+	if err := errors.Join(os.Symlink("/nowhere", bin+"/link"), os.Symlink("other", bin+"/pnpm")); err != nil {
 		t.Fatal(err)
 	}
 	npmWriteFile(t, bin+"/other", "other")
@@ -629,7 +629,8 @@ func TestPnpmSetAside(t *testing.T) {
 		var out []string
 		for _, e := range entries {
 			content, _ := os.ReadFile(filepath.Join(bin, e.Name()))
-			out = append(out, e.Name()+"="+string(content))
+			to, _ := os.Readlink(filepath.Join(bin, e.Name()))
+			out = append(out, e.Name()+"="+to+string(content))
 		}
 		return strings.Join(out, " ")
 	}
@@ -640,29 +641,29 @@ func TestPnpmSetAside(t *testing.T) {
 	if got := look(); got != was {
 		t.Fatalf("after a refusal: %s, was %s", got, was)
 	}
-	cmds := []string{"-mine", "dir", "link"}
+	cmds := []string{"-mine", "dir", "link", "pnpm"}
 	if err := p.setAside(c, bin, cmds); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := look(), ".tend-kept--mine=mine .tend-kept-dir= .tend-kept-killed=killed .tend-kept-link= .tend-kept-other=other's other=other"; got != want {
+	if got, want := look(), ".tend-kept--mine=mine .tend-kept-dir= .tend-kept-killed=killed .tend-kept-link=/nowhere .tend-kept-other=other's .tend-kept-pnpm=otherother other=other pnpm=otherother"; got != want {
 		t.Fatalf("aside: %s, want %s", got, want)
 	}
 	npmWriteFile(t, bin+"/-mine", "pnpm's")
 	npmWriteFile(t, bin+"/dir", "pnpm's")
-	if err := p.putBack(c, bin, cmds); err != nil {
+	if err := errors.Join(os.Remove(bin+"/pnpm"), p.putBack(c, bin, cmds)); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := look(), "-mine=mine .tend-kept-other=other's dir= killed=killed link= other=other"; got != want {
+	if got, want := look(), "-mine=mine .tend-kept-other=other's dir= killed=killed link=/nowhere other=other pnpm=otherother"; got != want {
 		t.Fatalf("back: %s, want %s", got, want)
 	}
 	if err := errors.Join(p.setAside(c, bin+"/none", nil), p.putBack(c, bin+"/none", nil), p.putBack(c, "", nil)); err != nil {
 		t.Fatal(err)
 	}
 	// One that cannot be moved leaves the others where they were.
-	if err := p.setAside(c, bin, []string{"-mine", "gone"}); err == nil {
+	if err := p.setAside(c, bin, []string{"-mine", "pnpm", "gone"}); err == nil {
 		t.Fatal("no error for a program that is gone")
 	}
-	if got, want := look(), "-mine=mine .tend-kept-other=other's dir= killed=killed link= other=other"; got != want {
+	if got, want := look(), "-mine=mine .tend-kept-other=other's dir= killed=killed link=/nowhere other=other pnpm=otherother"; got != want {
 		t.Fatalf("after a failure: %s, want %s", got, want)
 	}
 }

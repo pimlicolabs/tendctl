@@ -14,7 +14,7 @@ A Node.js package installed globally with pnpm for a user, in pnpm's default hom
 
 Its commands go in bin there (pnpm 10: in the home itself), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH, such as Homebrew's on a Mac. Packages for every user are `npm_package`'s. tend manages its version when set, and that its commands are linked: the plan shows another program at the path of one as a problem, and the apply replaces it, unless `ignore_changes` lists `"problems"`. What is at such a path before pnpm installs the package, or a version that brings the command, pnpm replaces without a word: keep your own programs elsewhere.
 
-Removing it uninstalls the package; another program at one of its commands' paths stays. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add `--global` a,b), and fails: pnpm would remove them all.
+Removing it uninstalls the package; another program at one of its commands' paths stays. A script of pnpm's that you edit in place still counts as pnpm's. What is at the names of pnpm's own commands (pnpm, pnpx, pn, pnx) is no problem: an update of a package that has them too, such as corepack, replaces it, and a removal leaves it. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add `--global` a,b), and fails: pnpm would remove them all.
 
 Works on Linux and macOS.
 
