@@ -142,6 +142,43 @@ func TestAptPackageBatchFails(t *testing.T) {
 	})
 }
 
+// TestAptPackageBatchFailsBrings: when packages cannot be installed together,
+// one can bring another of them as a dependency before its turn. apt has that
+// one as installed by hand all the same, also when the apply ends before it.
+func TestAptPackageBatchFailsBrings(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		const needy = `
+apt_package "needy" {
+  name = "tend-test-needy"
+}`
+		const base = `
+apt_package "base" {
+  name = "tend-test"
+}`
+		// apt-get install refuses all of them before it installs any.
+		const stale = `
+apt_package "stale" {
+  name    = "tend-test-mta-a"
+  version = "9"
+}`
+		for _, config := range []string{needy + base + stale, needy + stale + base} {
+			g := h.graph(config)
+			_, logs, err := h.applyLogged(context.Background(), g)
+			if err == nil || !strings.Contains(err.Error(), "apt_package.stale: ") {
+				t.Fatalf("err = %v; logs %q", err, logs)
+			}
+			if got := summary(h.plan(g)); got != "apt_package.stale:create" {
+				t.Fatalf("next plan: %s", got)
+			}
+			if got := aptAuto(h); got != "" {
+				t.Errorf("installed automatically: %s; logs %q", got, logs)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
 // TestAptPackageBatchStopped ends a run while one of several packages runs its
 // install script: apt-get finishes them all, each is recorded, and
 // nothing after them is applied.

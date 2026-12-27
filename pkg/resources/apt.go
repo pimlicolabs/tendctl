@@ -196,21 +196,20 @@ func (aptImpl) Create(c *resource.Ctx, s *AptPackageSpec, existing *aptObserved)
 	if s.Absent {
 		return none, aptKeepOff(c, s)
 	}
-	if err := aptConverge(c, s, existing); err != nil {
-		return none, err
+	b := aptBatchOf(c, s.Name)
+	err := aptConverge(c, s, existing)
+	switch {
+	case b.failed:
+		// Installed by itself, a package can bring a later one of its batch.
+		// All are marked now: when the apply ends before the turn of that one,
+		// the engine records it without its Create.
+		return none, errors.Join(err, aptKeep(c, b.names...))
+	case err != nil || existing == nil || len(b.names) > 0:
+		return none, err // an apt-get install that named it installed it
 	}
-	if existing == nil || len(aptBatchOf(c, s.Name).names) > 0 {
-		return none, nil // an apt-get install that named it installed it
-	}
-	// Adopted, or brought in by an earlier resource of this apply: apt may have
-	// it as installed automatically, and autoremove would then remove it once
-	// nothing needs it. An apt-get install that changes its version leaves that
-	// as it is.
-	p, err := aptLookup(c, s.Name)
-	if err != nil {
-		return none, err
-	}
-	return none, aptMark(c, "manual", p.Target)
+	// Adopted, or brought in by an earlier resource of this apply. An apt-get
+	// install that changes its version leaves its mark.
+	return none, aptKeep(c, s.Name)
 }
 
 func (aptImpl) Update(c *resource.Ctx, s *AptPackageSpec, current aptObserved, _ struct{}) error {
@@ -507,6 +506,21 @@ func aptMark(c *resource.Ctx, verb string, names ...string) error {
 	return err
 }
 
+// aptKeep marks those of the packages named, which apt knows, that it has as
+// installed automatically as installed by hand, so that autoremove leaves them
+// when nothing needs them any more. It passes over one that is not installed.
+func aptKeep(c *resource.Ctx, names ...string) error {
+	out, err := c.Output(resource.Command{Name: "apt-mark", Args: append([]string{"-o", aptPatternOnly, "showauto"}, names...)})
+	if err != nil {
+		return err
+	}
+	auto := strings.Fields(out)
+	if len(auto) == 0 {
+		return nil
+	}
+	return aptMark(c, "manual", aptTargets(auto)...)
+}
+
 // aptKeepOff removes every architecture of the package on the host, or the
 // one the name is qualified with, for absent, with the packages depending on
 // it that the config keeps absent too: when two depend on each other,
@@ -547,8 +561,8 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	return aptRemove(c, append(pkgs, aptTargets(absent)...), append(held, aptTargets(heldToo)...))
 }
 
-// aptTargets are packages, as apt-get -s prints them, as tend gives them to
-// apt-get and apt-mark: apt-get -s leaves out the host's architecture.
+// aptTargets are packages, as apt-get -s and apt-mark print them, as tend gives
+// them to apt-get and apt-mark: these leave out the host's architecture.
 func aptTargets(pkgs []string) []string {
 	targets := make([]string, len(pkgs))
 	for i, pkg := range pkgs {

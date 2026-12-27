@@ -408,7 +408,7 @@ Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 // Each logs "<tool> <args>" to the returned log. dpkg-query prints the file
 // dpkg-query.out of dir, exiting 1 when it is empty; apt-cache prints
 // policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out
-// and apt-mark showmanual manual.out.
+// apt-mark showmanual manual.out and apt-mark showauto auto.out.
 // apt-get install and remove fail while dir has a file "fail", and make
 // after.out, if there, what dpkg-query prints.
 // Other runs print nothing.
@@ -420,14 +420,14 @@ func fakeApt(t *testing.T) (dir, log string) {
 		"dpkg-query": `test -s "$D/dpkg-query.out" || exit 1; cat "$D/dpkg-query.out"`,
 		"apt-cache":  `cat "$D/policy.out"`,
 		"apt-get":    `case " $* " in *" -s "*) cat "$D/sim.out";; esac; if [ -e "$D/fail" ] && [ "$5" = install -o "$5" = remove ]; then test ! -e "$D/after.out" || cp "$D/after.out" "$D/dpkg-query.out"; echo "E: failed"; exit 100; fi`,
-		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; *" showmanual "*) cat "$D/manual.out";; esac`,
+		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; *" showmanual "*) cat "$D/manual.out";; *" showauto "*) cat "$D/auto.out"; echo "W: a warning" >&2;; esac`,
 	} {
 		script := "#!/bin/sh\nD=" + dir + "\nprintf '%s\\n' \"" + name + " $*\" >> " + log + "\n" + body + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out", "manual.out"} {
+	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out", "manual.out", "auto.out"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -556,21 +556,24 @@ func TestAptPackageCommands(t *testing.T) {
 	})
 
 	t.Run("adopted", func(t *testing.T) {
-		// It is marked as installed by hand, whatever else has to change:
-		// apt-get install leaves the mark of a package that is there.
-		manual := "apt-mark manual " + q("hello")
+		// One that apt has as installed automatically is marked as installed by
+		// hand, whatever else has to change: apt-get install leaves the mark of a
+		// package that is there.
+		show, manual := "apt-mark showauto hello", "apt-mark manual "+q("hello")
 		run(t,
 			step{files: map[string]string{"dpkg-query.out": line("hello", "ii ", "1.0")}, f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}),
-				want: []string{manual}},
+				want: []string{show}},
+			step{files: map[string]string{"auto.out": "hello\n"}, f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}),
+				want: []string{show, manual}},
 			step{f: create(&AptPackageSpec{Name: "hello", Hold: true}, &aptObserved{}),
-				want: []string{"apt-mark hold " + q("hello"), manual}},
+				want: []string{"apt-mark hold " + q("hello"), show, manual}},
 			step{f: create(&AptPackageSpec{Name: "hello", Version: "2.0"}, &aptObserved{Version: "1.0"}),
-				want: []string{"apt-get update -q", install + q("hello") + "=2.0", manual}},
+				want: []string{"apt-get update -q", install + q("hello") + "=2.0", show, manual}},
 			step{files: map[string]string{"fail": ""}, f: create(&AptPackageSpec{Name: "hello", Version: "9.9"}, &aptObserved{Version: "1.0"}),
 				want: []string{"apt-get update -q", install + q("hello") + "=9.9"}, err: "E: failed"},
 			// Another architecture's, the only one there is.
-			step{files: map[string]string{"dpkg-query.out": "hello:i386\ti386\tii \t1.0\n", "policy.out": "hello:i386:\n  Installed: 1.0\n"},
-				f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}), want: []string{"apt-mark manual hello:i386"}},
+			step{files: map[string]string{"dpkg-query.out": "hello:i386\ti386\tii \t1.0\n", "policy.out": "hello:i386:\n  Installed: 1.0\n", "auto.out": "hello:i386\n"},
+				f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}), want: []string{show, "apt-mark manual hello:i386"}},
 		)
 	})
 
@@ -707,7 +710,7 @@ func TestAptPackageCommands(t *testing.T) {
 				if err := remove(&AptPackageSpec{Name: "tend-test", Hold: true})(c); err != nil {
 					return err
 				}
-				for _, f := range []string{"held.out", "manual.out"} {
+				for _, f := range []string{"held.out", "manual.out", "auto.out"} {
 					if err := os.WriteFile(filepath.Join(fakes[t][0], f), nil, 0o644); err != nil {
 						return err
 					}
