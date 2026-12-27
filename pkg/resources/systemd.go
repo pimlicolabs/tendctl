@@ -373,7 +373,9 @@ func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	switch strings.TrimSpace(state) {
 	case "disabled", "static", "indirect", "linked", "linked-runtime", "enabled-runtime":
 	default:
-		return true, nil // or enabling it fails, and says why
+		// Enabled, or enabling it fails and says why. An init script ends up here too:
+		// systemctl, which can enable it, prints a notice before its state.
+		return true, nil
 	}
 	// Each of these can have something to enable or nothing, so its file and its
 	// drop-ins decide. An instance that a package's link starts is static, a unit

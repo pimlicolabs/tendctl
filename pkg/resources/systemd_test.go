@@ -239,6 +239,7 @@ func TestNothingToEnable(t *testing.T) {
 		unitFile string
 		enabled  *bool
 		state    string            // what systemd calls the unit
+		notice   string            // what systemctl prints before that, as an error
 		host     string            // its files, as systemctl cat prints them
 		dropIns  map[string]string // drop-ins on the host, by their path in its directory of units
 		files    map[string]string // what file resources write there
@@ -286,7 +287,7 @@ func TestNothingToEnable(t *testing.T) {
 		{name: "one with an alias of its own name alone", state: "disabled", host: self},
 		{name: "one that is enabled", state: "enabled", host: none, plan: true, apply: true},
 		{name: "one that is not there yet", state: "not-found", plan: true, apply: true},
-		{name: "an init script", state: "generated", host: none, plan: true, apply: true},
+		{name: "an init script", state: "disabled", notice: "x.service is not a native service, redirecting to systemd-sysv-install.", host: none, plan: true, apply: true},
 		{name: "a unit with an alias made by hand", state: "indirect", host: none + target, plan: true, apply: true},
 		{name: "a file resource that adds a section", state: "static", host: none, files: map[string]string{"x.service": none + target}, plan: true},
 		{name: "a file resource that adds none", state: "static", host: none, files: map[string]string{"x.service": none}},
@@ -330,7 +331,7 @@ func TestNothingToEnable(t *testing.T) {
 			// Without the variable, cat shows what systemd has read: not yet this.
 			args := fakeTool(t, dir, "systemctl", `case "$*" in
 --root=*) exec `+real+` "$@" ;;
-is-enabled*) echo "`+k.state+`"; case "`+k.state+`" in linked*|disabled) exit 1 ;; esac ;;
+is-enabled*) echo "`+k.notice+`" >&2; echo "`+k.state+`"; case "`+k.state+`" in linked*|disabled) exit 1 ;; esac ;;
 cat*) [ "$SYSTEMCTL_INSTALL_CLIENT_SIDE" != 1 ] || cat `+host+` ;;
 "show -p UnitPath") echo "UnitPath=`+unitDir+`" ;;
 show*) printf 'LoadState=loaded\nUnitFileState=`+k.state+`\nActiveState=inactive\n' ;;
