@@ -137,6 +137,11 @@ type Ctx struct {
 	// Survey of a Surveyor find it too, always: what stays because its attribute is
 	// ignored can keep something that another attribute lists.
 	Ignored map[string]any
+	// Ignoring has, by "<type> <id>", what Ignored holds while each resource in
+	// the config is updated, once the plan has read that resource: a type that
+	// counts on what an earlier resource of the run puts right looks here
+	// whether it will. One that is created ignores nothing, and is not in it.
+	Ignoring map[string]map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error

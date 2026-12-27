@@ -451,6 +451,48 @@ func TestIgnoreChangesForTrigger(t *testing.T) {
 	}
 }
 
+// lookingKV records what each Read of the key "k2" is told that "k1" ignores.
+type lookingKV struct {
+	kvImpl
+	told *[]map[string]any
+}
+
+func (k lookingKV) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	if s.Key == "k2" {
+		*k.told = append(*k.told, c.Ignoring["kv k1"])
+	}
+	return k.kvImpl.Read(c, s)
+}
+
+// A resource is told what those before it leave alone when they are updated: what
+// their lifecycles ignore and the config did not change, and nothing for one that is
+// made.
+func TestIgnoringOfAnother(t *testing.T) {
+	f := newFixture(t)
+	var told []map[string]any
+	f.use(false, lookingKV{f.kv(), &told})
+	step := func(value string, want map[string]any) {
+		t.Helper()
+		a, b := res(t, "a", "k1", value), res(t, "b", "k2", "v")
+		a.Lifecycle.IgnoreChanges = []string{"value"}
+		b.DependsOn = []string{"kv.a"}
+		told = nil
+		f.apply(a, b)
+		if len(told) == 0 {
+			t.Fatalf("%s: not read", value)
+		}
+		for _, got := range told {
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: told %v, want %v", value, got, want)
+			}
+		}
+	}
+	step("v1", nil)
+	f.host["k1"] = "by hand"
+	step("v1", map[string]any{"value": "v1"})
+	step("v2", map[string]any{})
+}
+
 // observingKV is convergingKV whose Read observes the key's attributes
 // whatever the spec says, while Desired leaves them out when the spec has
 // none, as user's groups = [] does.

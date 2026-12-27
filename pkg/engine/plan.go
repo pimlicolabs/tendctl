@@ -352,7 +352,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
 	c.Managed, c.Secret, c.Declared, c.Forgotten = map[string]bool{}, map[string]bool{}, map[string]any{}, map[string]bool{}
-	c.Files = map[string][]byte{}
+	c.Files, c.Ignoring = map[string][]byte{}, map[string]map[string]any{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -713,6 +713,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				}
 			}
 			it.settled = settled(it.typ.ObservedAttributes(), it.desired, ignored)
+			c.Ignoring[it.key()] = it.settled
 			if _, attr := it.typ.GivesContent(it.spec); attr != "" && ignored(attr) {
 				delete(c.Files, it.id) // it keeps what it holds on the host
 			}
