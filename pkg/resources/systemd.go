@@ -76,7 +76,7 @@ type unitImpl struct{}
 
 // SystemdService manages a systemd unit.
 var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]("systemd_service",
-	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
+	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service, also one that is not in the config, and starts it again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
 	false, unitImpl{})
 
 func (unitImpl) NeedsSystemd() {}
@@ -114,10 +114,15 @@ func (s *SystemdServiceSpec) systemctlEnv(c *resource.Ctx, env []string, args ..
 	return c.Run(cmd)
 }
 
-// show reads unit properties. With SELinux, systemd denies access to a loaded
-// unit whose file was deleted, until it reads the unit files again.
+// show reads the properties that say what the unit is and does.
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
-	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"}
+	return s.properties(c, s.Name, "LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload")
+}
+
+// properties reads properties of any unit. With SELinux, systemd denies access
+// to a loaded unit whose file was deleted, until it reads the unit files again.
+func (s *SystemdServiceSpec) properties(c *resource.Ctx, unit, names string) (map[string]string, error) {
+	args := []string{"show", unit, "-p", names}
 	out, err := s.systemctl(c, args...)
 	if err != nil && s.User == "" && strings.Contains(resource.Printed(err), "Access denied") {
 		if err := daemonReload(c); err != nil {
@@ -478,6 +483,13 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 			return err
 		}
 	}
+	if isSocket(s.Name) {
+		props, err := s.properties(c, s.Name, "Accept,Triggers")
+		if err != nil {
+			return err
+		}
+		change.services = socketServices(props)
+	}
 	putBack, err := saveUnitFile(s.unitPath())
 	if err != nil {
 		return err
@@ -492,7 +504,8 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 		return nil
 	}
 	halted := haltUnit(c, s)
-	return errors.Join(err, halted, replaceUnitFile(c, s, func() error { return errors.Join(change.undo(), putBack()) }, cur.Enabled, cur.Running))
+	replaced := replaceUnitFile(c, s, func() error { return errors.Join(change.undo(), putBack()) }, cur.Enabled, cur.Running)
+	return errors.Join(err, halted, replaced, startAgain(c, s, change.stopped))
 }
 
 // unitChange is what a new unit file changes about the links that enable its
@@ -506,6 +519,11 @@ type unitChange struct {
 	stale []string
 	// undo puts the links back as they were.
 	undo func() error
+	// services are those that a socket starts with the old file. They have its
+	// address open.
+	services []string
+	// stopped are the units that stopped for a socket to start.
+	stopped []string
 }
 
 // alsoLines finds the Also= lines of a unit file, with those that continue
@@ -737,16 +755,119 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) er
 	switch {
 	case restart && unitUp(props) && (s.Running == nil || *s.Running):
 		c.Started = true
-		_, err = s.systemctl(c, "restart", s.Name)
+		change.stopped, err = startUnit(c, s, "restart", change.services)
 	case s.Running == nil:
 	case *s.Running && !unitActive(props):
 		// For one that is starting already, a start only waits for it.
 		c.Started = props["ActiveState"] != "activating"
-		_, err = s.systemctl(c, "start", s.Name)
+		change.stopped, err = startUnit(c, s, "start", change.services)
 	case !*s.Running && unitActive(props):
 		_, err = s.systemctl(c, "stop", s.Name)
 	}
-	return err
+	if err != nil && restart {
+		return err // the old file goes back first
+	}
+	return errors.Join(err, startAgain(c, s, change.stopped))
+}
+
+// startUnit starts or restarts the unit. systemd does not start a socket while a
+// service of it runs, except that a restart takes along one that requires the
+// socket. Any other stops for it, and so does one of services, which the socket
+// started before. startUnit returns the units that ran and may have stopped, for
+// startAgain.
+func startUnit(c *resource.Ctx, s *SystemdServiceSpec, verb string, services []string) (stopped []string, err error) {
+	var stop []string
+	if isSocket(s.Name) {
+		if stop, stopped, err = heldBy(c, s, services); err != nil {
+			return nil, err
+		}
+	}
+	if _, err = s.systemctl(c, verb, s.Name); err == nil {
+		return nil, nil
+	} else if len(stop) == 0 || resource.Interrupted(err) {
+		return stopped, err
+	}
+	c.Logf("stopping %s: %s does not start while its service runs", strings.Join(stop, ", "), s.Name)
+	if _, err = s.systemctl(c, append([]string{"stop"}, stop...)...); err != nil {
+		return stopped, err
+	}
+	// The start that systemd refused counts for the limit of 5 in 10 s.
+	if _, err = s.systemctl(c, "reset-failed", s.Name); err == nil {
+		_, err = s.systemctl(c, "start", s.Name)
+	}
+	return stopped, err
+}
+
+// startAgain starts what stopped for a socket, each on its own: newer systemctl
+// starts none of several when it cannot start one.
+func startAgain(c *resource.Ctx, s *SystemdServiceSpec, units []string) error {
+	var errs []error
+	for _, unit := range units {
+		c.Logf("starting %s again", unit)
+		_, err := s.systemctl(c, "start", unit)
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func isSocket(unit string) bool { return filepath.Ext(unit) == ".socket" }
+
+// socketServices returns the services that a socket with these properties starts.
+// With Accept, an instance serves one connection, such as the one tend came
+// through: it does not have the socket, and does not keep it from starting.
+func socketServices(props map[string]string) []string {
+	return slices.DeleteFunc(showList(props["Triggers"]), func(unit string) bool {
+		return props["Accept"] == "yes" && strings.Contains(unit, "@")
+	})
+}
+
+// heldBy returns what has to stop for the socket to start: its services, with
+// those given, and their other sockets, which could start them again at once. ran
+// is what runs of these and of the units that stop with them. Sockets come first
+// in both, as one starts only before its service.
+func heldBy(c *resource.Ctx, s *SystemdServiceSpec, services []string) (stop, ran []string, err error) {
+	add := func(list []string, unit string) []string {
+		if isSocket(unit) {
+			return slices.Insert(list, 0, unit)
+		}
+		return append(list, unit)
+	}
+	units := append([]string{s.Name}, services...)
+	for i := 0; i < len(units); i++ {
+		unit := units[i]
+		props, err := s.properties(c, unit, "ActiveState,Type,Accept,Triggers,TriggeredBy,RequiredBy,RequisiteOf,BoundBy,ConsistsOf")
+		if err != nil {
+			return nil, nil, err
+		}
+		service := slices.Contains(services, unit)
+		down := props["ActiveState"] == "inactive" || props["ActiveState"] == "failed"
+		if service && down {
+			continue
+		}
+		if i > 0 && !down && (service || isSocket(unit)) {
+			stop = add(stop, unit)
+		}
+		if i > 0 && unitUp(props) {
+			ran = add(ran, unit)
+		}
+		// These stop when the unit does.
+		with := showList(strings.Join([]string{props["RequiredBy"], props["RequisiteOf"], props["BoundBy"], props["ConsistsOf"]}, " "))
+		for _, by := range showList(props["TriggeredBy"]) {
+			if isSocket(by) {
+				with = append(with, by)
+			}
+		}
+		if isSocket(unit) {
+			started := socketServices(props)
+			services, with = append(services, started...), append(with, started...)
+		}
+		for _, unit := range with {
+			if !slices.Contains(units, unit) {
+				units = append(units, unit)
+			}
+		}
+	}
+	return stop, ran, nil
 }
 
 // Update leaves an attribute that cur shows as converged as it is on the
@@ -794,13 +915,14 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 	if err != nil || ignored && !unitUp(props) {
 		return err
 	}
-	if !unitActive(props) {
-		// systemd reloads only an active unit: for one that is starting, a
-		// reload just waits for the start.
-		action = triggerRestart
+	// systemd reloads only an active unit: for one that is starting, a reload
+	// just waits for the start.
+	if action == triggerReload && unitActive(props) {
+		_, err = s.systemctl(c, "reload", s.Name)
+		return err
 	}
-	_, err = s.systemctl(c, action, s.Name)
-	return err
+	stopped, err := startUnit(c, s, "restart", nil)
+	return errors.Join(err, startAgain(c, s, stopped))
 }
 
 // Delete stops, disables and deletes the unit. Without unit_file it leaves
