@@ -56,10 +56,12 @@ A key that leaves the config is deleted before new ones are added. So when you
 swap the last key that logs in as root, or as the user tend connects as, the
 plan fails instead of risking a lockout. Do it in two applies: add the new key
 beside the old one, log in with it, then remove the old one. The same goes for
-`absent = true` on that last key, and for a `command` in its `options`, with
-which it no longer gives a shell.
+`absent = true` on that last key, and for `options` that end its login: a
+`command`, with which it gives no shell, and `cert-authority`, with which only
+certificates that it signed log in.
 
-To leave root no key at all, keep the whole file off the host instead:
+To leave root no key at all, replace root's keys in the config with a `file` that
+keeps the whole file off the host:
 
 ```hcl
 file "root_keys" {

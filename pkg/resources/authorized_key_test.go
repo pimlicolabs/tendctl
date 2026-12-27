@@ -2,14 +2,17 @@ package resources
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -309,21 +312,26 @@ func TestAuthorizedKeyConverge(t *testing.T) {
 	}
 }
 
-func TestLogsIn(t *testing.T) {
+func TestAuthorizedKeyLogins(t *testing.T) {
 	_, rsaBlob, _ := strings.Cut(testRSA, " ")
-	for content, want := range map[string]bool{
-		"":                                     false,
-		"# " + testRSA + "\n\n":                false,
-		"ssh-rsa somekeydata alias\n":          false,
-		"\"unclosed " + testRSA + "\n":         false,
-		"# x\n \t" + testRSA + " c\r\n":        true,
-		"rsa-sha2-512 " + rsaBlob:              true,
-		"ssh-ed25519 " + rsaBlob:               false,
-		`no-pty,from="command=" ` + testRSA:    true,
-		`no-pty,Command="echo a b" ` + testRSA: false,
-		`command="echo a b" ` + testRSA + "\ncert-authority " + testEd25519 + " ca\n": true,
+	_, edBlob, _ := strings.Cut(testEd25519, " ")
+	rsa := keyLogin{blob: rsaBlob}
+	for content, want := range map[string][]keyLogin{
+		"":                                      nil,
+		"# " + testRSA + "\n\n":                 nil,
+		"ssh-rsa somekeydata alias\n":           nil,
+		"\"unclosed " + testRSA + "\n":          nil,
+		"# x\n \t" + testRSA + " c\r\n":         {rsa},
+		"rsa-sha2-512 " + rsaBlob:               {rsa},
+		"ssh-ed25519 " + rsaBlob:                nil,
+		`no-pty,from="command=" ` + testRSA:     {rsa},
+		`no-pty,Command="echo a b" ` + testRSA:  nil,
+		`from="cert-authority" ` + testRSA:      {rsa},
+		`cert-authority,command="x" ` + testRSA: nil,
+		testRSA + "\nno-pty " + testEd25519:     {rsa, {blob: edBlob}},
+		`command="echo a b" ` + testRSA + "\nno-pty,Cert-Authority " + testEd25519 + " ca\n": {{blob: edBlob, ca: true}},
 	} {
-		if got := logsIn([]byte(content)); got != want {
+		if got := logins([]byte(content)); !slices.Equal(got, want) {
 			t.Errorf("%q: %v", content, got)
 		}
 	}
@@ -463,11 +471,12 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		}
 	})
 
-	t.Run("the last key stays under absent and a forced command", func(t *testing.T) {
+	t.Run("the last key stays under absent and options that end its login", func(t *testing.T) {
 		home, r, a := testHome(t)
 		file := filepath.Join(home, ".ssh", "authorized_keys")
 		t.Setenv("SUDO_USER", "tester")
 		absent, forced := akSpec(t, testEd25519, true), akSpec(t, testEd25519, false, "no-pty", `Command="x"`)
+		plain, ca := akSpec(t, testEd25519, false), akSpec(t, testEd25519, false, "Cert-authority")
 		asWanted := authorizedKeyObserved{Options: []string{"no-pty", `Command="x"`}, Lines: 1}
 		for _, tc := range []struct {
 			user    string
@@ -488,6 +497,15 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			// It logged nobody in before either.
 			{"root", absent, nil, `command="x" ` + testEd25519 + "\n", "", false},
 			{"root", forced, nil, "# x\n", "# x\n" + `no-pty,Command="x" ` + testEd25519 + "\n", false},
+			// With cert-authority sshd takes only certificates that the key signed,
+			// and without it only the key.
+			{"root", ca, nil, testEd25519 + "\n", "changing cert-authority on the last key that logs in from " + file + " could lock root out", true},
+			{"tester", plain, nil, "cert-authority " + testEd25519 + "\n", "changing cert-authority on the last key", true},
+			{"root", ca, nil, "no-pty,cert-authority " + testEd25519 + "\n", "Cert-authority " + testEd25519 + "\n", false},
+			{"root", ca, nil, testEd25519 + "\n" + testRSA + "\n", "Cert-authority " + testEd25519 + "\n" + testRSA + "\n", false},
+			{"root", absent, nil, "cert-authority " + testRSA + "\n" + testEd25519 + "\n", "cert-authority " + testRSA + "\n", false},
+			{"root", absent, nil, "cert-authority " + testEd25519 + "\n", "deleting the last key", true},
+			{"app", ca, nil, testEd25519 + "\n", "Cert-authority " + testEd25519 + "\n", false},
 			// The options are as the update is to leave them (ignore_changes).
 			{"root", forced, &asWanted, testEd25519 + "\n", testEd25519 + "\n", false},
 		} {
@@ -823,6 +841,7 @@ func TestAuthorizedKeyPlanKeepsTheLast(t *testing.T) {
 	type keys = []*AuthorizedKeySpec
 	const early, late = "deleted before new ones are added", "Add another key first"
 	const deleting, forced = "deleting the last key that logs in", `command="x"`
+	const ca, toCA = "cert-authority", "changing cert-authority on the last key"
 	for _, tc := range []struct {
 		name    string
 		content string
@@ -856,6 +875,10 @@ func TestAuthorizedKeyPlanKeepsTheLast(t *testing.T) {
 		{name: "replaced by a new one, the other one absent", content: ed + "\n" + rsa, config: keys{absent("root", rsa), key("root", ecdsa)}, last: keys{key("root", ed)}, want: []string{""}},
 		{name: "removed, the other one absent", content: ed + "\n" + rsa, config: keys{absent("root", rsa)}, first: keys{key("root", ed)}, want: []string{early}},
 		{name: "removed, the other one to run a command", content: ed + "\n" + rsa, config: keys{key("root", rsa, forced)}, first: keys{key("root", ed)}, want: []string{early}},
+		{name: "removed, the other one to be a CA", content: ed + "\n" + rsa, config: keys{key("root", rsa, ca)}, first: keys{key("root", ed)}, want: []string{early}},
+		{name: "removed, a CA stays", content: ed + "\n" + ca + " " + rsa, first: keys{key("root", ed)}, want: []string{""}},
+		{name: "replaced by a CA", content: ed, config: keys{key("root", rsa, ca)}, last: keys{key("root", ed)}, want: []string{""}},
+		{name: "replaced beside an ignored option", content: ed + "\n" + rsa, config: keys{key("root", rsa, forced)}, ignored: map[string]any{"options": nil}, last: keys{key("root", ed)}, want: []string{""}},
 		{name: "removed, another user's absent", content: ed + "\n" + rsa, config: keys{absent("app", rsa)}, first: keys{key("root", ed)}, want: []string{""}},
 
 		{name: "made absent", content: ed, config: keys{absent("root", ed)}, refused: deleting},
@@ -872,6 +895,12 @@ func TestAuthorizedKeyPlanKeepsTheLast(t *testing.T) {
 		{name: "to run a command, ignored", content: ed, config: keys{key("root", ed, forced)}, ignored: map[string]any{"options": nil}},
 		{name: "to run a command, new", content: "# none", config: keys{key("root", ed, forced)}},
 		{name: "other options", content: ed, config: keys{key("root", ed, "restrict")}},
+		{name: "to be a CA", content: ed, config: keys{key("root", ed, "no-pty", ca)}, refused: toCA},
+		{name: "to be a CA, ignored", content: ed, config: keys{key("root", ed, ca)}, ignored: map[string]any{"options": nil}},
+		{name: "to be a CA, beside a new key", content: ed, config: keys{key("root", ecdsa), key("root", ed, ca)}, refused: toCA},
+		{name: "to be a CA, beside one that is there", content: ed + "\n" + rsa, config: keys{key("root", ed, ca)}},
+		{name: "a CA no longer", content: ca + " " + ed, config: keys{key("root", ed)}, refused: toCA},
+		{name: "a CA with other options", content: ca + " " + ed, config: keys{key("root", ed, "no-pty", ca)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mustWrite(t, file, tc.content+"\n", 0o600)
@@ -907,6 +936,30 @@ func TestAuthorizedKeyPlanKeepsTheLast(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Whoever wants no key at all keeps the whole file off the host, in place of the
+// keys that tend manages: their removals then take the last one too.
+func TestAuthorizedKeyReplacedByAnAbsentFile(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("authorized_key is of Linux")
+	}
+	h := newAbsentHost(t)
+	h.engine.Registry["authorized_key"] = AuthorizedKey
+	needXattr(t, h.dir, "x")
+	me := myMeta(t, "").Owner
+	fakeAccounts(t, map[string]string{me: h.dir})
+	t.Setenv("SUDO_USER", me)
+	key := func(name, key, more string) graph.Resource {
+		return h.res("authorized_key", name, fmt.Sprintf(`{"user":%q,"key":%q%s}`, me, key, more))
+	}
+	h.apply("authorized_key.a:create authorized_key.b:create", key("a", testEd25519, ""), key("b", testRSA, ""))
+	h.fails("To leave no key at all, replace this resource with a file that has absent = true and this path",
+		key("a", testEd25519, `,"absent":true`), key("b", testRSA, `,"absent":true`))
+	gone := h.absent("file", "keys", ".ssh/authorized_keys")
+	h.apply("authorized_key.b:delete authorized_key.a:delete file.keys:create", gone)
+	h.has("")
+	h.converged(gone)
 }
 
 // An update changes what differs from current, and keeps the first line's

@@ -345,8 +345,8 @@ authorized_key "root" {
 }
 
 // Nor does absent delete the last key that logs root in, or a change of its
-// options make it one that only runs a command: the plan fails. Only the keys
-// that log in before the apply count, so a swap takes two.
+// options make it one that only runs a command or signs certificates: the plan
+// fails. Only the keys that log in before the apply count, so a swap takes two.
 func TestAuthorizedKeyLastOfRootAbsent(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const keys = "/root/.ssh/authorized_keys"
@@ -358,6 +358,7 @@ func TestAuthorizedKeyLastOfRootAbsent(t *testing.T) {
 		const (
 			absent  = "  absent = true\n"
 			command = "  options = [\"command=\\\"/bin/true\\\"\"]\n"
+			ca      = "  options = [\"cert-authority\"]\n"
 			lockout = " the last key that logs in from " + keys + " could lock root out of the host: add another key first, in an apply of its own"
 		)
 		holds := func(want string) {
@@ -375,10 +376,11 @@ func TestAuthorizedKeyLastOfRootAbsent(t *testing.T) {
 			holds(before)
 		}
 
-		// By absent, by a forced command, and swapped for a new key.
+		// By absent, by an option, and swapped for a new key.
 		h.sh("echo '" + akEd25519 + " old' > " + keys)
 		refused(block("old", akEd25519, absent), "authorized_key.old: preview: deleting"+lockout)
 		refused(block("old", akEd25519, command), "authorized_key.old: preview: setting command on"+lockout)
+		refused(block("old", akEd25519, ca), "authorized_key.old: preview: changing cert-authority on"+lockout)
 		refused(block("new", akECDSA, "")+block("old", akEd25519, absent), "authorized_key.old: preview: deleting"+lockout)
 		// The swap takes two applies. A key that is not there loses nothing.
 		h.apply(h.graph(block("new", akECDSA, "") + block("never", akRSA, absent)))
@@ -429,8 +431,10 @@ exec "other" {
 		h.apply(ignoring("b"))
 		holds(akEd25519 + " b\n")
 
-		// Whoever wants no key at all says so of the file.
-		h.apply(h.graph("file \"keys\" {\n  path   = \"" + keys + "\"\n  absent = true\n}\n" + removed("authorized_key.old", "forget")))
+		// Whoever wants no key at all says so of the file, in place of the keys
+		// that tend manages.
+		refused(block("old", akEd25519+" b", absent), "replace this resource with a file that has absent = true and this path")
+		h.apply(h.graph("file \"keys\" {\n  path   = \"" + keys + "\"\n  absent = true\n}\n"))
 		if h.exists(keys) {
 			t.Fatal("authorized_keys not deleted")
 		}
@@ -458,10 +462,11 @@ func TestAuthorizedKeyOfTheLoginUserStays(t *testing.T) {
 				t.Fatalf("problem: %s", p.Problems[0].Message)
 			}
 		}
-		// Nor by absent, by a forced command, or beside a new one.
+		// Nor by absent, by an option, or beside a new one.
 		for _, tc := range []struct{ more, what string }{
 			{"  absent = true\n}\n", "deleting"},
 			{"  options = [\"command=\\\"/bin/true\\\"\"]\n}\n", "setting command on"},
+			{"  options = [\"cert-authority\"]\n}\n", "changing cert-authority on"},
 			{fmt.Sprintf("  absent = true\n}\nauthorized_key \"new\" {\n  user = %q\n  key  = %q\n}\n", login, akEd25519), "deleting"},
 		} {
 			h.refused(h.graph(fmt.Sprintf("authorized_key \"login\" {\n  user = %q\n  key  = %q\n", login, key)+tc.more),
