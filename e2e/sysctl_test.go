@@ -586,6 +586,179 @@ func TestSysctlLaterFileWins(t *testing.T) {
 	})
 }
 
+// sysctlConfigOf is a config with a sysctl for each "key = value".
+func sysctlConfigOf(h *host, lines ...string) *graph.Graph {
+	h.t.Helper()
+	var src strings.Builder
+	for i, line := range lines {
+		key, value, _ := strings.Cut(line, " = ")
+		fmt.Fprintf(&src, "sysctl \"k%d\" {\n  key   = %q\n  value = %q\n}\n", i, key, value)
+	}
+	return h.graph(src.String())
+}
+
+// bootSysctls gives the keys of the start, each "path = value", what the kernel
+// starts with, and does what boot does.
+func bootSysctls(h *host, start ...string) {
+	h.t.Helper()
+	for _, line := range start {
+		path, value, _ := strings.Cut(line, " = ")
+		h.sh("echo " + quote(value) + " > /proc/sys/" + path)
+	}
+	// Without the reset systemd refuses the sixth start in ten seconds.
+	h.sh("systemctl reset-failed systemd-sysctl; systemctl restart systemd-sysctl")
+}
+
+// systemd-sysctl writes a key that two files give one value in the place of
+// the first. One of someone else then comes before tend's drop-in for a key
+// that changes this one, or before another file that does, and tend's drop-in
+// does not count: the apply fails, naming the line, until it is gone.
+func TestSysctlEarlierLineAtBoot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const early, between = "/etc/sysctl.d/60-tend-fixture.conf", "/etc/sysctl.d/70-tend-fixture.conf"
+		h.fixture("true", "rm -f "+early+" "+between)
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv4/conf/lo/forwarding", "net/ipv6/conf/all/disable_ipv6", "net/ipv6/conf/lo/disable_ipv6")
+		start := []string{"net/ipv4/ip_forward = 1", "net/ipv4/ip_forward = 0", "net/ipv6/conf/all/disable_ipv6 = 0"}
+		for _, tc := range []struct {
+			name            string
+			config          []string
+			early, between  string
+			key, want, boot string // the path that a boot gives another value than the config
+			by              string // what does so
+		}{
+			{"IPv6 off but on the loopback interface",
+				[]string{"net.ipv6.conf.all.disable_ipv6 = 1", "net.ipv6.conf.lo.disable_ipv6 = 0"},
+				"net.ipv6.conf.lo.disable_ipv6 = 0", "",
+				"net/ipv6/conf/lo/disable_ipv6", "0", "1",
+				`/etc/sysctl.d/tend-00-net.ipv6.conf.all.disable_ipv6.conf sets net.ipv6.conf.all.disable_ipv6 = "1"`},
+			{"forwarding but on the loopback interface",
+				[]string{"net.ipv4.conf.lo.forwarding = 0", "net.ipv4.ip_forward = 1"},
+				"-net/ipv4/conf/lo/forwarding=0", "",
+				"net/ipv4/conf/lo/forwarding", "0", "1",
+				`/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf sets net.ipv4.ip_forward = "1"`},
+			{"a file between that turns forwarding off",
+				[]string{"net.ipv4.ip_forward = 1"},
+				"net.ipv4.ip_forward = 1", "net.ipv4.conf.all.forwarding = 0",
+				"net/ipv4/ip_forward", "1", "0",
+				between + ` sets net.ipv4.conf.all.forwarding = "0"`},
+		} {
+			g := sysctlConfigOf(h, tc.config...)
+			files := func() {
+				h.sh("echo '" + tc.early + "' > " + early)
+				if tc.between != "" {
+					h.sh("echo '" + tc.between + "' > " + between)
+				}
+			}
+			// That a boot does it.
+			h.apply(g)
+			files()
+			bootSysctls(h, start...)
+			if got := live(h, tc.key); got != tc.boot {
+				t.Fatalf("%s: a boot makes %s %q, want %q", tc.name, tc.key, got, tc.boot)
+			}
+			h.sh("rm -f " + early + " " + between)
+			h.apply(h.graph(""))
+
+			files()
+			key := strings.ReplaceAll(tc.key, "/", ".")
+			want := fmt.Sprintf(`%s sets %s = %q as tend's drop-in does, so at boot the key is set there alone, before %s (which makes %s %q): remove that line from %s, or mask the file with a symlink to /dev/null at %s`,
+				early, key, tc.want, tc.by, key, tc.boot, early, early)
+			if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: error %v, want %q", tc.name, err, want)
+			}
+			if got := sysctlOut(h, "ls /etc/sysctl.d | grep '^tend-' || true"); got != "" {
+				t.Fatalf("%s: drop-ins were written: %s", tc.name, got)
+			}
+			if len(tc.config) == 2 {
+				// Alone the key keeps its value. The sysctl that undoes it at
+				// boot then fails, though this one has nothing to change.
+				h.apply(sysctlConfigOf(h, key+" = "+tc.want))
+				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s, the second sysctl added: error %v, want %q", tc.name, err, want)
+				}
+			}
+
+			h.sh("rm " + early)
+			h.apply(g)
+			bootSysctls(h, start...)
+			if got := live(h, tc.key); got != tc.want {
+				t.Fatalf("%s: without the line a boot makes %s %q, want %q", tc.name, tc.key, got, tc.want)
+			}
+			sysctlNoChange(t, h.plan(g))
+			h.sh("rm -f " + between)
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// A drop-in sorting after tend's that sets a key which changes the resource's,
+// by its name or a glob, wins at boot too: the apply fails.
+func TestSysctlLaterRelatedKey(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const later = "/etc/sysctl.d/zz-tend-fixture.conf"
+		h.fixture("true", "rm -f "+later)
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects")
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		keepLive(h, "vm/dirty_ratio")
+		var version int
+		if out := sysctlOut(h, "systemctl --version"); !strings.HasPrefix(out, "systemd ") {
+			t.Fatalf("systemctl --version: %q", out)
+		} else if _, err := fmt.Sscanf(out, "systemd %d", &version); err != nil {
+			t.Fatal(err)
+		}
+		start := []string{"net/ipv4/ip_forward = 0", "vm/dirty_ratio = 20"}
+		for _, tc := range []struct {
+			config, line   string
+			key, want, got string // the path that a boot gives another value; "" when it does not
+		}{
+			{"net.ipv4.ip_forward = 1", "net.ipv4.conf.all.forwarding = 0", "net/ipv4/ip_forward", "1", "0"},
+			{"net.ipv4.ip_forward = 1", "net.ipv4.conf.*.forwarding = 0", "net/ipv4/ip_forward", "1", "0"},
+			{"net.ipv4.ip_forward = 1", "net.ipv4.conf.all.forwarding = 1", "net/ipv4/ip_forward", "1", ""},
+			{"vm.dirty_bytes = 268435456", "vm.dirty_ratio = 15", "vm/dirty_bytes", "268435456", "0"},
+			{"vm.dirty_bytes = 268435456", "vm.dirty_ratio = 0", "vm/dirty_bytes", "268435456", ""},
+		} {
+			if strings.Contains(tc.line, "*") && version < 245 {
+				tc.got = "" // it reads no globs
+			}
+			g := sysctlConfigOf(h, tc.config)
+			h.apply(g)
+			h.sh("echo '" + tc.line + "' > " + later)
+			bootSysctls(h, start...)
+			atBoot := tc.want
+			if tc.got != "" {
+				atBoot = tc.got
+			}
+			if got := live(h, tc.key); got != atBoot {
+				t.Fatalf("%s with %s: a boot makes it %q, want %q", tc.config, tc.line, got, atBoot)
+			}
+			h.apply(h.graph(""))
+
+			if tc.got == "" {
+				h.apply(g)
+				wantLive(h, tc.key, tc.want)
+			} else {
+				bootSysctls(h, start...) // as the file alone leaves it
+				before := live(h, tc.key)
+				key, value, _ := strings.Cut(tc.line, " = ")
+				want := fmt.Sprintf(`%s sets %s = %q (which makes %s %q) and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at %s`,
+					later, key, value, strings.ReplaceAll(tc.key, "/", "."), tc.got, later)
+				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s with %s: error %v, want %q", tc.config, tc.line, err, want)
+				}
+				wantLive(h, tc.key, before)
+				if got := sysctlOut(h, "ls /etc/sysctl.d | grep '^tend-' || true"); got != "" {
+					t.Fatalf("%s with %s: a drop-in was written: %s", tc.config, tc.line, got)
+				}
+			}
+			h.sh("rm " + later)
+			h.apply(g)
+			h.apply(h.graph(""))
+		}
+	})
+}
+
 // A drop-in that cannot be written fails the update, with the live value
 // set: the next plan shows both, and the next apply converges.
 func TestSysctlFailedUpdate(t *testing.T) {
