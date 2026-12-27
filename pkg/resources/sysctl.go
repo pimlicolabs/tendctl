@@ -675,7 +675,7 @@ func sysctlGuard(c *resource.Ctx, root string, s *SysctlSpec) error {
 	if err := tunedGuard(root, s, live); err != nil {
 		return err
 	}
-	return ufwGuard(root, s, live)
+	return ufwGuard(c, root, s, live)
 }
 
 // sysctlLine is an assignment in a file of sysctl.d.
@@ -753,8 +753,8 @@ func sysctlBootLines(c *resource.Ctx, root string, config []*SysctlSpec) ([]sysc
 // at boot, in its order, of the lines it reads, and the line that counts for
 // key, which can be a "-key" that writes nothing. It makes one list of all
 // lines before it writes any. A key that comes again with another value moves
-// to the end of the list; with the same value it keeps its first place. A glob
-// writes the keys it matches that no other line names, as the drop-in names key.
+// to the end of the list; with the same value it keeps its first place. No glob
+// writes key, which the drop-in names.
 func sysctlBootWrites(lines []sysctlLine, key string, changers []string, version int) (writes []sysctlLine, own sysctlLine) {
 	var list []sysctlLine
 	for _, l := range lines {
@@ -774,20 +774,31 @@ func sysctlBootWrites(lines []sysctlLine, key string, changers []string, version
 		if l.name == key {
 			own = l
 		}
+	}
+	return sysctlWrites(list, changers), own
+}
+
+// sysctlWrites returns what lines write when they are applied one after the
+// other. A glob writes those of keys that it matches and no line names, in the
+// order of their names.
+func sysctlWrites(lines []sysctlLine, keys []string) []sysctlLine {
+	keys = slices.Sorted(slices.Values(keys))
+	var writes []sysctlLine
+	for _, l := range lines {
 		switch {
 		case l.except:
 		case !l.glob():
 			writes = append(writes, l)
 		default:
-			for _, k := range changers {
-				if l.names(k) && !slices.ContainsFunc(list, func(o sysctlLine) bool { return o.name == k }) {
+			for _, k := range keys {
+				if l.names(k) && !slices.ContainsFunc(lines, func(o sysctlLine) bool { return o.name == k }) {
 					l.key = k
 					writes = append(writes, l)
 				}
 			}
 		}
 	}
-	return writes, own
+	return writes
 }
 
 // undoneBy makes the writes on live, and returns the last that is for the key
@@ -882,7 +893,8 @@ func tunedGuard(root string, s *SysctlSpec, live sysctlLive) error {
 		return err
 	}
 	live = maps.Clone(live)
-	if by, undone := s.undoneBy(live, sysctlWrites("/etc/sysctl.conf", conf), false); undone {
+	writes := sysctlWrites(sysctlLines("/etc/sysctl.conf", conf), nil) // tuned reads no globs
+	if by, undone := s.undoneBy(live, writes, false); undone {
 		return fmt.Errorf("/etc/sysctl.conf sets %s and tuned applies it at each start, after tend's drop-in: remove that line there", s.setBy(by, live))
 	}
 	return nil
@@ -919,7 +931,7 @@ var ufwInit = []string{"/usr/lib/ufw/ufw-init-functions", "/lib/ufw/ufw-init-fun
 // (IPT_SYSCTL in /etc/default/ufw) gives the key another value: ufw-init
 // applies it at each start, after the drop-in at boot. live holds the values
 // before that.
-func ufwGuard(root string, s *SysctlSpec, live sysctlLive) error {
+func ufwGuard(c *resource.Ctx, root string, s *SysctlSpec, live sysctlLive) error {
 	if !slices.ContainsFunc(ufwInit, func(p string) bool {
 		_, err := os.Stat(filepath.Join(root, p))
 		return err == nil
@@ -948,11 +960,35 @@ func ufwGuard(root string, s *SysctlSpec, live sysctlLive) error {
 	if err != nil || !ok {
 		return err
 	}
+	lines, keys := sysctlLines(file, content), append(sysctlChangers(s.Key), s.Key)
+	if slices.ContainsFunc(lines, func(l sysctlLine) bool { return l.glob() && slices.ContainsFunc(keys, l.names) }) {
+		if globs, err := procpsGlobs(c); err != nil {
+			return err
+		} else if !globs {
+			keys = nil
+		}
+	}
 	live = maps.Clone(live)
-	if by, undone := s.undoneBy(live, sysctlWrites(file, content), false); undone {
+	if by, undone := s.undoneBy(live, sysctlWrites(lines, keys), false); undone {
 		return fmt.Errorf("%s sets %s and ufw applies it at each start, after tend's drop-in: remove that line there", file, s.setBy(by, live))
 	}
 	return nil
+}
+
+// procpsGlobs reports whether the host's sysctl, that of procps, which ufw runs,
+// applies a glob in a file, as it does from version 4 on. To an older one it is
+// the name of a key that is not there.
+func procpsGlobs(c *resource.Ctx) (bool, error) {
+	out, err := c.Exec("sysctl", "--version")
+	if err != nil {
+		return false, err
+	}
+	var v int
+	if _, err := fmt.Sscanf(out, "sysctl from procps-ng %d", &v); err != nil {
+		first, _, _ := strings.Cut(out, "\n")
+		return false, fmt.Errorf("sysctl --version printed no version: %q", c.Shown(first))
+	}
+	return v >= 4, nil
 }
 
 // shellSetting is the value of the last line of a shell variable file
@@ -992,12 +1028,6 @@ func sysctlLines(file string, content []byte) []sysctlLine {
 		lines = append(lines, sysctlLine{file: file, name: key, key: key, value: strings.TrimSpace(value), except: !found})
 	}
 	return lines
-}
-
-// sysctlWrites returns the lines of a file that is applied by itself, one line
-// after the other, as ufw and tuned do. A glob in one never counts.
-func sysctlWrites(file string, content []byte) []sysctlLine {
-	return slices.DeleteFunc(sysctlLines(file, content), func(l sysctlLine) bool { return l.except || l.glob() })
 }
 
 // sysctlPath is the path under /proc/sys that systemd-sysctl and procps

@@ -844,22 +844,28 @@ func TestSysctlFailedUpdate(t *testing.T) {
 	})
 }
 
+// enableUfw enables ufw, or skips the test where ufw is missing or in use. The
+// values that its sysctl file sets come back after the test.
+func enableUfw(h *host) {
+	h.t.Helper()
+	if h.root("command -v ufw").Run() != nil {
+		h.t.Skip("no ufw")
+	}
+	if status := sysctlOut(h, "ufw status"); !strings.Contains(status, "Status: inactive") {
+		h.t.Skipf("ufw is not inactive; an active firewall is left alone: %s", status)
+	}
+	h.fixture(`sed -n 's/^\([a-z][^=#]*\)=.*/\1/p' /etc/ufw/sysctl.conf | xargs sysctl -e > /var/tmp/tend-ufw-saved.conf && ufw allow 22/tcp && ufw --force enable`,
+		"ufw --force disable; ufw --force delete allow 22/tcp; sysctl -e -q -p /var/tmp/tend-ufw-saved.conf; rm -f /var/tmp/tend-ufw-saved.conf")
+}
+
 // ufw applies its sysctl file at each start while it is enabled, after
 // tend's drop-in at boot.
 func TestSysctlUfw(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.root("command -v ufw").Run() != nil {
-			t.Skip("no ufw")
-		}
-		if status := sysctlOut(h, "ufw status"); !strings.Contains(status, "Status: inactive") {
-			t.Skipf("ufw is not inactive; an active firewall is left alone: %s", status)
-		}
 		const key = "net.ipv4.icmp_ignore_bogus_error_responses"
 		const path = "net/ipv4/icmp_ignore_bogus_error_responses"
 		const dropIn = "/etc/sysctl.d/tend-" + key + ".conf"
-		// The values ufw's file sets come back afterwards.
-		h.fixture(`sed -n 's/^\([a-z][^=#]*\)=.*/\1/p' /etc/ufw/sysctl.conf | xargs sysctl -e > /var/tmp/tend-ufw-saved.conf && ufw allow 22/tcp && ufw --force enable`,
-			"ufw --force disable; ufw --force delete allow 22/tcp; sysctl -e -q -p /var/tmp/tend-ufw-saved.conf; rm -f /var/tmp/tend-ufw-saved.conf")
+		enableUfw(h)
 		cfg := func(value string) *graph.Graph {
 			return h.graph(`
 sysctl "u" {
@@ -893,6 +899,66 @@ sysctl "u" {
 		h.apply(h.graph(""))
 		if h.exists(dropIn) {
 			t.Fatal("the drop-in is left")
+		}
+	})
+}
+
+// A glob in ufw's sysctl file sets each key it matches that the file does not
+// name, where the sysctl that ufw runs is of procps 4: the apply fails, as it does
+// for a line with the key. An older one ignores it, and so does the apply.
+func TestSysctlUfwGlob(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const file, saved = "/etc/ufw/sysctl.conf", "/var/tmp/tend-ufw-sysctl.conf"
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv4/conf/all/send_redirects")
+		enableUfw(h)
+		h.fixture("cp -p "+file+" "+saved, "mv "+saved+" "+file)
+		var procps int
+		out := sysctlOut(h, "sysctl --version")
+		if _, err := fmt.Sscanf(out, "sysctl from procps-ng %d", &procps); err != nil {
+			t.Fatalf("sysctl --version: %q", out)
+		}
+		// Without the reset systemd refuses the sixth start in ten seconds.
+		const restart = "systemctl reset-failed ufw; systemctl restart ufw"
+		for _, tc := range []struct {
+			key, path string
+			lines     []string
+			err       string // what the glob does, as the error says it; "" for nothing
+		}{
+			{"net.ipv4.ip_forward", "net/ipv4/ip_forward", []string{"net/ipv4/conf/*/forwarding=0"},
+				`net.ipv4.conf.*.forwarding = "0" (which makes net.ipv4.ip_forward "0")`},
+			{"net.ipv4.conf.all.send_redirects", "net/ipv4/conf/all/send_redirects", []string{"net/ipv4/conf/al*/send_redirects=0"},
+				`net.ipv4.conf.al*.send_redirects = "0"`},
+			{"net.ipv4.ip_forward", "net/ipv4/ip_forward", []string{"net/ipv4/conf/*/forwarding=0", "net/ipv4/conf/all/forwarding=1"}, ""},
+		} {
+			if procps < 4 {
+				tc.err = ""
+			}
+			for _, line := range tc.lines {
+				h.sh("echo '" + line + "' >> " + file)
+			}
+			h.sh("echo 1 > /proc/sys/" + tc.path + "; " + restart)
+			undone := "1"
+			if tc.err != "" {
+				undone = "0"
+			}
+			if got := live(h, tc.path); got != undone {
+				t.Fatalf("%s with %s: a start of ufw makes it %s, want %s", tc.key, tc.lines, got, undone)
+			}
+
+			g := sysctlConfigOf(h, tc.key+" = 1")
+			if tc.err != "" {
+				want := file + " sets " + tc.err + " and ufw applies it at each start, after tend's drop-in: remove that line there"
+				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s with %s: error %v, want %q", tc.key, tc.lines, err, want)
+				}
+				wantLive(h, tc.path, "0")
+				h.sh("cp -p " + saved + " " + file)
+			}
+			h.apply(g)
+			h.sh(restart)
+			sysctlNoChange(t, h.plan(g))
+			h.apply(h.graph(""))
+			h.sh("cp -p " + saved + " " + file)
 		}
 	})
 }

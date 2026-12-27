@@ -206,7 +206,7 @@ func TestSysctlOrder(t *testing.T) {
 func TestSysctlLines(t *testing.T) {
 	// setting is what the last line that sets key gives it.
 	setting := func(content, key string) (value string, ok bool) {
-		for _, l := range sysctlWrites("x", []byte(content)) {
+		for _, l := range sysctlWrites(sysctlLines("x", []byte(content)), nil) {
 			if l.key == key {
 				value, ok = l.value, true
 			}
@@ -507,6 +507,50 @@ func TestSysctlGuardUfw(t *testing.T) {
 				t.Fatalf("error %q\nwant  %q", got, tc.want)
 			}
 		})
+	}
+
+	// The sysctl that ufw runs applies a glob from procps 4 on. It writes the keys
+	// that no line of the file names, in the order of their names.
+	const glob = "net/ipv4/conf/*/forwarding=0\n"
+	undone := func(set string) string {
+		return "/etc/ufw/sysctl.conf sets " + set + " and ufw applies it at each start, after tend's drop-in: remove that line there"
+	}
+	forwardUndone := undone(`net.ipv4.conf.*.forwarding = "0" (which makes net.ipv4.ip_forward "0")`)
+	for _, tc := range []struct {
+		name, lines string
+		key, value  string
+		want        string // with procps 4: an older one passes
+	}{
+		{"a glob for a key that changes it", glob, "net.ipv4.ip_forward", "1", forwardUndone},
+		{"the same value", glob, "net.ipv4.ip_forward", "0", ""},
+		{"a glob for the key", "net/ipv4/conf/*/accept_redirects=0\n", redirects, "1", undone(`net.ipv4.conf.*.accept_redirects = "0"`)},
+		{"a glob that matches neither", "net/ipv4/conf/e*/forwarding=0\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line for the key it matches", "net/ipv4/conf/all/forwarding=1\n" + glob, "net.ipv4.ip_forward", "1", ""},
+		{"a line for the key it matches, after it", glob + "net/ipv4/conf/all/forwarding=1\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line that keeps globs from the key", glob + "-net/ipv4/conf/all/forwarding\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line for the resource's key, after it", glob + "net/ipv4/ip_forward=1\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line for the resource's key, before it", "net/ipv4/ip_forward=1\n" + glob, "net.ipv4.ip_forward", "1", forwardUndone},
+		{"the last of two globs", glob + "net/ipv4/conf/*/forwarding=1\n", "net.ipv4.ip_forward", "1", ""},
+		{"a glob for two keys, the resource's last", "vm/dirty_background_*=5\n", "vm.dirty_background_ratio", "5", ""},
+		{"a glob for two keys, the resource's first", "vm/dirty_background_*=5\n", "vm.dirty_background_bytes", "5", undone(`vm.dirty_background_* = "5" (which makes vm.dirty_background_bytes "0")`)},
+	} {
+		for _, version := range []string{"3.3.17", "4.0.4"} {
+			t.Run(tc.name+", procps "+version, func(t *testing.T) {
+				dir := t.TempDir()
+				onPath(t, dir)
+				fakeTool(t, dir, "systemctl", systemctlOf(257))
+				fakeTool(t, dir, "sysctl", "[ \"$1\" = --version ] && echo 'sysctl from procps-ng "+version+"'\n")
+				want := tc.want
+				if version == "3.3.17" {
+					want = ""
+				}
+				root := t.TempDir()
+				sysctlFiles(t, root, with(ubuntu("ENABLED=yes"), map[string]string{"/etc/ufw/sysctl.conf": tc.lines}))
+				if got := errString(sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, tc.key, tc.value))); got != want {
+					t.Fatalf("error %q\nwant  %q", got, want)
+				}
+			})
+		}
 	}
 
 	// A later drop-in is named first.
