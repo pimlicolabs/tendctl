@@ -935,6 +935,22 @@ func dropEmptied(c *resource.Ctx, path string) (bool, error) {
 	return createdByTend(path)
 }
 
+// text is the content of the text file that path led to when a resource added to
+// it, the one that removeText takes that out of: empty when it is gone.
+func (d placed) text(path string) ([]byte, error) {
+	e, err := d.reach(&resource.Ctx{}, path, "regular file", os.FileMode.IsRegular)
+	if err != nil || e == nil {
+		return nil, err
+	}
+	defer e.Close()
+	f, err := e.open()
+	if err != nil || f == nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
 // removeText takes what a resource added to the text file its path led to
 // when it was made (made) out of that file, wherever the path leads now.
 // remove returns the content without it. A file tend created is deleted once

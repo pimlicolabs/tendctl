@@ -53,11 +53,15 @@ one of three kinds, which can depend on the spec:
 | Kind | Finds the thing there, without a record | The resource leaves the config |
 |---|---|---|
 | By ID (the default) | adopts it: a name, path or key says it is the same thing | created or imported: deleted. Adopted: the plan fails until `on_remove` or a `removed` block says `"delete"` or `"forget"` |
-| `Setting` | sets the value | the value stays, files tend wrote for it go; never needs a decision |
+| `Setting` | sets the value | the value stays unless a `Deleter` says that it goes, files tend wrote for it go; never needs a decision |
 | `Matcher` | the plan fails until an `import` block covers it | deleted |
 
 - A `Setting` is a value every host has (time zone, sysctl), or text found by a pattern. A
   `Matcher` has no ID on the host until tend marks it (`cron_job`).
+- When the spec does not say whether `Delete` deletes the thing, the type is a `Deleter`,
+  which mostly answers from D: `file_line` deletes a line that it added, and `archive`
+  leaves a directory that was there. The plan then says what happens, and
+  `prevent_destroy` refuses it.
 - `Delete` works from state alone, also for what tend adopted, and can run again after a
   failure: what is gone already is no error.
 - `Delete` refuses what would lock out root or the user tend connects as. It leaves what

@@ -773,6 +773,24 @@ func (h *host) undecided(g *graph.Graph, addrs ...string) *engine.Plan {
 	return p
 }
 
+// stays reports whether the plan says that the value of the resource at addr
+// stays when it is removed, or its old one's when it is replaced, and not that it
+// is deleted.
+func stays(t *testing.T, p *engine.Plan, addr string) bool {
+	t.Helper()
+	for _, c := range p.Changes {
+		switch {
+		case c.Address != addr:
+		case c.Action == engine.Delete:
+			return c.Setting
+		case c.Action == engine.Replace && c.OldAction == engine.Delete:
+			return c.OldSetting
+		}
+	}
+	t.Fatalf("the plan does not remove %s: %+v", addr, p.Changes)
+	return false
+}
+
 // removed is a removed block: h.graph(removed("file.x", "forget")).
 func removed(from, onRemove string) string {
 	return fmt.Sprintf("\nremoved {\n  from      = %s\n  on_remove = %q\n}\n", from, onRemove)

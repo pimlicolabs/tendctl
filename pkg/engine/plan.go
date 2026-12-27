@@ -61,7 +61,8 @@ type Change struct {
 	// Import is set when an import makes what exists on the host tend's own.
 	Import bool `json:"import,omitempty"`
 	// Setting is set for a value the host always has: there is nothing to
-	// adopt, and removing it leaves the value.
+	// adopt, and removing it leaves the value. A removal that deletes what tend
+	// made for one (resource.Deleter) does not have it.
 	Setting bool `json:"setting,omitempty"`
 	// Absent is set when the resource keeps what is at its paths off the host:
 	// Diff then has what is there now, to be deleted, and is empty when nothing
@@ -495,7 +496,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// purge deletes what it left, in the same apply. Nor is one whose removal
 	// keeps it (holds). A path only records leaving the config hold is also in
 	// c.Leaving: their removal deletes it, so it keeps no directory above it in
-	// place. Records an item goes on with have its path, so they add nothing,
+	// place. One that the type leaves there (resource.Deleter) is in c.Leaving
+	// alone when its record goes first, so that the purge deletes what is left of
+	// it. A replaced record, also one of an earlier apply, goes after the items,
+	// and the purge would take its path too soon.
+	// Records an item goes on with have its path, so they add nothing,
 	// and neither does one that kept its path clear: its removal deletes
 	// nothing.
 	c.Leaving, c.Absent, c.Removing = map[string]bool{}, map[string]bool{}, map[string]any{}
@@ -518,6 +523,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			continue
 		}
 		names.mark(c.Leaving, rec.ID)
+		if first := byAddr[rec.Address] == nil && st.Resources[rec.Address] == rec; first {
+			if deletes, err := t.Deletes(c, rec); err == nil && !deletes {
+				continue
+			}
+		}
 		names.mark(c.Managed, rec.ID)
 	}
 	// What a spec hid when it was last applied is on the host until the
@@ -639,7 +649,18 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
 		imports := it.exists && !it.setting && it.imp != nil
 		wasSetting := it.continues() && e.isSetting(c, it.rec)
-		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, made)
+		ours := made
+		if adopts && wasSetting {
+			// The files are also tend's when removing the setting would have
+			// deleted them, as a unit file whose unit_file left the config and is
+			// back now.
+			leaves, err := e.leavesValue(names.without(c, it.paths), it.rec)
+			if err != nil {
+				return nil, err
+			}
+			ours = func(file string) bool { return !leaves || made(file) }
+		}
+		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, ours)
 		it.ownership, it.found = state.Owned, state.Owned
 		if adopts && !imports && !takesOver {
 			it.ownership = state.Adopted
@@ -779,6 +800,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			ch.ID = e.shownRecord(c, t, rec)
 		}
 		on := onRemove(rec)
+		if on != graph.OnRemoveForget {
+			var err error
+			if ch.Setting, err = e.leavesValue(c, rec); err != nil {
+				return ch, err
+			}
+		}
 		switch {
 		case on == graph.OnRemoveForget:
 			ch.Action = Forget
@@ -1419,6 +1446,20 @@ func (e *Engine) isSetting(c *resource.Ctx, rec *state.Record) bool {
 	}
 	spec, err := t.Decode(rec.Spec)
 	return err == nil && t.IsSetting(c, spec)
+}
+
+// leavesValue reports whether removing rec leaves a value that the host always
+// has: rec is a setting, and tend made nothing that its removal deletes
+// (resource.Deleter).
+func (e *Engine) leavesValue(c *resource.Ctx, rec *state.Record) (bool, error) {
+	if !e.isSetting(c, rec) {
+		return false, nil
+	}
+	deletes, err := e.Registry[rec.Type].Deletes(c, rec)
+	if err != nil {
+		return false, fmt.Errorf("%s: what removing it deletes: %w", rec.Address, err)
+	}
+	return !deletes, nil
 }
 
 // wasAbsent reports whether rec, by the spec it was last applied with, kept

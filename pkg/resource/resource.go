@@ -58,7 +58,9 @@ type Ctx struct {
 	Files map[string][]byte
 	// Leaving holds the paths in Managed that only records leaving the
 	// config hold: their resource left it, or now has another path. Their
-	// removal deletes them, so they keep no directory above them in place.
+	// removal deletes them, so they keep no directory above them in place. A
+	// path whose resource left the config, and whose removal leaves what is
+	// there (Deleter), is in Leaving alone: a directory above it can purge that.
 	// While a record is deleted, its path is among them too unless a
 	// resource in the config has that path on the host, such as an archive
 	// extracted into a directory that leaves the config: then it stays.
@@ -252,8 +254,9 @@ type Impl[S, O, D any] interface {
 	Update(c *Ctx, s *S, current O, data D) error
 	// Delete deletes the resource, whether tend created it or adopted it:
 	// the engine calls it only once that is decided. A Setting has nothing
-	// to delete: it leaves the value, and deletes the files tend wrote for
-	// it. Delete works from state alone: s is the spec as of the last apply.
+	// to delete, unless a Deleter says so: it leaves the value, and deletes
+	// the files tend wrote for it. Delete works from state alone: s is the
+	// spec as of the last apply.
 	Delete(c *Ctx, s *S, data D) error
 }
 
@@ -274,12 +277,28 @@ var SystemNames = map[string]string{"linux": "Linux", "darwin": "macOS"}
 // Setting is implemented by types that set a value the host always has,
 // such as its hostname, or that change text found by a pattern, rather than
 // manage a thing that is there or not. There is nothing to adopt or to
-// delete, so removing one never needs a decision; see Impl.Delete.
+// delete, so removing one never needs a decision; see Impl.Delete, and Deleter
+// for one whose removal does delete something.
 //
 // Setting reports whether s is one. A spec that keeps something off the host
 // is one whatever the type (Absenter).
 type Setting[S any] interface {
 	Setting(c *Ctx, s *S) bool
+}
+
+// Deleter is implemented by types whose spec does not say whether Delete deletes
+// what the ID names: a Setting that deletes it when tend made it, as file_line
+// does a line that it added, or a type that leaves it when it was there before,
+// as archive does its directory. Without it, the removal of a Setting does not,
+// and any other does.
+//
+// Deletes reports whether Delete would delete it now, and changes nothing. A
+// removal that deletes is planned as one, also of a Setting, and prevent_destroy
+// refuses it. The path of a removal that leaves it is free for a directory that
+// purges. The plan asks a type that claims its path before c.Managed is complete,
+// so such a type goes by s and data alone.
+type Deleter[S, D any] interface {
+	Deletes(c *Ctx, s *S, data D) (bool, error)
 }
 
 // Absenter is implemented by types whose spec can keep what is at its paths
@@ -666,8 +685,10 @@ type Type struct {
 	preview        func(c *Ctx, spec any) (Preview, error)
 	// survey is set for Surveyor types.
 	survey func(c *Ctx, spec any) ([]string, error)
-	// setting is set for Setting types, match and claim for Matcher types.
+	// setting is set for Setting types, deletes for Deleter types, match and
+	// claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
+	deletes func(c *Ctx, spec any, data json.RawMessage) (bool, error)
 	// absent is set for Absenter types.
 	absent      func(spec any) bool
 	deletesTree bool
@@ -739,6 +760,14 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return s, nil
 	}
+	decodeData := func(raw json.RawMessage) (d D, err error) {
+		if len(raw) > 0 {
+			if err = json.Unmarshal(raw, &d); err != nil {
+				err = fmt.Errorf("decode %s state data: %w", name, err)
+			}
+		}
+		return d, err
+	}
 	t.id = func(spec any) string { return impl.ID(spec.(*S)) }
 	t.read = func(c *Ctx, spec any) (map[string]any, bool, error) {
 		o, ok, err := impl.Read(c, spec.(*S))
@@ -794,11 +823,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
 			}
 		}
-		var d D
-		if len(data) > 0 {
-			if err := json.Unmarshal(data, &d); err != nil {
-				return fmt.Errorf("decode %s state data: %w", name, err)
-			}
+		d, err := decodeData(data)
+		if err != nil {
+			return err
 		}
 		return impl.Update(c, s, o, d)
 	}
@@ -807,11 +834,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		if err != nil {
 			return err
 		}
-		var d D
-		if len(rec.Data) > 0 {
-			if err := json.Unmarshal(rec.Data, &d); err != nil {
-				return fmt.Errorf("decode %s state data: %w", name, err)
-			}
+		d, err := decodeData(rec.Data)
+		if err != nil {
+			return err
 		}
 		return impl.Delete(c, spec.(*S), d)
 	}
@@ -826,6 +851,15 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if st, ok := impl.(Setting[S]); ok {
 		t.setting = func(c *Ctx, spec any) bool { return st.Setting(c, spec.(*S)) }
+	}
+	if dl, ok := impl.(Deleter[S, D]); ok {
+		t.deletes = func(c *Ctx, spec any, data json.RawMessage) (bool, error) {
+			d, err := decodeData(data)
+			if err != nil {
+				return false, err
+			}
+			return dl.Deletes(c, spec.(*S), d)
+		}
 	}
 	if a, ok := impl.(Absenter[S]); ok {
 		t.absent = func(spec any) bool { return a.Absent(spec.(*S)) }
@@ -1016,6 +1050,20 @@ func (t *Type) IsSetting(c *Ctx, spec any) bool {
 	}
 	defer t.hiding(c, spec)()
 	return t.setting(c, spec)
+}
+
+// Deletes reports whether the removal of rec would now delete what its ID names
+// (Deleter).
+func (t *Type) Deletes(c *Ctx, rec *state.Record) (bool, error) {
+	spec, err := t.decode(rec.Spec)
+	if err != nil {
+		return false, err
+	}
+	if t.deletes == nil {
+		return !t.IsSetting(c, spec), nil
+	}
+	defer t.hidingRecords(c, rec)()
+	return t.deletes(c, spec, rec.Data)
 }
 
 // IsAbsent reports whether spec keeps what is at its paths off the host

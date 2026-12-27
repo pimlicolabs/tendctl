@@ -700,6 +700,15 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 	return replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running)
 }
 
+// Deletes: a unit file that tend wrote goes with its unit, also once unit_file
+// has left the spec.
+func (unitImpl) Deletes(c *resource.Ctx, s *SystemdServiceSpec, d unitData) (bool, error) {
+	if s.UnitFile != "" {
+		return true, nil
+	}
+	return s.wroteUnit(c, d)
+}
+
 // wroteUnit reports whether the unit's file is one tend wrote for this
 // resource and no other resource, such as a file, has taken over.
 func (s *SystemdServiceSpec) wroteUnit(c *resource.Ctx, d unitData) (bool, error) {
