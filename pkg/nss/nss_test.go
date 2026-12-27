@@ -21,9 +21,9 @@ func fakeGetent(t *testing.T, script string) func() []string {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	has := HasGetent
-	t.Cleanup(func() { HasGetent = has; found.Clear() })
-	HasGetent = true
+	has, is := HasGetent, etc
+	t.Cleanup(func() { HasGetent, etc = has, is; found.Clear() })
+	HasGetent, etc = true, dir
 	found.Clear()
 	return func() []string {
 		b, _ := os.ReadFile(log)
@@ -199,5 +199,50 @@ esac
 	fakeGetent(t, `echo "server down" >&2; exit 1`)
 	if _, err := OthersIn(0); err == nil || !strings.HasPrefix(err.Error(), "getent group: exit status 1\nserver down") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Users of a server can be in a group of the host's files, and are not listed.
+func TestOthersInOfServers(t *testing.T) {
+	const files = "passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n"
+	const el9 = "passwd:     sss files systemd\ngroup:      sss files systemd\nnetgroup:   sss files\n"
+	for name, tc := range map[string]struct {
+		nsswitch string
+		sssd     string // a file in etc
+		want     bool
+	}{
+		"no switch":               {"", "", false},
+		"files":                   {files, "", false},
+		"files, with sssd's conf": {files, "sssd/sssd.conf", false},
+		"of other databases":      {files + "hosts: files dns myhostname\nsudoers: files ldap\n", "", false},
+		"in a comment":            {files + "#passwd: files ldap\ngroup: files # ldap\n", "", false},
+		"sssd's, not configured":  {el9, "sssd/conf.d/README", false},
+		"sssd's":                  {el9, "sssd/sssd.conf", true},
+		"sssd's, in a part":       {el9, "sssd/conf.d/corp.conf", true},
+		"of users alone":          {"passwd: files ldap\ngroup: files\n", "", true},
+		"of groups alone":         {"passwd: files\ngroup: files [NOTFOUND=continue] winbind\n", "", true},
+		"of who is in the groups": {files + " initgroups : files ldap\n", "", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeGetent(t, `case "$1 $2" in
+"group ") echo "root:x:0:" ;;
+"passwd ") echo "root:x:0:0::/root:/bin/sh" ;;
+esac`)
+			for path, content := range map[string]string{"nsswitch.conf": tc.nsswitch, tc.sssd: "x"} {
+				if path == "" || content == "" {
+					continue
+				}
+				path = filepath.Join(etc, path)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := OthersIn(0); err != nil || got != tc.want {
+				t.Errorf("OthersIn(0) = %v, %v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }
