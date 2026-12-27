@@ -17,8 +17,8 @@ import (
 // The groups of the tests of what others can change: walkUID is in one, and
 // nobody in the other.
 const (
-	sharedGID = 3999000001
-	aloneGID  = 3999000002
+	sharedGID = 12346
+	aloneGID  = 12347
 )
 
 // testGroups makes a getent that knows them.
@@ -27,7 +27,7 @@ func testGroups(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "getent"), `#!/bin/sh
 case "$1 $2" in
-"group ") printf 'root:x:0:\ntend-shared:x:3999000001:root,tend-walk\ntend-alone:x:3999000002:root\n' ;;
+"group ") printf 'root:x:0:\ntend-shared:x:12346:root,tend-walk\ntend-alone:x:12347:root\n' ;;
 "passwd ") printf 'root:x:0:0::/root:/bin/sh\n' ;;
 *) exit 2 ;;
 esac
@@ -55,7 +55,7 @@ func TestOthersChange(t *testing.T) {
 		{unix.Stat_t{Gid: sharedGID, Mode: file | 0o644}, ""},
 		{unix.Stat_t{Gid: aloneGID, Mode: file | 0o664}, ""},
 		{unix.Stat_t{Gid: aloneGID, Mode: file | 0o666}, "every user can write "},
-		{unix.Stat_t{Gid: sharedGID, Mode: file | 0o664}, "group 3999000001, or an ACL's users, can write "},
+		{unix.Stat_t{Gid: sharedGID, Mode: file | 0o664}, "group 12346, or an ACL's users, can write "},
 		{unix.Stat_t{Gid: sharedGID, Mode: link | 0o777}, ""},
 		{unix.Stat_t{Uid: walkUID, Mode: link | 0o777}, "12345 owns "},
 		{unix.Stat_t{Uid: walkUID, Mode: file | 0o600}, "12345 owns "},
@@ -94,18 +94,15 @@ func TestOthersEnv(t *testing.T) {
 		must(t, os.Symlink(target, path))
 	}
 	const site = "/app/venv/lib/python3.12/site-packages"
-	group := "group 3999000001, or an ACL's users, can write "
+	group := "group 12346, or an ACL's users, can write "
 	for name, tc := range map[string]struct {
 		change func(t *testing.T, dir string)
 		// who can change it, with dir at %, and whether a rebuild helps.
 		want    string
 		rebuild bool
 	}{
-		"nobody": {func(t *testing.T, dir string) {}, "", false},
-		"what Python does not load": {func(t *testing.T, dir string) {
-			must(t, os.Chmod(dir+"/app/venv/.lock", 0o666))
-			must(t, os.Chown(dir+"/app/venv/var/log", walkUID, walkUID))
-		}, "", false},
+		"nobody":    {func(t *testing.T, dir string) {}, "", false},
+		"uv's lock": {func(t *testing.T, dir string) { must(t, os.Chmod(dir+"/app/venv/.lock", 0o666)) }, "", false},
 		"a group without others": {func(t *testing.T, dir string) {
 			must(t, os.Chown(dir+site, 0, aloneGID))
 			must(t, os.Chmod(dir+site, 0o775))
@@ -115,10 +112,19 @@ func TestOthersEnv(t *testing.T) {
 		"a package of a user's": {func(t *testing.T, dir string) { must(t, os.Chown(dir+site+"/six.py", walkUID, 0)) }, "12345 owns %" + site + "/six.py", true},
 		"the commands":          {func(t *testing.T, dir string) { must(t, os.Chmod(dir+"/app/venv/bin", 0o777)) }, "every user can write %/app/venv/bin", true},
 		"pyvenv.cfg":            {func(t *testing.T, dir string) { must(t, os.Chmod(dir+"/app/venv/pyvenv.cfg", 0o666)) }, "every user can write %/app/venv/pyvenv.cfg", true},
-		"its directory":         {func(t *testing.T, dir string) { shared(t, dir+"/app/venv") }, group + "%/app/venv", true},
-		"the directory above":   {func(t *testing.T, dir string) { shared(t, dir+"/app") }, group + "%/app", false},
-		"the interpreter":       {func(t *testing.T, dir string) { shared(t, dir+"/py/bin/python3") }, group + "%/py/bin/python3, where its Python is", true},
-		"the way to it":         {func(t *testing.T, dir string) { shared(t, dir+"/py") }, group + "%/py, where its Python is", true},
+		"pip's configuration": {func(t *testing.T, dir string) {
+			mustWrite(t, dir+"/app/venv/pip.conf", "", 0o644)
+			shared(t, dir+"/app/venv/pip.conf")
+		}, group + "%/app/venv/pip.conf", true},
+		"the code of pip install -e git+https": {func(t *testing.T, dir string) {
+			mkTree(t, dir, "app/venv/src/app/app.py")
+			must(t, os.Chmod(dir+"/app/venv/src/app", 0o777))
+		}, "every user can write %/app/venv/src/app", true},
+		"anything else in it": {func(t *testing.T, dir string) { must(t, os.Chown(dir+"/app/venv/var/log", walkUID, walkUID)) }, "12345 owns %/app/venv/var/log", true},
+		"its directory":       {func(t *testing.T, dir string) { shared(t, dir+"/app/venv") }, group + "%/app/venv", true},
+		"the directory above": {func(t *testing.T, dir string) { shared(t, dir+"/app") }, group + "%/app", false},
+		"the interpreter":     {func(t *testing.T, dir string) { shared(t, dir+"/py/bin/python3") }, group + "%/py/bin/python3, where its Python is", true},
+		"the way to it":       {func(t *testing.T, dir string) { shared(t, dir+"/py") }, group + "%/py, where its Python is", true},
 		"a link on the way to it": {func(t *testing.T, dir string) {
 			userLink(t, dir+"/py", dir+"/link")
 			replace(t, "../../../link/bin/python3", dir+"/app/venv/bin/python")
@@ -137,6 +143,12 @@ func TestOthersEnv(t *testing.T) {
 			must(t, os.Chmod(dir+"/tmp", 0o777|os.ModeSticky))
 			replace(t, dir+"/tmp/python3", dir+"/app/venv/bin/python")
 		}, "every user can write %/tmp, where its Python is", true},
+		"a gone interpreter there, by a way up": {func(t *testing.T, dir string) {
+			mkTree(t, dir, "tmp/sub/")
+			must(t, os.Chmod(dir+"/tmp", 0o777|os.ModeSticky))
+			replace(t, dir+"/tmp/sub/../python3", dir+"/app/venv/bin/python")
+		}, "every user can write %/tmp, where its Python is", true},
+		"a loop of links": {func(t *testing.T, dir string) { replace(t, "python", dir+"/app/venv/bin/python3") }, "", false},
 		"an interpreter in a directory for everyone": {func(t *testing.T, dir string) {
 			mkTree(t, dir, "tmp/python3")
 			must(t, os.Chmod(dir+"/tmp", 0o777|os.ModeSticky))
@@ -148,7 +160,7 @@ func TestOthersEnv(t *testing.T) {
 			venv := testEnv(t, dir)
 			tc.change(t, dir)
 			want := strings.ReplaceAll(tc.want, "%", dir)
-			if got, err := new(othersCheck).env(venv); err != nil || got != want {
+			if got, err := new(othersCheck).env(venv, nil); err != nil || got != want {
 				t.Errorf("env: %q, %v, want %q", got, err, want)
 			}
 			if !tc.rebuild {
@@ -165,11 +177,11 @@ func TestOthersEnv(t *testing.T) {
 
 	dir := strict(t)
 	venv := testEnv(t, dir)
-	if got, err := new(othersCheck).env(dir + "/none"); err != nil || got != "" {
+	if got, err := new(othersCheck).env(dir+"/none", nil); err != nil || got != "" {
 		t.Errorf("no environment: %q, %v", got, err)
 	}
 	if who := letUserWrite(t, dir+site); who != "" {
-		if got, err := new(othersCheck).env(venv); err != nil || got != who+" "+dir+site {
+		if got, err := new(othersCheck).env(venv, nil); err != nil || got != who+" "+dir+site {
 			t.Errorf("an ACL: %q, %v", got, err)
 		}
 		must(t, os.Chmod(dir+site, 0o755))
@@ -183,7 +195,7 @@ func TestOthersEnv(t *testing.T) {
 	}
 	// By a link of root's.
 	must(t, os.Symlink("app/venv", dir+"/current"))
-	if got, err := new(othersCheck).env(dir + "/current"); err != nil || got != "12345 owns "+six {
+	if got, err := new(othersCheck).env(dir+"/current", nil); err != nil || got != "12345 owns "+six {
 		t.Errorf("by a link: %q, %v", got, err)
 	}
 }
@@ -263,7 +275,7 @@ func TestPipOthersEnv(t *testing.T) {
 	cfg := venv + "/pyvenv.cfg"
 	must(t, os.Chmod(cfg, 0o666))
 	s := &PipPackageSpec{Venv: venv, Name: "six", Version: "1.16.0", Installer: "pip"}
-	want := errNotRoots{venv, "every user can write " + cfg}
+	want := errNotRoots{venv: venv, who: "every user can write " + cfg}
 	declared := func(user string) *resource.Ctx {
 		return &resource.Ctx{Context: context.Background(), Log: func(string) {}, Declared: map[string]any{"python_venv " + venv: &PythonVenvSpec{Path: venv, User: user}}}
 	}
@@ -295,6 +307,36 @@ func TestPipOthersEnv(t *testing.T) {
 	if _, _, err := (pipImpl{}).Read(c, s); err != want {
 		t.Errorf("forgotten: read: %v", err)
 	}
+	// Its lifecycle ignores the owners, so it does not rebuild it.
+	c = declared("root")
+	c.Ignoring = map[string]map[string]any{"python_venv " + venv: {"owners": []string{"root"}}}
+	ignored := want
+	ignored.ignored = true
+	if _, _, err := (pipImpl{}).Read(c, s); err != ignored || !strings.Contains(err.Error(), "take owners out of the ignore_changes of its python_venv") {
+		t.Errorf("owners ignored: read: %v", err)
+	}
+	if err := (pipImpl{}).Delete(c, s, struct{}{}); err == nil || err.Error() != ignored.Error() {
+		t.Errorf("owners ignored: delete: %v", err)
+	}
+	// Another resource's, which can put it right before the package is installed.
+	c = declared("root")
+	c.Managed = map[string]bool{venv: true, cfg: true}
+	managed := want
+	managed.managed = true
+	if o, ok, err := (pipImpl{}).Read(c, s); err != nil || !ok || o.Version != "1.16.0" {
+		t.Errorf("managed: read %+v, %v, %v", o, ok, err)
+	}
+	if _, err := needVenv(c, s); err != managed || !strings.Contains(err.Error(), "): another resource manages that: have it let only root change it") {
+		t.Errorf("managed: needVenv: %v", err)
+	}
+	// That is not all of it.
+	must(t, os.Chmod(venv+"/bin", 0o777))
+	bin := want
+	bin.who = "every user can write " + venv + "/bin"
+	if _, err := needVenv(c, s); err != bin {
+		t.Errorf("managed, and more: needVenv: %v", err)
+	}
+	must(t, os.Chmod(venv+"/bin", 0o755))
 	// It leaves with the environment.
 	c = &resource.Ctx{Context: context.Background(), Log: func(string) {}, Leaving: map[string]bool{venv: true}}
 	if err := (pipImpl{}).Delete(c, s, struct{}{}); err != nil {
@@ -337,5 +379,97 @@ func TestRefuseOthersApps(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, p)); (err == nil) != there {
 			t.Errorf("%s: %v", p, err)
 		}
+	}
+}
+
+// Of a user, also when that is root, whose home the tools then install in.
+func TestRefuseOthersAppsOfAUser(t *testing.T) {
+	testGroups(t)
+	dir := strict(t)
+	sc := func(user string, uid int) scope {
+		return scope{User: user, Owner: account{Name: user, UID: uid, Home: dir}, Prefix: dir + "/.local", Bin: dir + "/.local/bin"}
+	}
+	root, theirs := sc("root", 0), sc("tend-walk", walkUID)
+	venv, tool := pipxVenv(root, "a"), uvToolEnv(root, "a")
+	_, tools, _ := uvDirs("root", dir)
+	for _, env := range []string{venv, tool} {
+		mkTree(t, env, "pyvenv.cfg")
+	}
+	check := func(what, pipx, uv string) {
+		t.Helper()
+		if err := refuseOthersPipx(root, "a"); errText(err) != pipx {
+			t.Errorf("%s: pipx: %v, want %q", what, err, pipx)
+		}
+		if err := refuseOthersUv(root); errText(err) != uv {
+			t.Errorf("%s: uv: %v, want %q", what, err, uv)
+		}
+		for _, err := range []error{refuseOthersPipx(theirs, "a"), refuseOthersUv(theirs)} {
+			if err != nil {
+				t.Errorf("%s: a user's: %v", what, err)
+			}
+		}
+	}
+	check("root's alone", "", "")
+	must(t, os.Chmod(venv+"/pyvenv.cfg", 0o666))
+	must(t, os.Chown(tool+"/pyvenv.cfg", walkUID, 0))
+	check("a file", errOthersApp{venv, "every user can write " + venv + "/pyvenv.cfg"}.Error(), errOthersApp{tool, "12345 owns " + tool + "/pyvenv.cfg"}.Error())
+	must(t, os.Chown(dir, walkUID, 0))
+	check("the home", errOthersApp{filepath.Dir(venv), "12345 owns " + dir}.Error(), errOthersApp{tools, "12345 owns " + dir}.Error())
+}
+
+// The links that root's tool leaves, when its environment is deleted by hand, go.
+// Of a user nothing goes, and a directory of commands that tend does not reach is
+// left to uv.
+func TestUvUnlinkGone(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	sc := scope{User: "root", Owner: account{Name: "root", Home: home}, Prefix: home + "/.local", Bin: home + "/.local/bin"}
+	env := uvToolEnv(sc, "a")
+	mkTree(t, home, ".local/bin/a>"+env+"/bin/a", ".local/bin/b>"+uvToolEnv(sc, "b")+"/bin/b", ".local/bin/f")
+	var logged []string
+	c := &resource.Ctx{Context: context.Background(), Log: func(msg string) { logged = append(logged, msg) }}
+	names := func() string {
+		t.Helper()
+		entries, err := os.ReadDir(sc.Bin)
+		must(t, err)
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return strings.Join(names, " ")
+	}
+	user := sc
+	user.User, user.Owner.UID = "tend-walk", walkUID
+	must(t, uvUnlinkGone(c, user, "a"))
+	mkTree(t, env, "bin/a")
+	must(t, uvUnlinkGone(c, sc, "a"))
+	if got := names(); got != "a b f" || logged != nil {
+		t.Errorf("a user's, and one that is there: %s, logged %q", got, logged)
+	}
+	must(t, os.RemoveAll(env))
+	must(t, uvUnlinkGone(c, sc, "a"))
+	if got := names(); got != "b f" || len(logged) != 1 || logged[0] != "remove "+sc.Bin+"/a: it leads to "+env+"/bin/a, which is gone" {
+		t.Errorf("got %s, logged %q", got, logged)
+	}
+	must(t, os.Rename(sc.Bin, dir+"/elsewhere"))
+	must(t, os.Symlink(dir+"/elsewhere", sc.Bin))
+	must(t, uvUnlinkGone(c, sc, "a"))
+	must(t, uvUnlinkGone(c, user, "a"))
+	must(t, os.Remove(sc.Bin))
+	must(t, uvUnlinkGone(c, sc, "a"))
+}
+
+// An environment of root's whose bin/python is a loop of links is one to rebuild.
+func TestVenvPythonLoop(t *testing.T) {
+	dir := strict(t)
+	venv := testEnv(t, dir)
+	must(t, os.Remove(venv+"/bin/python3"))
+	must(t, os.Symlink("python", venv+"/bin/python3"))
+	o, ok, err := venvImpl{}.Read(&resource.Ctx{Context: context.Background()}, &PythonVenvSpec{Path: venv, Python: "python3", User: "root"})
+	if err != nil || !ok || !strings.HasSuffix(o.Python, ", bin/python missing") || strings.Join(o.Owners, " ") != "root" {
+		t.Errorf("read %+v, %v, %v", o, ok, err)
+	}
+	if _, err := new(othersCheck).way(venv + "/bin/python"); err == nil || err.Error() != "open "+venv+"/bin/python: too many levels of symbolic links" {
+		t.Errorf("way: %v", err)
 	}
 }

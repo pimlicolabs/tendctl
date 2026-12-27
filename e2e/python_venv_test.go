@@ -1153,9 +1153,9 @@ func pvPlant(h *host, venv, user string) {
 	h.as(user, `echo 'import os; os.getuid() or open("/etc/tend-pwned", "w")' > "$(ls -d `+venv+`/lib/python*/site-packages)/planted.pth"`)
 }
 
-// An environment for root that another user owns, or something its Python
-// loads, is rebuilt rather than given to root, who would run what they left in
-// it. The plan says that its packages go.
+// An environment for root that another user owns, or something in it, is rebuilt
+// rather than given to root, who would run what they left in it. The plan says
+// that its packages go.
 func TestPythonVenvTakenFromAUser(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.user("tend-tester")
@@ -1229,18 +1229,16 @@ file "conf" {
 		pvPlant(h, venv, "tend-tester")
 		taken(cfg(venv, "root", ""), "update", venv, venv)
 
-		// What Python never loads is given to root, and the packages stay.
+		// Anything in it counts, since a .pth file can name any directory.
 		pvMarker(h, venv, "root")
-		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.log && chown -R tend-tester: " + venv + "/var")
-		if p := h.plan(cfg(venv, "root", "")); summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root tend-tester] -> [root]" {
-			t.Fatalf("plan %s: %+v", summary(p), p.Changes)
-		}
-		h.apply(cfg(venv, "root", ""))
-		if got := pvNotOwnedBy(h, venv, "root"); got != "" || !pvHasMarker(h, venv) {
-			t.Fatalf("not root's: %q; packages kept: %v", got, pvHasMarker(h, venv))
+		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.py && chown -R tend-tester: " + venv + "/var")
+		taken(cfg(venv, "root", ""), "update", venv+"/var", venv)
+		if pvHasMarker(h, venv) {
+			t.Fatal("not rebuilt")
 		}
 
-		// Nor is one that passes to another user than root rebuilt.
+		// One that passes to another user than root is not rebuilt.
+		pvMarker(h, venv, "root")
 		h.apply(cfg(venv, "tend-heir", ""))
 		if got := pvNotOwnedBy(h, venv, "tend-heir"); got != "" || !pvHasMarker(h, venv) {
 			t.Fatalf("not tend-heir's: %q; packages kept: %v", got, pvHasMarker(h, venv))

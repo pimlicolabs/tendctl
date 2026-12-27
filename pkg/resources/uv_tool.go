@@ -269,7 +269,7 @@ func uvToolEnv(sc scope, name string) string {
 // root can change a Python that uv may run (errOthersApp): to list the tools, uv
 // runs that of each, and to install one it tries those it downloaded.
 func refuseOthersUv(sc scope) error {
-	if sc.User != "" {
+	if sc.Owner.UID != 0 {
 		return nil
 	}
 	pythons, tools, _ := uvDirs(sc.User, sc.Owner.Home)
@@ -598,14 +598,8 @@ func (impl uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolOb
 	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return struct{}{}, err
 	}
-	// uv links no command over what is there, also a link that an environment
-	// deleted by hand left, as errOthersApp asks for.
-	if fi, err := lstatPlain(uvToolEnv(sc, s.Name)); err != nil {
+	if err := uvUnlinkGone(c, sc, s.Name); err != nil {
 		return struct{}{}, err
-	} else if fi == nil {
-		if _, err := pipxUnlink(sc, uvToolEnv(sc, s.Name)); err != nil {
-			return struct{}{}, err
-		}
 	}
 	// A failed install leaves nothing: uv removes the environment it was
 	// making.
@@ -620,6 +614,29 @@ func (impl uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolOb
 		return struct{}{}, err
 	}
 	return struct{}{}, nil
+}
+
+// uvUnlinkGone removes the links to the commands of root's tool name when its
+// environment is gone, as after errOthersApp asked to delete it: uv links no command
+// over what is there. What tend cannot reach, uv does without that, or says why not.
+func uvUnlinkGone(c *resource.Ctx, sc scope, name string) error {
+	if sc.Owner.UID != 0 {
+		return nil
+	}
+	env := uvToolEnv(sc, name)
+	if fi, err := lstatPlain(env); err != nil || fi != nil {
+		return err
+	}
+	r, err := sc.openBin()
+	if err != nil || r == nil {
+		return nil
+	}
+	defer r.Close()
+	links, err := pipxUnlinkIn(r, sc.Bin, []string{env + "/"})
+	for _, l := range links {
+		c.Logf("remove %s: it leads to %s, which is gone", filepath.Join(l.Dir, l.Name), l.Target)
+	}
+	return err
 }
 
 // uvToolConverged reports whether o is what Desired gives for s.

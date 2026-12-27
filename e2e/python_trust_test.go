@@ -58,9 +58,8 @@ func sitePackages(h *host, venv string) string {
 }
 
 // An environment of root's that someone else can change is rebuilt, whatever they
-// can change of what its Python runs, and the plan says why. What nobody but
-// root is in the group of is root's alone, and another user's environment is
-// theirs to share.
+// can change in it, and the plan says why. What nobody but root is in the group of
+// is root's alone, and another user's environment is theirs to share.
 func TestPythonVenvOthersCanChange(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pvPython(h)
@@ -82,6 +81,8 @@ func TestPythonVenvOthersCanChange(t *testing.T) {
 			{"a file of pip's", "chgrp " + group + " " + site + "/pip/__init__.py && chmod g+w " + site + "/pip/__init__.py", groupWrites(h, site+"/pip/__init__.py")},
 			{"its commands", "chgrp " + group + " " + venv + "/bin && chmod g+w " + venv + "/bin", groupWrites(h, venv+"/bin")},
 			{"for everyone", "chmod o+w " + venv + "/pyvenv.cfg", "every user can write " + venv + "/pyvenv.cfg"},
+			{"pip's configuration", "touch " + venv + "/pip.conf && chgrp " + group + " " + venv + "/pip.conf && chmod g+w " + venv + "/pip.conf", groupWrites(h, venv+"/pip.conf")},
+			{"the code of pip install -e git+https", "mkdir -p " + venv + "/src/app && chmod 777 " + venv + "/src/app", "every user can write " + venv + "/src/app"},
 			{"an ACL", acl + site + "/pip/__init__.py", whoACL + site + "/pip/__init__.py"},
 			{"its interpreter", "ln -sfn " + theirs + " " + venv + "/bin/python", "tend-tester owns " + h.home("tend-tester") + ", where its Python is"},
 		} {
@@ -99,9 +100,16 @@ func TestPythonVenvOthersCanChange(t *testing.T) {
 			notPwned(h, w.what)
 		}
 
-		// Nothing that Python loads, and what only root can write.
+		// A loop of root's links leads to nobody's Python.
+		h.sh("ln -sfn python3 " + venv + "/bin/python && ln -sfn python " + venv + "/bin/python3")
+		if p := h.plan(g); summary(p) != "python_venv.app:update" || !strings.Contains(pvDiff(p.Changes[0].Diff), "bin/python missing") {
+			t.Errorf("a loop of links: plan %s: %+v", summary(p), p.Changes)
+		}
+		h.apply(g)
+
+		// uv's lock, and what only root can write.
 		pvMarker(h, venv, "root")
-		h.sh("mkdir -m 777 " + venv + "/var")
+		h.sh("touch " + venv + "/.lock && chmod 666 " + venv + "/.lock")
 		if !h.mac { // which does not tell who is in a group
 			h.fixture("groupadd tend-nobody", "groupdel tend-nobody")
 			h.sh("chgrp -R tend-nobody " + venv + " && chmod -R g+w " + venv)
@@ -144,6 +152,16 @@ python_venv "app" {
 		othersPython(h, "to come there", g(theirs+".99", "root"), "root does not run "+theirs+".99, as not only root can change it (tend-tester owns "+home+")"+remedy)
 		h.sh("ln -s " + theirs + " " + dir + "/python3")
 		othersPython(h, "by a link", g(dir+"/python3", "root"), "root does not run "+dir+"/python3, as not only root can change it (tend-tester owns "+home+")"+remedy)
+		// Root's link in a directory for everyone stays root's, by the sticky bit,
+		// which an ACL of macOS overrides.
+		h.sh("mkdir -m 1777 " + dir + "/all && ln -s /usr/bin " + dir + "/all/bin")
+		if p := h.plan(g(dir+"/all/bin/python3", "root")); summary(p) != "python_venv.app:create" {
+			t.Errorf("in a sticky directory: plan %s", summary(p))
+		}
+		if h.mac {
+			h.sh("chmod +a 'tend-tester allow delete_child' " + dir + "/all")
+			othersPython(h, "in a sticky directory with an ACL", g(dir+"/all/bin/python3", "root"), "(every user can write "+dir+"/all)"+remedy)
+		}
 		// The Python of an environment that they can change.
 		h.sh("/usr/bin/python3 -m venv --without-pip " + dir + "/tools")
 		site := sitePackages(h, dir+"/tools")
@@ -257,6 +275,47 @@ pip_package "six" {
 		}
 		notPwned(h, "rebuilt again")
 
+		// A program in it that the config gives to tend-tester: root runs nothing
+		// then, which is an error only once it has to. Given back to root, it is.
+		six116 := func(owner, version string) *graph.Graph {
+			return h.graph(app + `
+file "run" {
+  path    = "${python_venv.app.path}/bin/tend-run"
+  owner   = "` + owner + `"
+  mode    = "0755"
+  content = "#!/bin/sh\n"
+}
+pip_package "six" {
+  venv       = python_venv.app.path
+  name       = "six"
+  version    = "` + version + `"
+  depends_on = [file.pip, file.run]
+}`)
+		}
+		h.apply(six116("root", "1.16.0"))
+		h.apply(six116("tend-tester", "1.16.0"))
+		h.as("tend-tester", "echo "+quote(code)+" > "+venv+"/bin/tend-run")
+		if _, err := tryApply(h, six116("tend-tester", "1.17.0")); err == nil || !strings.Contains(err.Error(), "(tend-tester owns "+venv+"/bin/tend-run): another resource manages that") {
+			t.Errorf("a program of tend-tester's: %v", err)
+		}
+		h.apply(six116("root", "1.17.0"))
+		if got := pipInstalled(h, venv, "six"); got != "1.17.0" {
+			t.Errorf("given back to root: six %q", got)
+		}
+
+		// Nothing rebuilds it when its lifecycle ignores the owners.
+		ignoring := h.graph(strings.Replace(app, "python_venv \"app\" {", "python_venv \"app\" {\n  lifecycle {\n    ignore_changes = [\"owners\"]\n  }", 1) + `
+pip_package "six" {
+  venv       = python_venv.app.path
+  name       = "six"
+  depends_on = [file.pip]
+}`)
+		h.apply(ignoring)
+		plant()
+		othersPython(h, "owners ignored", ignoring, "): take owners out of the ignore_changes of its python_venv")
+		h.apply(both)
+		notPwned(h, "owners no longer ignored")
+
 		// The package leaves the config in the apply that rebuilds, then both do.
 		plant()
 		if got := summary(h.apply(alone)); got != "python_venv.app:update pip_package.six:delete" {
@@ -328,6 +387,18 @@ func TestPipxPackageOthersCanChange(t *testing.T) {
 
 		othersPython(h, "python", pipxCow(h, `python = "`+theirs+`"`), "root does not run "+theirs+", as not only root can change it (tend-tester owns /home/tend-tester): set python to one that only root can change, or user to the user it is for")
 
+		// Nor of root's own application, in root's home, which runs their Python.
+		h.fixture("true", "rm -rf /root/.local/pipx /root/.local/share/pipx")
+		own := pipxCow(h, `user = "root"`)
+		h.apply(own)
+		mine := strings.TrimSpace(h.sh("ls -d /root/.local/pipx/venvs/pycowsay /root/.local/share/pipx/venvs/pycowsay 2>/dev/null || true"))
+		h.sh("ln -sfn " + theirs + " " + mine + "/bin/python")
+		othersPython(h, "root's own", own, "root runs no Python in "+mine+", as not only root can change it (tend-tester owns /home/tend-tester, where its Python is)")
+		h.sh("rm -rf " + mine)
+		h.apply(own)
+		h.apply(cow)
+		notPwned(h, "root's own")
+
 		// It can still be removed: root runs nothing for that.
 		plant(venv)
 		if got := summary(h.apply(h.graph(""))); got != "pipx_package.cow:delete" {
@@ -344,7 +415,7 @@ func TestPipxPackageOthersCanChange(t *testing.T) {
 func TestUvToolOthersCanChange(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvToolPrepare(h)
-		theirPython(h)
+		theirs := theirPython(h)
 		h.apply(uvGraph(h, uvToolUv, ""))
 		const env = "/opt/uv/tools/pycowsay"
 		// Python 3.11 is on none of the hosts: uv downloads it into
@@ -397,6 +468,47 @@ uv_tool "other" {
 		h.sh("chmod 777 /opt/uv")
 		refused("the home of uv", cow, "/opt/uv/tools", "every user can write /opt/uv")
 		h.sh("chmod 755 /opt/uv")
+
+		// Nor of root's own tool, in root's home, which runs their Python.
+		h.fixture("true", "rm -rf /root/.local/share/uv")
+		own := uvGraph(h, uvToolUv, `
+uv_tool "cowsay" {
+  name       = "pycowsay"
+  depends_on = [symlink.uv]
+}
+uv_tool "own" {
+  name       = "pycowsay"
+  user       = "root"
+  depends_on = [symlink.uv]
+}`)
+		h.apply(own)
+		const mine = "/root/.local/share/uv/tools/pycowsay"
+		h.sh("ln -sfn " + theirs + " " + mine + "/bin/python")
+		refused("root's own", own, mine, "tend-tester owns /home/tend-tester, where its Python is")
+		h.sh("rm -rf " + mine)
+		h.apply(own)
+		h.apply(cow)
+		notPwned(h, "root's own")
+
+		// Of a user, whose directory of commands is on another disk.
+		h.fixture("mkdir -p /srv/tend-bin /home/tend-tester/.local && chown tend-tester: /srv/tend-bin /home/tend-tester/.local", "rm -rf /srv/tend-bin")
+		h.as("tend-tester", "ln -s /srv/tend-bin ~/.local/bin")
+		h.apply(uvGraph(h, uvToolUv, `
+uv_tool "cowsay" {
+  name       = "pycowsay"
+  python     = "3.11"
+  depends_on = [symlink.uv]
+}
+uv_tool "theirs" {
+  name       = "pycowsay"
+  user       = "tend-tester"
+  depends_on = [symlink.uv]
+}`))
+		if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+			t.Errorf("of a user: %q", got)
+		}
+		h.as("tend-tester", "rm ~/.local/bin && cp -a /srv/tend-bin ~/.local/bin") // for the removal
+		h.apply(cow)
 
 		// It can still be removed: root runs nothing for that.
 		plant()

@@ -107,17 +107,40 @@ type pipVenv struct {
 var errNoOwner = errors.New("which no user has")
 
 // errNotRoots is the error of a venv of root's that not only root can change.
-type errNotRoots struct{ venv, who string }
+type errNotRoots struct {
+	venv, who string
+	// managed says that others can change only what resources of the config
+	// manage in it, which a rebuild keeps, and ignored that a python_venv for
+	// root leaves it as it is, since its lifecycle ignores the owners.
+	managed, ignored bool
+}
 
 func (e errNotRoots) Error() string {
-	return noPython(e.venv, e.who) + "build it anew, with a python_venv for root or after deleting it, as a new mode or owner would keep what others put there; or give it to the user it is for, with user on its python_venv or with chown -R"
+	const kept = "as a new mode or owner would keep what others put there"
+	switch {
+	case e.managed:
+		return noPython(e.venv, e.who) + "another resource manages that: have it let only root change it, and name it in depends_on here"
+	case e.ignored:
+		return noPython(e.venv, e.who) + "take owners out of the ignore_changes of its python_venv, which then builds it anew, " + kept
+	}
+	return noPython(e.venv, e.who) + "build it anew, with a python_venv for root or after deleting it, " + kept + "; or give it to the user it is for, with user on its python_venv or with chown -R"
+}
+
+// notRoots is errNotRoots for venv, of which who can change something.
+func notRoots(c *resource.Ctx, venv, who string) error {
+	others, err := new(othersCheck).env(venv, c.Managed)
+	if err != nil {
+		return err
+	}
+	s := itsVenv(c, venv)
+	return errNotRoots{venv, who, others == "", s != nil && s.User == "root" && ignoresOwners(c, venv)}
 }
 
 // venvAt finds s's virtual environment. found is false when it has no
 // pyvenv.cfg: not a venv, or not one yet. The owner of its directory must
 // be a user, as whom its Python runs. A venv of root's whose Python someone else
 // can change is found with errNotRoots.
-func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
+func venvAt(c *resource.Ctx, s *PipPackageSpec) (v pipVenv, found bool, err error) {
 	r, err := openRoot(s.Venv)
 	if isGone(err) {
 		return pipVenv{}, false, nil
@@ -137,12 +160,12 @@ func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
 	}
 	uid := statOf(fi).Uid
 	if uid == 0 {
-		who, err := new(othersCheck).env(s.Venv)
+		who, err := new(othersCheck).env(s.Venv, nil)
 		if err != nil {
 			return pipVenv{}, false, err
 		}
 		if who != "" {
-			return pipVenv{}, true, errNotRoots{s.Venv, who}
+			return pipVenv{}, true, notRoots(c, s.Venv, who)
 		}
 	}
 	owner := userName(uid)
@@ -189,7 +212,7 @@ func (v pipVenv) pythonProblem(c *resource.Ctx) (string, error) {
 // needVenv is venvAt for what installs: no venv, a Python that cannot run
 // its packages and a missing uv are errors.
 func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
-	v, found, err := venvAt(s)
+	v, found, err := venvAt(c, s)
 	if err != nil {
 		return pipVenv{}, err
 	}
@@ -370,15 +393,15 @@ func (st pipState) observed(s *PipPackageSpec) pipObserved {
 }
 
 func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, error) {
-	v, found, err := venvAt(s)
-	if _, ok := errors.AsType[errNotRoots](err); ok {
+	v, found, err := venvAt(c, s)
+	if others, ok := errors.AsType[errNotRoots](err); ok {
 		switch made, terr := madeAnew(c, s.Venv); {
 		case terr != nil:
 			return pipObserved{}, false, terr
 		case made:
 			return pipObserved{}, false, nil // the same apply rebuilds it first, empty
-		case givenAway(c, s.Venv):
-			return s.readFiles()
+		case others.managed || givenAway(c, s.Venv):
+			return s.readFiles() // the same apply may put it right first
 		}
 	}
 	if err != nil || !found {
@@ -430,10 +453,17 @@ func givenAway(c *resource.Ctx, venv string) bool {
 	return s != nil && s.User != "root"
 }
 
+// ignoresOwners reports whether the python_venv of venv leaves it as it is when
+// others can change it, since its lifecycle ignores the owners.
+func ignoresOwners(c *resource.Ctx, venv string) bool {
+	_, ok := c.Ignoring["python_venv "+venv]["owners"]
+	return ok
+}
+
 // madeAnew reports whether a python_venv in the config rebuilds venv for root
 // because others can change it, which the same apply then does first.
 func madeAnew(c *resource.Ctx, venv string) (bool, error) {
-	if s := itsVenv(c, venv); s == nil || s.User != "root" {
+	if s := itsVenv(c, venv); s == nil || s.User != "root" || ignoresOwners(c, venv) {
 		return false, nil
 	}
 	taken, err := takenPython(c, venv, account{Name: "root"})
@@ -737,7 +767,7 @@ func parseRequiredBy(out string) (by []string, known bool) {
 }
 
 func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
-	v, found, err := venvAt(s)
+	v, found, err := venvAt(c, s)
 	if errors.Is(err, errNoOwner) {
 		// Nobody is left to run the installer as.
 		c.Logf("keeping %s: %v", s.Name, err)

@@ -26,7 +26,7 @@ type PipxPackageSpec struct {
 	User        string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in pipx's home, under ~/.local or on a Mac ~/Library/Application Support/pipx, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user: in /opt/pipx, with its commands in /usr/local/bin. When root owns the environment, let only root change anything in it: tend runs its Python as root."`
 	Version     string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip writes it, such as \"24.4.2\"; as with ==, \"24.4\" is also 24.4.0. Omit it to accept any version: pipx upgrade is not drift, and a reinstall keeps the version installed."`
 	Source      string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: a URL with a host, such as \"git+https://github.com/psf/black@24.4.2\", or the absolute path of a wheel, sdist or project directory. A changed source reinstalls; set version too when the file at a path can change. Omit it to install from the index; a reinstall keeps the source pipx recorded."`
-	Python      string   `hcl:"python,optional" json:"python,omitempty" doc:"Python to run it on: a command in PATH, such as \"python3.12\", or an absolute path. For every user it must be one that only root can change. Omit it for pipx's default, the Python pipx itself runs on. On a Mac that is Homebrew's, and for any user but the one who installed Homebrew pipx injects nothing on it: set python to one of the user's own, such as a uv_python's, to use inject. A reinstall keeps the Python it runs on."`
+	Python      string   `hcl:"python,optional" json:"python,omitempty" doc:"Python to run it on: a command in PATH, such as \"python3.12\", or an absolute path. For every user, and for root, it must be one that only root can change. Omit it for pipx's default, the Python pipx itself runs on. On a Mac that is Homebrew's, and for any user but the one who installed Homebrew pipx injects nothing on it: set python to one of the user's own, such as a uv_python's, to use inject. A reinstall keeps the Python it runs on."`
 	IncludeDeps bool     `hcl:"include_deps,optional" json:"include_deps,omitempty" doc:"Also link the commands of its dependencies, as \"ansible\" needs: its commands come from ansible-core."`
 	Inject      []string `hcl:"inject,optional" json:"inject,omitempty" doc:"Packages injected into its environment besides it, such as plugins, by name: exactly these; one it already depends on counts as injected. Their commands are not linked. Default none."`
 }
@@ -526,7 +526,7 @@ func foreignOwner(sc scope, path string) string {
 // is root's, and not only root can change it: in its environment, or in the one
 // with the pip that pipx gives them all (errOthersApp).
 func refuseOthersPipx(sc scope, name string) error {
-	if sc.User != "" {
+	if sc.Owner.UID != 0 {
 		return nil
 	}
 	venv := pipxVenv(sc, name)
