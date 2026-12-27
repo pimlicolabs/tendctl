@@ -301,6 +301,49 @@ sed -i 's/^Version: .*/Version: 0.9/' `+old+"/p/DEBIAN/control; dpkg-deb -b "+ol
 	})
 }
 
+// TestAptPackageAdoptedDuringInstall adopts a package while an apt-get that has
+// read the marks has yet to run dpkg, as while it downloads. It writes the marks
+// it read, so tend waits for it.
+func TestAptPackageAdoptedDuringInstall(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		h.sh(aptWait + "w apt-get install -y -q tend-test-needy")
+		if got := aptAuto(h); got != "tend-test" {
+			t.Fatalf("installed automatically: %q", got)
+		}
+		g := h.graph(`
+apt_package "base" {
+  name = "tend-test"
+}`)
+		p := h.plan(g)
+		const release = "touch /tmp/tend-test-apt.release"
+		h.fixture(`rm -f /tmp/tend-test-apt.*
+nohup apt-get install -y -q tend-test-mta-a -o DPkg::Lock::Timeout=600 -o DPkg::Pre-Invoke::='touch /tmp/tend-test-apt.started
+for i in $(seq 1200); do test ! -e /tmp/tend-test-apt.release || exit 0; sleep 0.1; done' >/tmp/tend-test-apt.log 2>&1 &
+for i in $(seq 6000); do test -e /tmp/tend-test-apt.started && exit; sleep 0.1; done; cat /tmp/tend-test-apt.log; exit 1`,
+			release+"; "+aptWait+"w dpkg --configure --pending; rm -f /tmp/tend-test-apt.*")
+		var logs []string
+		if _, err := h.target.Apply(context.Background(), g, p, func(e engine.Event) {
+			if e.Kind == "log" {
+				logs = append(logs, e.Message)
+				if strings.HasPrefix(e.Message, "waiting: ") {
+					h.root(release).Run()
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.sh(release + `
+for i in $(seq 600); do dpkg-query -W -f='${db:Status-Abbrev}' tend-test-mta-a 2>/dev/null | grep -q ii && exit; sleep 0.1; done; cat /tmp/tend-test-apt.log; exit 1`)
+		if got := aptAuto(h); got != "" {
+			t.Errorf("installed automatically: %s; logs %q", got, logs)
+		}
+		if len(logs) == 0 || !strings.HasPrefix(logs[0], "waiting: dpkg's frontend lock is held by apt-get (pid ") {
+			t.Errorf("logs %q", logs)
+		}
+	})
+}
+
 func TestAptPackageHoldVersion(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		const dir = "/var/tmp/tend-test-hold"

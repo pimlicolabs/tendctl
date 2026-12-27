@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -407,7 +408,7 @@ Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 // fakeApt puts dpkg-query, apt-cache, apt-get and apt-mark first on PATH.
 // Each logs "<tool> <args>" to the returned log. dpkg-query prints the file
 // dpkg-query.out of dir, exiting 1 when it is empty; apt-cache prints
-// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out
+// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out,
 // apt-mark showmanual manual.out and apt-mark showauto auto.out.
 // apt-get install and remove fail while dir has a file "fail", and make
 // after.out, if there, what dpkg-query prints.
@@ -433,7 +434,15 @@ func fakeApt(t *testing.T) (dir, log string) {
 		}
 	}
 	onPath(t, dir)
+	ownDpkgLock(t, dir)
 	return dir, log
+}
+
+// ownDpkgLock makes dpkg's frontend lock a file in dir for one test.
+func ownDpkgLock(t *testing.T, dir string) {
+	old := dpkgLock
+	dpkgLock = filepath.Join(dir, "lock-frontend")
+	t.Cleanup(func() { dpkgLock = old })
 }
 
 // TestAptPackageCommands runs Create, Update and Delete against fakeApt and
@@ -725,6 +734,60 @@ func TestAptPackageCommands(t *testing.T) {
 			log: "keeping tend-test: tend-test-needy is on hold and needs it",
 		})
 	})
+}
+
+// TestAptPackageAdoptedWaits marks a package while another process, such as an
+// apt-get that would undo it, holds dpkg's lock: tend waits for it, and holds the
+// lock itself while apt-mark runs.
+func TestAptPackageAdoptedWaits(t *testing.T) {
+	shortBusyInterval(t, 10*time.Millisecond)
+	dir, log := fakeApt(t)
+	writeFiles(t, dir, map[string]string{"dpkg-query.out": "hello\t" + runtime.GOARCH + "\tii \t1.0\n", "auto.out": "hello\n"})
+	pid, release := holdLock(t, dpkgLock, false)
+	held := "dpkg's frontend lock is held by " + processName(pid)
+	create := func(c *resource.Ctx) error {
+		_, err := aptImpl{}.Create(c, &AptPackageSpec{Name: "hello"}, &aptObserved{})
+		return err
+	}
+	show := "apt-mark -o APT::Cmd::Pattern-Only=true showauto hello"
+
+	// Stopped while it waits, it changes nothing and says what it waited for.
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs []string
+	c := &resource.Ctx{Context: ctx, Log: func(m string) {
+		logs = append(logs, m)
+		cancel()
+	}}
+	if err := create(c); err == nil || err.Error() != held {
+		t.Fatalf("err %v, want %q", err, held)
+	}
+	if got := readLines(t, log); !slices.Contains(got, show) || slices.ContainsFunc(got, func(l string) bool { return strings.Contains(l, " manual ") }) {
+		t.Fatalf("runs %q", got)
+	}
+
+	// The lock goes once tend has said it waits for it.
+	logs = nil
+	c = &resource.Ctx{Context: context.Background(), Log: func(m string) {
+		logs = append(logs, m)
+		release()
+	}}
+	if err := create(c); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"waiting: " + held, "apt-mark manual hello:" + runtime.GOARCH}; !reflect.DeepEqual(logs, want) {
+		t.Fatalf("logs %q, want %q", logs, want)
+	}
+
+	if err := dpkgLocked(c, func() error {
+		other := exec.Command(os.Args[0], "-test.run=^TestFcntlLockHelper$")
+		other.Env = append(os.Environ(), "TEND_TEST_FCNTL_LOCK="+dpkgLock)
+		if out, err := other.Output(); err == nil {
+			t.Errorf("another process gets the lock: %s", out)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAptPackageSetting(t *testing.T) {

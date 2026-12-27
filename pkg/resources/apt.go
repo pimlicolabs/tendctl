@@ -3,11 +3,14 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -518,7 +521,42 @@ func aptKeep(c *resource.Ctx, names ...string) error {
 	if len(auto) == 0 {
 		return nil
 	}
-	return aptMark(c, "manual", aptTargets(auto)...)
+	return dpkgLocked(c, func() error { return aptMark(c, "manual", aptTargets(auto)...) })
+}
+
+// dpkgLock is dpkg's frontend lock, an fcntl write lock: apt-get has it from
+// before it reads what is on the host until it is done. A var so tests can point
+// it elsewhere.
+var dpkgLock = "/var/lib/dpkg/lock-frontend"
+
+// dpkgLocked runs fn while it holds dpkg's frontend lock, for which it waits
+// through retryBusy. apt-mark manual takes no lock itself, and an apt-get that is
+// running, such as one that still downloads, later writes the marks that it read
+// at its start over the new one. fn runs nothing that takes the lock itself, as
+// apt-get and apt-mark hold do.
+func dpkgLocked(c *resource.Ctx, fn func() error) error {
+	lock, err := os.OpenFile(dpkgLock, os.O_RDWR|os.O_CREATE, 0o640)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	held := ""
+	if _, err := retryBusy(c, aptLockWait, func(time.Duration) (string, error) {
+		held = ""
+		err := syscall.FcntlFlock(lock.Fd(), syscall.F_SETLK, &syscall.Flock_t{Type: syscall.F_WRLCK, Whence: io.SeekStart})
+		switch {
+		case errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES):
+			pid, _, _ := fcntlWriter(dpkgLock)
+			held = "dpkg's frontend lock is held by " + processName(pid)
+			return "", errors.New(held)
+		case err != nil:
+			return "", fmt.Errorf("lock %s: %w", dpkgLock, err)
+		}
+		return "", nil
+	}, func(string) string { return held }); err != nil {
+		return err
+	}
+	return fn()
 }
 
 // aptKeepOff removes every architecture of the package on the host, or the

@@ -82,6 +82,7 @@ for a; do n=${a%%:*}; case $v in hold) touch held/$n;; unhold) rm -f held/$n;; m
 		}
 	}
 	onPath(t, dir)
+	ownDpkgLock(t, dir)
 	return dir, log
 }
 
