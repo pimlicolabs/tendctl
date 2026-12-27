@@ -885,6 +885,17 @@ func TestGitRepoPinnedCommits(t *testing.T) {
 	step("tag", "v1", h.r.one)
 }
 
+// TestGitRepoPinnedCommitOfTag: all that a new clone has came from the remote,
+// also a pinned commit that only a tag held, once that tag has moved.
+func TestGitRepoPinnedCommitOfTag(t *testing.T) {
+	h := newGitCheckoutHost(t)
+	h.r.git("tag", "nightly", h.r.hidden)
+	h.apply("git_repo.app:create", h.repo("commit", h.r.hidden))
+	h.r.git("tag", "-f", "nightly", h.r.one)
+	h.apply("git_repo.app:update", h.repo("tag", "nightly"))
+	h.at(h.r.one)
+}
+
 // TestGitRepoInPlaceOfDirectory: the checkout in a directory that leaves the
 // config goes with that, before the clone: the plan does not ask git about it.
 func TestGitRepoInPlaceOfDirectory(t *testing.T) {

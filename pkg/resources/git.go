@@ -520,7 +520,11 @@ func cloneInto(c *resource.Ctx, s *GitRepoSpec) error {
 	if _, err := gitAs(c, s.User, "clone", "--no-checkout", s.URL, s.Path); err != nil {
 		return err
 	}
-	if err := checkOut(c, s, "origin"); err != nil {
+	err := checkOut(c, s, "origin")
+	if err == nil && s.Commit != "" {
+		err = keepPinned(c, s) // all that a new clone has came from the remote
+	}
+	if err != nil {
 		// The next plan must not adopt half a checkout.
 		return errors.Join(err, clearDir(s.Path))
 	}

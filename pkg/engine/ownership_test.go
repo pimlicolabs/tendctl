@@ -716,8 +716,8 @@ func (k kvRecorded) Update(c *resource.Ctx, s *kvSpec, o kvObserved, d kvData) e
 }
 
 // An update and its preview are told what was applied last and what that left,
-// not what was done by hand since. A create, also of a replaced resource, is
-// told nothing.
+// not what was done by hand since. A create, also of a replaced resource and of
+// one that was deleted by hand, is told nothing.
 func TestUpdateKnowsWhatWasRecordedLast(t *testing.T) {
 	f := newFixture(t)
 	var recorded []string
@@ -732,5 +732,7 @@ func TestUpdateKnowsWhatWasRecordedLast(t *testing.T) {
 	step("k1", "v1", "preview nothing <nil>", "create nothing <nil>")
 	f.host["k1"] = "by hand"
 	step("k1", "v2", "preview v1 v1", "update v1 v1")
+	step("k2", "v3", "preview nothing <nil>", "create nothing <nil>")
+	delete(f.host, "k2")
 	step("k2", "v3", "preview nothing <nil>", "create nothing <nil>")
 }

@@ -737,7 +737,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 
 		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
 			c.Ignored, c.Cleared = it.settled, deletes && !keeps
-			if it.continues() {
+			if ch.Action == Update && !it.recreate {
 				c.Applied, _ = it.typ.Decode(it.rec.Spec)
 				c.Recorded = it.rec.Observed
 			}
