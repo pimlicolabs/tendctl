@@ -910,39 +910,59 @@ func TestPnpmPackagePlanLeavesPnpmHome(t *testing.T) {
 	})
 }
 
-// pnpmRegistry serves the package tend-pnpm-dir, whose commands are the files
-// of its directory cmds (directories.bin), to tend-tester, as a registry on this
-// host: 1.0.0, which is the latest, 2.0.0, and 3.0.0 without the command b.
-// They print their version.
+// pnpmRegistry serves three packages to tend-tester, as a registry on this
+// host, each in 1.0.0, which is the latest, 2.0.0, and 3.0.0 without its command
+// -b. The commands print the version, and are
+//   - the files of a directory (directories.bin) of tend-pnpm-dir:
+//     tend-pnpm-dir-a and -b;
+//   - in bin of tend-pnpm-bin: tend-pnpm-bin-a, -b, and tend-pnpm-two, which
+//     pnpm gives to the next package when that is there too, for its name;
+//   - in bin of tend-pnpm-two: tend-pnpm-two-a, -b, and tend-pnpm-two.
 func pnpmRegistry(h *host) {
 	h.t.Helper()
 	const dir = "/var/tmp/tend-pnpm-registry"
 	const server = `const fs = require("fs"), http = require("http"), crypto = require("crypto");
 const url = "http://127.0.0.1:47873/", old = "2020-01-01T00:00:00.000Z";
-const doc = {name: "tend-pnpm-dir", modified: old, time: {created: old, modified: old}, "dist-tags": {latest: "1.0.0"}, versions: {}};
-for (const v of ["1.0.0", "2.0.0", "3.0.0"]) {
-  const tgz = fs.readFileSync(v + ".tgz");
-  doc.time[v] = old;
-  doc.versions[v] = Object.assign(JSON.parse(fs.readFileSync(v + "/package/package.json")), {dist: {tarball: url + v + ".tgz",
-    shasum: crypto.createHash("sha1").update(tgz).digest("hex"), integrity: "sha512-" + crypto.createHash("sha512").update(tgz).digest("base64")}});
+const docs = {};
+for (const name of ["tend-pnpm-dir", "tend-pnpm-bin", "tend-pnpm-two"]) {
+  const doc = docs["/" + name] = {name, modified: old, time: {created: old, modified: old}, "dist-tags": {latest: "1.0.0"}, versions: {}};
+  for (const v of ["1.0.0", "2.0.0", "3.0.0"]) {
+    const at = name + "-" + v, tgz = fs.readFileSync(at + ".tgz");
+    doc.time[v] = old;
+    doc.versions[v] = Object.assign(JSON.parse(fs.readFileSync(at + "/package/package.json")), {dist: {tarball: url + at + ".tgz",
+      shasum: crypto.createHash("sha1").update(tgz).digest("hex"), integrity: "sha512-" + crypto.createHash("sha512").update(tgz).digest("base64")}});
+  }
 }
 http.createServer((req, res) => {
-  if (/^\/\d\.0\.0\.tgz$/.test(req.url)) { res.end(fs.readFileSync("." + req.url)); return; }
-  if (req.url === "/tend-pnpm-dir") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(doc)); return; }
+  if (/^\/tend-pnpm-[a-z]+-\d\.0\.0\.tgz$/.test(req.url)) { res.end(fs.readFileSync("." + req.url)); return; }
+  if (docs[req.url]) { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(docs[req.url])); return; }
   res.statusCode = 404; res.end("{}");
 }).listen(47873, "127.0.0.1", () => fs.writeFileSync("ready", ""));
 `
 	pack := "cd " + dir
-	for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
-		cmds := dir + "/" + v + "/package/cmds"
-		pack += " && mkdir -p " + cmds + ` && printf '{"name":"tend-pnpm-dir","version":"` + v + `","directories":{"bin":"./cmds"}}' > ` + v + "/package/package.json"
-		for _, f := range []string{"tend-pnpm-dir-a", "tend-pnpm-dir-b", ".tend-pnpm-dir-c"} {
-			if v == "3.0.0" && f == "tend-pnpm-dir-b" {
-				continue
+	for _, name := range []string{"tend-pnpm-dir", "tend-pnpm-bin", "tend-pnpm-two"} {
+		for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
+			at := name + "-" + v
+			cmds, bins := at+"/package/cmds", []string{`"` + name + `-a":"cmds/` + name + `-a"`}
+			if name != "tend-pnpm-dir" {
+				bins = append(bins, `"tend-pnpm-two":"cmds/`+name+`-a"`)
 			}
-			pack += ` && printf '#!/bin/sh\necho ` + v + `\n' > ` + cmds + "/" + f
+			if v != "3.0.0" {
+				bins = append(bins, `"`+name+`-b":"cmds/`+name+`-b"`)
+			}
+			has := `"bin":{` + strings.Join(bins, ",") + "}"
+			if name == "tend-pnpm-dir" {
+				has = `"directories":{"bin":"./cmds"}`
+			}
+			pack += " && mkdir -p " + cmds + ` && printf '{"name":"` + name + `","version":"` + v + `",` + has + `}' > ` + at + "/package/package.json"
+			for _, f := range []string{name + "-a", name + "-b", "." + name + "-c"} {
+				if v == "3.0.0" && f == name+"-b" {
+					continue
+				}
+				pack += ` && printf '#!/bin/sh\necho ` + v + `\n' > ` + cmds + "/" + f
+			}
+			pack += " && chmod -R 755 " + cmds + " && tar -czf " + at + ".tgz -C " + at + " package"
 		}
-		pack += " && chmod -R 755 " + cmds + " && tar -czf " + v + ".tgz -C " + v + " package"
 	}
 	h.fixture("mkdir "+dir+" && chown tend-tester "+dir, "kill $(cat "+dir+"/pid); rm -rf "+dir)
 	h.as("tend-tester", pack+" && printf '%s' "+quote(server)+" > server.js"+
@@ -951,20 +971,25 @@ http.createServer((req, res) => {
 	h.as("tend-tester", "echo 'registry=http://127.0.0.1:47873/' > .npmrc")
 }
 
-// pnpmDir is a pnpm_package of tend-pnpm-dir for tend-tester, at version unless it
-// is empty, with lifecycle.
-func pnpmDir(h *host, version, lifecycle string) *graph.Graph {
-	h.t.Helper()
+// pnpmLocal is a pnpm_package of pnpmRegistry's package tend-pnpm-<name> for
+// tend-tester, at version unless it is empty, with lifecycle.
+func pnpmLocal(name, version, lifecycle string) string {
 	if version != "" {
 		version = `version = "` + version + `"`
 	}
-	return h.graph(`
-pnpm_package "dir" {
+	return `
+pnpm_package "` + name + `" {
   user = "tend-tester"
-  name = "tend-pnpm-dir"
+  name = "tend-pnpm-` + name + `"
   ` + version + `
   ` + lifecycle + `
-}`)
+}`
+}
+
+// pnpmDir is pnpmLocal of tend-pnpm-dir.
+func pnpmDir(h *host, version, lifecycle string) *graph.Graph {
+	h.t.Helper()
+	return h.graph(pnpmLocal("dir", version, lifecycle))
 }
 
 // TestPnpmPackageDirectoriesBin: a command of a package that declares them
@@ -1013,58 +1038,176 @@ func TestPnpmPackageDirectoriesBin(t *testing.T) {
 	})
 }
 
-// TestPnpmPackageOwnPrograms: a program or link of the user's own at the name
-// of a command stays at a removal where pnpm itself leaves it, also a script
-// that runs the package's file.
+// pnpmOwn has the commands -a and -b of pnpmRegistry's package tend-pnpm-<name>
+// for tend-tester, the second with a program or a link of the user's own at its
+// name.
+type pnpmOwn struct {
+	h          *host
+	name, a, b string
+}
+
+func newPnpmOwn(h *host, name string) pnpmOwn {
+	h.t.Helper()
+	at := pnpmBinDir(h, "tend-tester") + "/tend-pnpm-" + name
+	return pnpmOwn{h, name, at + "-a", at + "-b"}
+}
+
+// cfg is the package at version, with problems ignored or not.
+func (o pnpmOwn) cfg(version string, ignore bool) *graph.Graph {
+	o.h.t.Helper()
+	lifecycle := ""
+	if ignore {
+		lifecycle = "lifecycle {\n    ignore_changes = [\"problems\"]\n  }"
+	}
+	return o.h.graph(pnpmLocal(o.name, version, lifecycle))
+}
+
+// kept is where what is at b waits.
+func (o pnpmOwn) kept() string {
+	return path.Dir(o.b) + "/.tend-kept-" + path.Base(o.b)
+}
+
+// look shows what is at b, and which programs wait.
+func (o pnpmOwn) look() string {
+	o.h.t.Helper()
+	return o.h.sh("ls -li " + o.b + " 2>&1; cat " + o.b + " 2>/dev/null; ls -A " + path.Dir(o.b) + " | grep tend-kept || true")
+}
+
+// put installs 1.0.0 and has own make the user's in the place of b, from the
+// package's directory pkg. It returns what look shows.
+func (o pnpmOwn) put(own func(b, pkg string) string) string {
+	o.h.t.Helper()
+	o.h.apply(o.cfg("1.0.0", false))
+	o.h.as("tend-tester", "rm "+o.b+" && "+own(o.b, pnpmGlobals(o.h, "tend-tester")["tend-pnpm-"+o.name].Path))
+	return o.look()
+}
+
+func pnpmOwnScript(b, _ string) string {
+	return `printf '#!/bin/sh\necho mine\n' > ` + b + " && chmod 700 " + b
+}
+
+// pnpmOwnWrapper runs the package's own file.
+func pnpmOwnWrapper(b, pkg string) string {
+	return `printf '#!/bin/sh\nexec %s --mine "$@"\n' ` + pkg + "/cmds/" + path.Base(b) + " > " + b + " && chmod 755 " + b
+}
+
+func pnpmOwnLink(b, _ string) string { return "ln -s /usr/bin/true " + b }
+
+// TestPnpmPackageOwnPrograms: a program or a link of the user's own at the name
+// of a command, also a script that runs the package's file, is a problem that
+// the plan shows. It stays when the lifecycle ignores problems, whatever else
+// the apply changes, and at a removal.
 func TestPnpmPackageOwnPrograms(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		if h.os.ID == "fedora" {
-			npmTool(h)
+			npmTool(h) // as in TestPnpmPackageDirectoriesBin
 		}
 		pnpmSetup(h)
 		h.user("tend-tester")
 		pnpmRegistry(h)
-		cfg := pnpmDir(h, "1.0.0", "")
-		h.apply(cfg)
-		b := pnpmBinDir(h, "tend-tester") + "/tend-pnpm-dir-b"
-		look := func() string { return h.sh("readlink " + b + " || cat " + b + " 2>/dev/null || echo none") }
-		// Each makes the user's own, pkg being the package's directory.
-		for _, own := range []func(pkg string) string{
-			func(pkg string) string {
-				return `printf '#!/bin/sh\nexec %s --mine "$@"\n' ` + pkg + "/cmds/tend-pnpm-dir-b > " + b + " && chmod 755 " + b
-			},
-			func(string) string { return `printf '#!/bin/sh\necho mine\n' > ` + b + " && chmod 755 " + b },
-			func(string) string { return "ln -s /usr/bin/true " + b },
+		for _, v := range []struct {
+			name, to string
+			own      func(b, pkg string) string
+		}{
+			{"bin", "2.0.0", pnpmOwnScript},
+			{"bin", "2.0.0", pnpmOwnWrapper},
+			{"bin", "2.0.0", pnpmOwnLink},
+			{"bin", "3.0.0", pnpmOwnScript}, // without the command
+			{"dir", "2.0.0", pnpmOwnWrapper},
 		} {
-			// put makes it in the place of pnpm's, and returns it.
-			put := func() string {
-				t.Helper()
-				h.apply(cfg)
-				pkg := h.sh("find " + pnpmHome(h, "tend-tester") + " -path '*/node_modules/tend-pnpm-dir' -type d -prune | head -1")
-				h.as("tend-tester", "rm -f "+b+" && "+own(strings.TrimSpace(pkg)))
-				return look()
+			o := newPnpmOwn(h, v.name)
+			was := o.put(v.own)
+			p := h.plan(o.cfg("1.0.0", false))
+			if want := "problems: <nil> -> [" + o.b + " is not tend-pnpm-" + v.name + "'s command]"; len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != want || summary(p) != "pnpm_package."+v.name+":update" {
+				t.Fatalf("%q: drift: %+v, changes: %s", was, p.Drift, summary(p))
 			}
-			// pnpm 10 lists the commands in the package's directory while it
-			// deletes that. Most times it finds none, and once in a few hundred
-			// removals it does and deletes what has their names, whoever's it is.
-			for try := 1; ; try++ {
-				was := put()
-				pnpmAs(h, "tend-tester", "remove --global tend-pnpm-dir")
-				left := look()
-				h.sh("rm -f " + b)
-				put()
-				h.apply(h.graph(""))
-				got := look()
-				h.sh("rm -f " + b)
-				if got == left {
-					break
-				}
-				if try == 3 {
-					t.Errorf("%q: removed by pnpm: %q, by tend: %q", was, left, got)
-					break
-				}
-				t.Logf("%q: removed by pnpm: %q, by tend: %q: again", was, left, got)
+			h.apply(o.cfg(v.to, true))
+			if a, got := h.as("tend-tester", o.a), o.look(); a != v.to+"\n" || got != was {
+				t.Fatalf("%s: %q, %q, was %q", v.to, a, got, was)
 			}
+			h.apply(h.graph(""))
+			if got := o.look(); got != was || h.exists(o.a) || pnpmVersion(h, "tend-tester", "tend-pnpm-"+v.name) != "" {
+				t.Fatalf("%s removed: %q, was %q", v.to, got, was)
+			}
+			h.sh("rm " + o.b)
+		}
+	})
+}
+
+// TestPnpmPackageOwnProgramReplaced: where problems are not ignored, the apply
+// puts the command in the place of the user's program, as the plan says. A
+// removal gives a program its name back that a killed run left aside.
+func TestPnpmPackageOwnProgramReplaced(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tend-tester")
+		pnpmRegistry(h)
+		o := newPnpmOwn(h, "bin")
+		for _, v := range []string{"1.0.0", "2.0.0"} {
+			o.put(pnpmOwnScript)
+			h.apply(o.cfg(v, false))
+			if got := h.as("tend-tester", o.a+"; "+o.b); got != v+"\n"+v+"\n" {
+				t.Fatalf("%s: %q", v, got)
+			}
+		}
+
+		// The run was killed before pnpm removed the package, and after.
+		for _, removed := range []bool{false, true} {
+			was := o.put(pnpmOwnScript)
+			h.sh("mv " + o.b + " " + o.kept())
+			if removed {
+				pnpmAs(h, "tend-tester", "remove --global tend-pnpm-bin")
+			}
+			h.apply(h.graph(""))
+			if got := o.look(); got != was || h.exists(o.a) {
+				t.Fatalf("removed before: %v: %q, was %q", removed, got, was)
+			}
+			h.sh("rm " + o.b)
+		}
+
+		// With another program at its name since, both stay until one goes.
+		was := o.put(pnpmOwnScript)
+		h.sh("echo old > " + o.kept())
+		if err := pnpmApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), o.kept()+" was at "+o.b+" before an interrupted run, and another program is there now: move one of them elsewhere first") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("cat " + o.kept()); got != "old\n" || pnpmVersion(h, "tend-tester", "tend-pnpm-bin") != "1.0.0" {
+			t.Fatalf("%s: %q", o.kept(), got)
+		}
+		h.sh("rm " + o.kept())
+		h.apply(h.graph(""))
+		if got := o.look(); got != was {
+			t.Fatalf("removed: %q, was %q", got, was)
+		}
+	})
+}
+
+// TestPnpmPackageSharedCommand: of two packages with a command of one name, pnpm
+// gives it to the one that has that name itself. That is no problem of the
+// other, whose removal leaves it.
+func TestPnpmPackageSharedCommand(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tend-tester")
+		pnpmRegistry(h)
+		h.apply(h.graph(pnpmLocal("bin", "2.0.0", "")))
+		two := pnpmBinDir(h, "tend-tester") + "/tend-pnpm-two"
+		says := func(want string) {
+			t.Helper()
+			if got := h.as("tend-tester", two); got != want+"\n" {
+				t.Fatalf("%s: %q, want %s", two, got, want)
+			}
+		}
+		says("2.0.0")
+		h.apply(h.graph(pnpmLocal("bin", "2.0.0", "") + pnpmLocal("two", "1.0.0", "")))
+		says("1.0.0")
+		h.apply(h.graph(pnpmLocal("bin", "1.0.0", "") + pnpmLocal("two", "2.0.0", "")))
+		says("2.0.0")
+		h.apply(h.graph(pnpmLocal("two", "2.0.0", "")))
+		says("2.0.0")
+		h.apply(h.graph(""))
+		if h.exists(two) {
+			t.Fatalf("%s is left", two)
 		}
 	})
 }
