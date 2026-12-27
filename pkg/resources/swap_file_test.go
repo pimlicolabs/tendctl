@@ -3,6 +3,7 @@ package resources
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -138,10 +140,14 @@ func TestSwapSteps(t *testing.T) {
 		{"new", none, on("64M"), "make fstab swapon"},
 		{"converged", on("64M"), on("64M"), "fstab"},
 		{"turned off by hand", file("64M", "0600", "root", false), on("64M"), "fstab swapon"},
-		{"chmod by hand", file("64M", "0644", "root", true), on("64M"), "chown, chmod fstab"},
+		{"others could read", file("64M", "0644", "root", true), on("64M"), "swapoff make fstab swapon"},
+		{"others could write", file("64M", "0602", "root", true), on("64M"), "swapoff make fstab swapon"},
+		{"the group could read, off", file("64M", "0640", "root", false), on("64M"), "make fstab swapon"},
+		{"nobody else let in", file("64M", "0400", "root", true), on("64M"), "chown, chmod fstab"},
+		{"a mode that lets others in kept", file("64M", "0644", "root", true), file("64M", "0644", "root", true), "fstab"},
 		{"another user's", file("64M", "0600", "daemon", false), on("64M"), "make fstab swapon"},
 		{"another user's, active", file("64M", "0644", "daemon", true), on("64M"), "swapoff make fstab swapon"},
-		{"another user's, its owner kept", file("64M", "0644", "daemon", true), file("64M", "0600", "daemon", true), "chown, chmod fstab"},
+		{"another user's, its owner kept", file("64M", "0644", "daemon", true), file("64M", "0600", "daemon", true), "swapoff make chown, chmod fstab swapon"},
 		{"rolled back to another user's", file("64M", "0600", "root", false), file("64M", "0644", "daemon", true), "chown, chmod fstab swapon"},
 		{"resized", on("64M"), on("128M"), "swapoff make fstab swapon"},
 		{"resized while off", file("64M", "0644", "root", false), on("128M"), "make fstab swapon"},
@@ -172,11 +178,11 @@ func TestKeepSwap(t *testing.T) {
 		keep            swapObserved
 	}{
 		{"size kept, turned off", on, file("64M", "0600", "root", false), file("128M", "0600", "root", false), "fstab swapon", file("128M", "0600", "root", true)},
-		{"size kept, chmod", on, file("64M", "0644", "root", true), file("128M", "0644", "root", true), "chown, chmod fstab", file("128M", "0600", "root", true)},
+		{"size kept, chmod", on, file("64M", "0644", "root", true), file("128M", "0644", "root", true), "swapoff make fstab swapon", file("128M", "0600", "root", true)},
 		{"mode kept, turned off", on, file("64M", "0600", "root", false), file("64M", "0640", "root", false), "fstab swapon", file("64M", "0640", "root", true)},
 		{"mode and owner kept, resized", on, file("32M", "0600", "root", true), file("32M", "0640", "daemon", true), "swapoff make chown, chmod fstab swapon", file("64M", "0640", "daemon", true)},
 		{"off kept, resized", on, file("32M", "0600", "root", true), file("32M", "0600", "root", false), "make fstab", file("64M", "0600", "root", false)},
-		{"off kept, chmod", on, file("64M", "0644", "root", true), file("64M", "0644", "root", false), "chown, chmod fstab", file("64M", "0600", "root", false)},
+		{"off kept, chmod", on, file("64M", "0644", "root", true), file("64M", "0644", "root", false), "make fstab", file("64M", "0600", "root", false)},
 		{"nothing there", on, none, none, "make fstab swapon", on},
 		{"absent, the file kept", none, file("", "0600", "root", true), on, "swapoff fstab", file("64M", "0600", "root", false)},
 		{"absent, on kept", none, file("64M", "0600", "root", false), on, "swapoff remove fstab", none},
@@ -283,6 +289,95 @@ func TestSwapFileUpdateKeepsIgnoredEntry(t *testing.T) {
 	}
 	if got := readLines(t, on); !reflect.DeepEqual(got, []string{path, path, path}) {
 		t.Errorf("swapon ran with %q", got)
+	}
+}
+
+// TestSwapFileNotMadeAnew: a file whose mode let others in, and that cannot be
+// made anew, is closed and stays on, and the error says what that leaves. A
+// run that was stopped leaves the mode for the next plan to find.
+func TestSwapFileNotMadeAnew(t *testing.T) {
+	const listed = "Filename Type Size Used Priority\n%s file 2044 0 -2\n"
+	for _, tc := range []struct {
+		name            string
+		swapoff, mkswap string // scripts, in a directory with the file swaps
+		stop            bool   // the run, once swapoff runs
+		failed          string // the error's first line
+		mode            string // the file's, after
+		on              bool   // whether it was turned on again
+	}{
+		{name: "swapoff has no memory", swapoff: "echo 'swapoff: swapfile: swapoff failed: Cannot allocate memory' >&2; exit 255",
+			failed: "swapoff %s: not enough free memory to take back what is swapped out", mode: "0600"},
+		{name: "mkswap fails", swapoff: `: > "${0%/*}/swaps"`, mkswap: "exit 1",
+			failed: "mkswap: exit status 1", mode: "0600", on: true},
+		{name: "stopped in swapoff", swapoff: "sleep 60", stop: true,
+			failed: "swapoff: signal: interrupt", mode: "0644"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bootedAt(t, filepath.Join(dir, "none"))
+			onPath(t, dir)
+			off := fakeTool(t, dir, "swapoff", tc.swapoff)
+			fakeTool(t, dir, "mkswap", tc.mkswap)
+			on := fakeTool(t, dir, "swapon", "")
+			fstab, swaps, path := filepath.Join(dir, "fstab"), filepath.Join(dir, "swaps"), filepath.Join(dir, "swapfile")
+			fstabAt(t, fstab)
+			old := swapsPath
+			swapsPath = swaps
+			t.Cleanup(func() { swapsPath = old })
+			page := make([]byte, 2<<20)
+			copy(page[os.Getpagesize()-10:], "SWAPSPACE2")
+			for p, content := range map[string]string{fstab: "# fstab\n", swaps: fmt.Sprintf(listed, path), path: string(page)} {
+				if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.stop {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(off); err == nil {
+							cancel()
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+				}()
+			}
+			s := &SwapFileSpec{Path: path, Size: "2M"}
+			cur := swapObserved{Size: "2M", Mode: "0644", Owner: "root", Active: true}
+			err = (swapFileImpl{}).Update(&resource.Ctx{Context: resource.WithInterrupt(ctx)}, s, cur, struct{}{})
+			if err == nil {
+				t.Fatal("no error")
+			}
+			want := strings.ReplaceAll(tc.failed, "%s", path)
+			if tc.mode == "0600" {
+				want += "\n" + path + " has mode 0600 now, but could not be made anew: a process that had it open can still read what is swapped out, for as long as it runs"
+			}
+			if got := strings.TrimSpace(err.Error()); got != want {
+				t.Errorf("error %q, want %q", got, want)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(before, after) || modeString(after.Mode()) != tc.mode {
+				t.Errorf("the same file: %v, its mode %s, want %s", os.SameFile(before, after), modeString(after.Mode()), tc.mode)
+			}
+			if b, _ := os.ReadFile(fstab); string(b) != "# fstab\n" {
+				t.Errorf("fstab: %q", b)
+			}
+			if _, err := os.Stat(on); (err == nil) != tc.on {
+				t.Errorf("turned on again: %v, want %v", err == nil, tc.on)
+			}
+		})
 	}
 }
 

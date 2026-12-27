@@ -1071,11 +1071,21 @@ swap_file "s" {
 			t.Fatalf("swaps: %s", h.sh("cat /proc/swaps"))
 		}
 
-		// Permissions changed by hand: drift, set back.
-		h.sh("chmod 644 " + path)
-		mountDrift(t, h, g, "swap_file.s", "mode")
-		h.apply(g)
-		file(64 << 20)
+		// A mode changed by hand is drift, and one that let others in makes the
+		// file anew: whoever opened it meanwhile has another one.
+		for _, k := range []struct {
+			mode string
+			anew bool
+		}{{"644", true}, {"620", true}, {"400", false}} {
+			h.sh("chmod " + k.mode + " " + path)
+			mountDrift(t, h, g, "swap_file.s", "mode")
+			h.apply(g)
+			now := file(64 << 20)
+			if !active() || (now != ino) != k.anew {
+				t.Fatalf("mode %s: inode %s, before %s; swaps: %s", k.mode, now, ino, h.sh("cat /proc/swaps"))
+			}
+			ino = now
+		}
 
 		// A new size makes it again, and turns it on.
 		g = cfg("128M")
@@ -1135,12 +1145,20 @@ swap_file "a" {
 // TestSwapFileOfAUser: a swap file that a user owns, active, with memory
 // swapped out to it, is made anew for root: a process of theirs that has the
 // old one open reads nothing of what the host swaps out from then on.
-func TestSwapFileOfAUser(t *testing.T) {
+func TestSwapFileOfAUser(t *testing.T) { swapFileHeldOpen(t, "chown tester:") }
+
+// TestSwapFileOpenToOthers: the same for a file of root's that a user could
+// open because of its mode.
+func TestSwapFileOpenToOthers(t *testing.T) { swapFileHeldOpen(t, "chmod 644") }
+
+// swapFileHeldOpen adopts a swap file, active, with memory swapped out to it,
+// that letIn, a command that takes its path, let a user open.
+func swapFileHeldOpen(t *testing.T, letIn string) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		h.user("tester")
 		const path = "/tend-swapfile-user"
-		h.fixture(mountSwapCmd(path, 512<<20)+" && chown tester: "+path+" && swapon --priority 1000 "+path,
+		h.fixture(mountSwapCmd(path, 512<<20)+" && "+letIn+" "+path+" && swapon --priority 1000 "+path,
 			"swapoff "+path+" 2>/dev/null; rm -f "+path)
 		// tester's process, which prints the UUID in the header of the file it
 		// has open once it is told to.
@@ -1184,6 +1202,57 @@ swap_file "u" {
 			}
 		}
 		h.apply(h.graph(removed("swap_file.u", "delete")))
+		if h.exists(path) {
+			t.Fatal("swap file left")
+		}
+	})
+}
+
+// TestSwapFileOpenWithoutMemory: a file that let others in, and that swapoff
+// has no memory to take back, stays on and is closed, and the apply says that
+// it is not made anew.
+func TestSwapFileOpenWithoutMemory(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		// Swap of the host's own, as Fedora's in zram, has room for what is in
+		// the file. Its unit makes the zram device again too.
+		for _, other := range strings.Fields(h.sh("awk 'NR > 1 { print $1 }' /proc/swaps | xargs -r systemd-escape -p --suffix=swap")) {
+			h.fixture("systemctl stop "+quote(other), "systemctl start "+quote(other))
+		}
+		const path = "/tend-swapfile-full"
+		g := h.graph(`
+swap_file "f" {
+  path = "` + path + `"
+  size = "512M"
+}`)
+		h.apply(g)
+		file := func() string {
+			return strings.TrimSpace(h.sh("stat -c '%a %U %i' " + path + "; grep -q '^" + path + " ' /proc/swaps && echo on || echo off"))
+		}
+		before, fstab := file(), mountFstabSum(h)
+
+		// The kernel promises no more memory than 64M less than it has promised
+		// already, besides the swap: without the 512M of the file that is too much.
+		h.sh("chmod 644 " + path)
+		h.fixture("sysctl -qw vm.overcommit_kbytes=$(( $(awk '$1 == \"Committed_AS:\" { print $2 }' /proc/meminfo) - 65536 )) vm.overcommit_memory=2",
+			"sysctl -qw vm.overcommit_memory=0 vm.overcommit_ratio=50")
+		err := mountApplyErr(h, g)
+		h.sh("sysctl -qw vm.overcommit_memory=0 vm.overcommit_ratio=50")
+		for _, want := range []string{
+			"swapoff " + path + ": not enough free memory to take back what is swapped out",
+			path + " has mode 0600 now, but could not be made anew: a process that had it open can still read what is swapped out",
+		} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("apply: %v, want %q", err, want)
+			}
+		}
+		if got := file(); got != before || mountFstabSum(h) != fstab {
+			t.Fatalf("file %q, before %q; fstab: %s", got, before, h.sh("cat /etc/fstab"))
+		}
+		if p := h.plan(g); !p.Empty() {
+			t.Fatalf("plan after: %s", summary(p))
+		}
+		h.apply(h.graph(""))
 		if h.exists(path) {
 			t.Fatal("swap file left")
 		}

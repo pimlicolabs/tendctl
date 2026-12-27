@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in `/etc/fstab`.
 
-An existing swap file is not formatted again, but for a new size, or when it is another user's than root, who may still have it open and could read what is swapped out: tend then turns it off, makes it anew and turns it back on.
+An existing swap file is not formatted again, but for a new size, or when it is another user's than root or its mode lets others in, who may still have it open and could read what is swapped out: tend then turns it off, makes it anew and turns it back on. When there is not enough free memory to turn it off, the apply fails, but the mode is 0600 from then on.
 
 Removing it turns it off and deletes it with its fstab line.
 

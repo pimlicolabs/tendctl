@@ -90,7 +90,7 @@ type swapFileImpl struct{}
 
 // SwapFile manages a swap file.
 var SwapFile = resource.Define[SwapFileSpec, swapObserved, struct{}]("swap_file",
-	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is not formatted again, but for a new size, or when it is another user's than root, who may still have it open and could read what is swapped out: tend then turns it off, makes it anew and turns it back on. Removing it turns it off and deletes it with its fstab line.",
+	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is not formatted again, but for a new size, or when it is another user's than root or its mode lets others in, who may still have it open and could read what is swapped out: tend then turns it off, makes it anew and turns it back on. When there is not enough free memory to turn it off, the apply fails, but the mode is 0600 from then on. Removing it turns it off and deletes it with its fstab line.",
 	true, swapFileImpl{})
 
 func (swapFileImpl) Absent(s *SwapFileSpec) bool { return s.Absent }
@@ -154,7 +154,9 @@ func (swapFileImpl) Update(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, _
 
 // convergeSwapFile makes the file and /etc/fstab what the spec asks, where
 // cur differs from it. A failure puts back /etc/fstab, and the file as it
-// was: nothing half-made stays for the next plan to adopt.
+// was: nothing half-made stays for the next plan to adopt. Only a mode that
+// let others in does not come back. A file that a stopped run did not get to
+// make anew keeps even that: the next plan finds it.
 func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error {
 	if !s.Absent {
 		if err := refuseMovableSwap(s.Path); err != nil {
@@ -173,16 +175,41 @@ func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error 
 	if ignored(c, "fstab") {
 		fstab = nil
 	}
-	err = convergeSwap(c, s.Path, live, keepSwap(s.want(), cur, live), fstab)
+	want := keepSwap(s.want(), cur, live)
+	err = convergeSwap(c, s.Path, live, want, fstab)
 	if err == nil {
 		return nil
 	}
 	errs := []error{err, putFstab(c, old, existed)}
 	now, err := readSwap(s.Path)
-	if err == nil {
-		err = convergeSwap(c, s.Path, now, live, nil)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
 	}
-	return errors.Join(append(errs, err)...)
+	if shutsOut(now, want) && !resource.Interrupted(errs[0]) { // the old file
+		errs = append(errs, shutSwap(s.Path, now.Owner, want.Mode))
+		now.Mode = want.Mode
+	}
+	if shutsOut(live, want) && !shutsOut(now, want) {
+		live.Mode = want.Mode
+	}
+	return errors.Join(append(errs, convergeSwap(c, s.Path, now, live, nil))...)
+}
+
+// shutsOut reports whether the mode of cur lets the group or others open the
+// swap file, and that of want does not.
+func shutsOut(cur, want swapObserved) bool {
+	open := func(o swapObserved) bool { return fileMode(o.Mode).Perm()&0o077 != 0 }
+	return want.Size != "" && open(cur) && !open(want)
+}
+
+// shutSwap gives the swap file at path, which owner has and which could not
+// be made anew, the mode that lets no one else in. The error it returns says
+// what that leaves.
+func shutSwap(path, owner, mode string) error {
+	if err := chownChmod(path, owner, mode); err != nil {
+		return err
+	}
+	return fmt.Errorf("%s has mode %s now, but could not be made anew: a process that had it open can still read what is swapped out, for as long as it runs", path, mode)
 }
 
 // refuseMovableSwap refuses a swap file at path where someone besides root
@@ -254,12 +281,13 @@ const (
 // swapSteps lists what turns the swap file cur into want, in order; a zero
 // Size is no file. swapoff comes first, so one that fails for want of
 // memory changes nothing. A new size makes the file again, 0600 and
-// root's, and so does taking it from another user: a process of theirs that
-// has it open goes on reading it, whatever its owner and mode are by then.
+// root's, and so does taking it from another user, or closing a mode that
+// let the group or others in: a process of theirs that has it open goes on
+// reading it, whatever its owner and mode are by then.
 // /etc/fstab is edited before swapon, so systemd's swap unit matches it.
 func swapSteps(cur, want swapObserved) []string {
 	var steps []string
-	anew := want.Size != cur.Size || cur.Owner != "root" && want.Owner == "root"
+	anew := want.Size != cur.Size || cur.Owner != "root" && want.Owner == "root" || shutsOut(cur, want)
 	off := cur.Active && (anew || !want.Active)
 	if off {
 		steps = append(steps, swapStepOff)
