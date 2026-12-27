@@ -295,6 +295,23 @@ func (it *item) surveying(c *resource.Ctx) (done func()) {
 	return func() { c.Ignored = nil }
 }
 
+// preview adds to the item's change what its type shows of it. unsettled says
+// that something it depends on changes before it (resource.Ctx.Unsettled).
+func (it *item) preview(c *resource.Ctx, unsettled bool) error {
+	ch := it.change
+	if ch == nil || ch.Action != Create && ch.Action != Update && ch.Action != Replace {
+		return nil
+	}
+	c.Ignored, c.Unsettled = it.settled, unsettled
+	defer func() { c.Ignored, c.Unsettled = nil, false }()
+	pv, err := it.typ.Preview(c, it.spec)
+	if err != nil {
+		return fmt.Errorf("%s: %w", it.res.Address(), err)
+	}
+	ch.TextDiff, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Sensitive, pv.Takes
+	return nil
+}
+
 // key is the item's in state.State.Due.
 func (it *item) key() string { return it.typ.Name + " " + it.id }
 
@@ -735,15 +752,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change.Diff = append(it.change.Diff, ds...)
 		}
 
-		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
-			c.Ignored = it.settled
-			pv, err := it.typ.Preview(c, it.spec)
-			c.Ignored = nil
-			if err != nil {
-				return nil, fmt.Errorf("%s: preview: %w", addr, err)
-			}
-			ch.TextDiff, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Sensitive, pv.Takes
-		}
 		done := it.surveying(c)
 		notes, err := it.typ.Survey(c, it.spec)
 		done()
@@ -990,6 +998,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change.Recorded, it.recreate = false, true
 		}
 	}
+	unsettled := map[string]bool{} // what depends on a change, by each of its graph.Names
 	for i, it := range items {
 		it.at = i
 		for _, rec := range steps[i] {
@@ -1005,6 +1014,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		if it.fire(changed, left) && !it.reaches {
 			changed.add(it.res.Address())
+		}
+		follows := slices.ContainsFunc(deps(it.res), func(d string) bool { return unsettled[d] || len(changed[d]) > 0 })
+		if follows {
+			for _, n := range graph.Names(it.res.Address()) {
+				unsettled[n] = true
+			}
+		}
+		if err := it.preview(c, follows); err != nil {
+			return nil, err
 		}
 	}
 

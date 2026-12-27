@@ -137,6 +137,10 @@ type Ctx struct {
 	// Survey of a Surveyor find it too, always: what stays because its attribute is
 	// ignored can keep something that another attribute lists.
 	Ignored map[string]any
+	// Unsettled is set while a change is previewed when the plan also changes
+	// something that the resource depends on, directly or not, such as a package:
+	// what Preview finds on the host can be another by the time of the change.
+	Unsettled bool
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error

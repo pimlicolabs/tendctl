@@ -238,6 +238,8 @@ func TestNothingToEnable(t *testing.T) {
 		files    map[string]string // what file resources write there
 		link     string            // a link there, to x.service
 		managed  string            // what another resource has there
+		leaving  bool              // that resource leaves the config
+		changes  bool              // something that the service depends on changes
 		ignored  bool
 		plan     bool // the plan goes ahead
 		apply    bool // and without unit_file, so does the apply
@@ -266,6 +268,13 @@ func TestNothingToEnable(t *testing.T) {
 
 		{name: "a package's unit without a section", state: "static", host: none},
 		{name: "one that names other units", state: "indirect", host: also},
+		{name: "one that is linked", state: "linked", host: none},
+		{name: "a linked one that names other units", state: "linked", host: also},
+		{name: "a linked one with a target", state: "linked", host: none + target, plan: true, apply: true},
+		{name: "one that is linked until the next boot", state: "linked-runtime", host: none},
+		{name: "one with a target that is linked until the next boot", state: "linked-runtime", host: none + target, plan: true, apply: true},
+		{name: "one that is enabled until the next boot", state: "enabled-runtime", host: none},
+		{name: "one with a target that is enabled until the next boot", state: "enabled-runtime", host: none + target, plan: true, apply: true},
 		{name: "one with a target", state: "disabled", host: none + target, plan: true, apply: true},
 		{name: "one that is enabled", state: "enabled", host: none, plan: true, apply: true},
 		{name: "one that is not there yet", state: "not-found", plan: true, apply: true},
@@ -274,6 +283,11 @@ func TestNothingToEnable(t *testing.T) {
 		{name: "a file resource that adds a section", state: "static", host: none, files: map[string]string{"x.service": none + target}, plan: true},
 		{name: "a file resource that adds none", state: "static", host: none, files: map[string]string{"x.service": none}},
 		{name: "a drop-in for a package's unit", state: "static", host: none, files: map[string]string{"x.service.d/a.conf": target}, plan: true},
+
+		{name: "a unit that a changing package may give one", state: "static", host: none, changes: true, plan: true},
+		{name: "a changing package, for a unit_file", unitFile: none, changes: true},
+		{name: "a link of another resource, which stays as it is", state: "linked", host: none, managed: "x.service"},
+		{name: "a file that a removal takes off a package's unit", state: "static", host: none, managed: "x.service", leaving: true, plan: true},
 
 		{name: "an instance without a section", unit: "x@1.service", state: "static", host: none},
 		{name: "an instance that a package's link starts", unit: "x@1.service", state: "static", host: none + target, plan: true, apply: true},
@@ -307,7 +321,7 @@ func TestNothingToEnable(t *testing.T) {
 			}
 			args := fakeTool(t, dir, "systemctl", `case "$*" in
 --root=*) exec `+real+` "$@" ;;
-is-enabled*) echo "`+k.state+`" ;;
+is-enabled*) echo "`+k.state+`"; case "`+k.state+`" in linked*|disabled) exit 1 ;; esac ;;
 cat*) cat `+host+` ;;
 "show -p UnitPath") echo "UnitPath=`+unitDir+`" ;;
 show*) printf 'LoadState=loaded\nUnitFileState=`+k.state+`\nActiveState=inactive\n' ;;
@@ -320,7 +334,8 @@ esac
 			if k.enabled != nil {
 				s.Enabled = k.enabled
 			}
-			c := &resource.Ctx{Context: t.Context(), Files: map[string][]byte{}, Managed: map[string]bool{filepath.Join(unitDir, k.managed): true}}
+			managed := filepath.Join(unitDir, k.managed)
+			c := &resource.Ctx{Context: t.Context(), Files: map[string][]byte{}, Managed: map[string]bool{managed: true}, Leaving: map[string]bool{managed: k.leaving}, Unsettled: k.changes}
 			for path, text := range k.files {
 				path = filepath.Join(unitDir, path)
 				c.Files[path], c.Managed[path] = []byte(text), true
@@ -336,7 +351,7 @@ esac
 			if k.unitFile != "" {
 				return // systemd says what the unit is once its file is there
 			}
-			if err := os.Remove(args); err != nil {
+			if err := os.RemoveAll(args); err != nil {
 				t.Fatal(err)
 			}
 			if err := convergeUnit(c, &s, nil); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {

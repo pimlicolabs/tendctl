@@ -333,7 +333,7 @@ func (unitImpl) Desired(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, e
 }
 
 // Preview fails the plan for a unit that is to start at boot and has nothing to
-// enable. One that the config may still give something passes: convergeUnit looks
+// enable. One that the apply may still give something passes: convergeUnit looks
 // again.
 func (unitImpl) Preview(c *resource.Ctx, s *SystemdServiceSpec) (resource.Preview, error) {
 	if !*s.Enabled || ignored(c, "enabled") {
@@ -341,10 +341,10 @@ func (unitImpl) Preview(c *resource.Ctx, s *SystemdServiceSpec) (resource.Previe
 	}
 	var can bool
 	var err error
-	if s.UnitFile == "" {
-		can, err = canEnable(c, s)
-	} else {
+	if s.UnitFile != "" {
 		can, err = sectionEnables(c, s.Name, []byte(s.UnitFile))
+	} else if can = c.Unsettled; !can { // such as by a new version of its package
+		can, err = canEnable(c, s)
 	}
 	if !can && err == nil {
 		can, err = othersEnable(c, s)
@@ -367,11 +367,14 @@ func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	if resource.Interrupted(err) {
 		return false, err
 	}
-	if state = strings.TrimSpace(state); state != "static" && state != "indirect" {
+	switch strings.TrimSpace(state) {
+	case "static", "indirect", "linked", "linked-runtime", "enabled-runtime":
+	default:
 		return true, nil // or enabling it fails, and says why
 	}
-	// Most of these have no target. But an instance that a package's link starts
-	// is static too, and a unit with an alias made by hand indirect.
+	// Any of these can have a target all the same: an instance that a package's
+	// link starts is static, a unit with an alias made by hand indirect, and one
+	// whose file is linked from elsewhere is linked until it is enabled.
 	text, err := s.systemctl(c, "cat", s.Name) // its file and its drop-ins
 	if err != nil {
 		return false, err
@@ -380,9 +383,11 @@ func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 }
 
 // othersEnable reports whether something beside the unit file enables the unit, or
-// may: a drop-in, a link or, without unit_file, a file of the unit that another
-// resource manages, of which a plan knows only what a file resource writes. For a
-// new unit file the drop-ins and links on the host count too.
+// may: a drop-in or a link, or without unit_file a file of the unit. Of what other
+// resources have there, a plan knows only what a file resource writes. Without
+// unit_file, canEnable went by what is on the host, which only a resource that the
+// service depends on (c.Unsettled) or a removal can change; for a new unit file,
+// the drop-ins and links on the host count too.
 func othersEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	paths := slices.Collect(maps.Keys(c.Managed))
 	if s.UnitFile != "" {
@@ -411,7 +416,7 @@ func othersEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 			continue
 		}
 		text, known := c.Files[path]
-		if !known && c.Managed[path] {
+		if !known && (s.UnitFile != "" && c.Managed[path] || c.Leaving[path]) {
 			return true, nil
 		} else if !known {
 			text, _ = os.ReadFile(path)

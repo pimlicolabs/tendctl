@@ -1202,6 +1202,15 @@ func nothingToEnableText(unit string) string {
 	return unit + " has nothing to enable: set enabled = false, or give the unit an [Install] section with a WantedBy="
 }
 
+// linkedDir is a directory of units that systemd finds only through a link.
+const linkedDir = "/usr/lib/tend-linked/"
+
+// linkedUnits is a fixture: linkedDir.
+func linkedUnits(h *host) {
+	h.t.Helper()
+	h.fixture("mkdir "+linkedDir, "rm -rf "+linkedDir)
+}
+
 // A unit that is to start at boot and has nothing to enable fails the plan,
 // whoever its file is from. With enabled = false it is applied.
 func TestSystemdServiceNothingToEnable(t *testing.T) {
@@ -1216,6 +1225,9 @@ func TestSystemdServiceNothingToEnable(t *testing.T) {
 		write(vendor+"tend-static.service", "")
 		write(vendor+"tend-indirect.service", `[Install]\nAlso=tend-install-also.service\n`)
 		write(vendor+"tend-static@.service", "")
+		linkedUnits(h)
+		write(linkedDir+"tend-linked.service", "")
+		h.sh("ln -s " + linkedDir + "tend-linked.service /etc/systemd/system/ && systemctl daemon-reload")
 		without := func(name, extra string) *graph.Graph {
 			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  " + extra + "\n}")
 		}
@@ -1238,6 +1250,9 @@ func TestSystemdServiceNothingToEnable(t *testing.T) {
 			},
 			"an instance": func(extra string) (*graph.Graph, string) {
 				return without("tend-static@1", extra), "tend-static@1.service"
+			},
+			"a unit that is linked from elsewhere": func(extra string) (*graph.Graph, string) {
+				return without("tend-linked", extra), "tend-linked.service"
 			},
 		} {
 			t.Log(what)
@@ -1262,7 +1277,7 @@ func TestSystemdServiceNothingToEnable(t *testing.T) {
 }
 
 // What gives a unit something to enable need not be a target in its own file, and
-// systemd can call a unit static or indirect that has a target.
+// systemd can call a unit static, indirect or linked that has a target.
 func TestSystemdServiceSomethingToEnable(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const dir, vendor = "/etc/systemd/system/", "/usr/lib/systemd/system/"
@@ -1325,6 +1340,17 @@ symlink "boot" {
 			return "systemd_service \"s\" {\n  name = \"tend-given\"\n  " + extra + "\n}\n"
 		}
 		nothingToEnable(h, h.graph(given("")), "tend-given.service")
+		// Something of which tend does not know what it does gives it one, as a new
+		// version of its package can. After that, nothing changes the unit again.
+		enabled("a command that changes a package's unit", "tend-given", h.graph(`
+exec "section" {
+  command      = "printf '[Install]\\nWantedBy=multi-user.target\\n' >> `+vendor+`tend-given.service"
+  unless       = "grep -q Install `+vendor+`tend-given.service"
+  irreversible = true
+}
+`+given("depends_on = [exec.section]")))
+		h.sh("systemctl disable --now tend-given 2>/dev/null; sed -i '/Install/,$d' " + vendor + "tend-given.service && systemctl daemon-reload")
+		nothingToEnable(h, h.graph(given("")), "tend-given.service")
 		enabled("a drop-in for a package's unit", "tend-given", h.graph(dropIn("tend-given")+given("depends_on = [file.d]")))
 		h.sh("systemctl disable --now tend-given 2>/dev/null; systemctl daemon-reload")
 		// By hand, and nobody told systemd.
@@ -1343,11 +1369,23 @@ symlink "boot" {
 		}
 		enabled("a static instance", "tend-given@1", h.graph("systemd_service \"s\" {\n  name = \"tend-given@1\"\n}"))
 		enabled("an indirect unit", "tend-named", h.graph("systemd_service \"s\" {\n  name = \"tend-named\"\n}"))
+
+		// A unit file linked from elsewhere, and one enabled until the next boot.
+		linkedUnits(h)
+		h.unit(linkedDir+"tend-linked.service", "10001")
+		h.sh("ln -s " + linkedDir + "tend-linked.service " + dir + " && systemctl daemon-reload")
+		h.unit(vendor+"tend-runtime.service", "10001")
+		h.sh("systemctl enable --runtime tend-runtime 2>/dev/null")
+		if got := h.sh("systemctl is-enabled tend-linked tend-runtime || true"); got != "linked\nenabled-runtime\n" {
+			t.Errorf("systemd calls them %q", got)
+		}
+		enabled("a linked unit", "tend-linked", h.graph("systemd_service \"s\" {\n  name = \"tend-linked\"\n}"))
+		enabled("a unit enabled until the next boot", "tend-runtime", h.graph("systemd_service \"s\" {\n  name = \"tend-runtime\"\n}"))
 	})
 }
 
-// A unit whose file comes with the same apply fails there, before anything of it is
-// enabled or started, and then in the plan, until the file has a target. With
+// A unit whose file or link comes with the same apply fails there, before anything of
+// it is enabled or started, and then in the plan, until the file has a target. With
 // enabled ignored, a unit file can lose its section.
 func TestSystemdServiceNothingToEnableLater(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
@@ -1375,6 +1413,37 @@ systemd_service "s" {
 		nothingToEnable(h, cfg(also), "tend-install.service")
 		installStep(h, cfg(`[Install]\nWantedBy=multi-user.target\n`), "file.unit:update systemd_service.s:create", multiUserLink, "enabled active 10001")
 		h.sh("systemctl disable --now tend-install 2>/dev/null")
+		h.apply(h.graph(""))
+
+		// A link that comes with it leads to a file that tend does not know.
+		linkedUnits(h)
+		h.unit(linkedDir+"tend-linked.service", "10001")
+		h.sh("sed -i '/Install/,$d' " + linkedDir + "tend-linked.service")
+		linked := h.graph(`
+symlink "unit" {
+  path   = "/etc/systemd/system/tend-linked.service"
+  target = "` + linkedDir + `tend-linked.service"
+}
+
+systemd_service "s" {
+  name       = "tend-linked"
+  depends_on = [symlink.unit]
+}`)
+		if err := mountApplyErr(h, linked); err == nil || !strings.Contains(err.Error(), nothingToEnableText("tend-linked.service")) {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := strings.TrimSpace(serviceState(h, "tend-linked")); got != "linked inactive" {
+			t.Errorf("after the failed apply: %q", got)
+		}
+		nothingToEnable(h, linked, "tend-linked.service")
+		h.sh("printf '[Install]\\nWantedBy=multi-user.target\\n' >> " + linkedDir + "tend-linked.service")
+		if got := summary(h.apply(linked)); got != "systemd_service.s:create" {
+			t.Errorf("with a section: %q", got)
+		}
+		if got := serviceState(h, "tend-linked"); got != "enabled active 10001" {
+			t.Errorf("with a section: %q", got)
+		}
+		h.sh("systemctl disable --now tend-linked 2>/dev/null")
 		h.apply(h.graph(""))
 
 		// Whether it starts at boot is not tend's to say, so neither is this.

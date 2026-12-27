@@ -411,6 +411,64 @@ func TestIgnoreChangesForPreview(t *testing.T) {
 	step(f.plan(spec("v1", "z")), "kv.a:create", "map[]")
 }
 
+// unsettledKV shows, as the text of a change, whether its Preview is told that
+// what it depends on changes too. It takes no value "bad".
+type unsettledKV struct{ kvImpl }
+
+func (k unsettledKV) Preview(c *resource.Ctx, s *kvSpec) (resource.Preview, error) {
+	if s.Value == "bad" {
+		return resource.Preview{}, errors.New("cannot be bad")
+	}
+	return resource.Preview{TextDiff: fmt.Sprint(c.Unsettled)}, nil
+}
+
+// A preview is told when something that the resource depends on changes on the
+// host before it, directly or not, also when that only runs its trigger action.
+func TestPreviewUnsettled(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, unsettledKV{f.kv()})
+	after := func(r graph.Resource, on ...string) graph.Resource {
+		r.DependsOn = on
+		return r
+	}
+	src, other := res(t, "src", "src", "v1"), res(t, "other", "other", "v1")
+	pkg := func(value string) graph.Resource {
+		r := res(t, "pkg", "pkg", value)
+		r.TriggeredBy = []string{"kv.src"}
+		return r
+	}
+	mid := after(res(t, "mid", "mid", "v1"), "kv.pkg")
+	svc := func(value string) graph.Resource { return after(res(t, "svc", "svc", value), "kv.mid") }
+	f.apply(src, pkg("v1"), mid, other, svc("v1"))
+
+	alone := pkg("v1")
+	alone.TriggeredBy = nil
+	f.host["there"] = "v1"
+	adopted := after(res(t, "svc", "svc", "v2"), "kv.there")
+	for _, tc := range []struct {
+		name, plan, told string
+		rs               []graph.Resource
+	}{
+		{"nothing else changes", "kv.svc:update", "false", []graph.Resource{src, pkg("v1"), mid, other, svc("v2")}},
+		{"what it depends on through another", "kv.pkg:update kv.svc:update", "true", []graph.Resource{src, pkg("v2"), mid, other, svc("v2")}},
+		{"what it does not depend on", "kv.other:update kv.svc:update", "false", []graph.Resource{src, pkg("v1"), mid, res(t, "other", "other", "v2"), svc("v2")}},
+		{"a removal triggers what it depends on", "kv.src:delete kv.pkg:trigger kv.svc:update", "true", []graph.Resource{alone, mid, other, svc("v2")}},
+		{"what it depends on is adopted as it is", "kv.there:create(adopt) kv.svc:update", "false", []graph.Resource{src, pkg("v1"), mid, other, res(t, "there", "there", "v1"), adopted}},
+	} {
+		p := f.plan(tc.rs...)
+		if got := actions(p); got != tc.plan {
+			t.Fatalf("%s: got %s, want %s", tc.name, got, tc.plan)
+		}
+		if got := p.Changes[len(p.Changes)-1].TextDiff; got != tc.told {
+			t.Errorf("%s: told %s, want %s", tc.name, got, tc.told)
+		}
+	}
+	// What Preview refuses reads as what Desired does.
+	if _, err := f.engine.Plan(t.Context(), &graph.Graph{Resources: []graph.Resource{res(t, "a", "a", "bad")}}); err == nil || err.Error() != "kv.a: cannot be bad" {
+		t.Errorf("got %v", err)
+	}
+}
+
 // triggeredKV records what each trigger is told is ignored.
 type triggeredKV struct {
 	kvImpl
