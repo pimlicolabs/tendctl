@@ -20,9 +20,10 @@ func loginError(attr, instead string) error {
 
 // badURL says what the value of attr must be instead. A password with a "/" or a
 // "%" in it makes a URL one that cannot be read, so nobody can say whether an "@"
-// is behind a login: a value with one is left out.
+// is behind a login, and a query can hold a token: a value with an "@" or a "?" is
+// left out.
 func badURL(attr, value, must string) error {
-	if strings.Contains(value, "@") {
+	if strings.ContainsAny(value, "@?") {
 		return resource.PlainError(attr + " " + must)
 	}
 	return fmt.Errorf("%s %q %s", attr, value, must)

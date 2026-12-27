@@ -661,7 +661,8 @@ git_config "x" {
 }
 
 // A URL that is refused for its password is in no error, also when the password
-// makes it no URL. The reason is, also when the URL is sensitive.
+// makes it no URL, or when it is refused for something else and a token is in its
+// query. The reason is, also when the URL is sensitive.
 func TestURLWithPassword(t *testing.T) {
 	const login = " holds a password or token, which plans and logs would show"
 	for typ, c := range map[string]struct{ spec, attr, form string }{
@@ -673,6 +674,7 @@ func TestURLWithPassword(t *testing.T) {
 		"dnf_repository": {"name = \"x\"\n key = \"\"", "url", " must be an http, https, ftp or file URL"},
 		"flatpak_remote": {"name = \"x\"\n key = \"\"", "url", " must be an http, https or file URL"},
 		"brew_tap":       {`name = "a/b"`, "url", " must be a URL that git clones from"},
+		"gem_package":    {"name = \"x\"\n version = \"1.0\"", "source", " must be the absolute path of a .gem file"},
 	} {
 		wants := map[string]string{
 			"https://bot:" + hunter + "@h.example/x": login,
@@ -680,11 +682,16 @@ func TestURLWithPassword(t *testing.T) {
 			"HTTPS://bot:hunter2 x@h.example/x":      c.form,
 			"https://bot:hunter2/%x@h.example/x":     c.form,
 			"https://bot:hunter2 x@h.example/x":      c.form,
+			"https://h.example/x?token=hunter2 x":    c.form,
 		}
 		switch typ {
+		case "gem_package": // takes no URL at all
+			wants["https://bot:"+hunter+"@h.example/x"] = c.form
+			wants["https://"+hunter+"@h.example/x"] = c.form
 		case "dnf_repository":
 			delete(wants, "https://bot:hunter2/%x@h.example/x") // accepted: only the host part is checked, since it can hold ${var}
 			wants["https://bot:hunter2 x@h.example/x"] = " must not contain whitespace"
+			wants["https://h.example/x?token=hunter2 x"] = " must not contain whitespace"
 		case "flatpak_remote", "brew_tap":
 			wants["https://bot:hunter2/%x@h.example/x"] = " cannot be parsed as a URL"
 		}

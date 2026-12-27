@@ -67,7 +67,7 @@ func (s *CargoPackageSpec) Normalize() error {
 		}
 		u, err := url.Parse(s.Git)
 		if err != nil || !cargoGitURL.MatchString(s.Git) {
-			return badURL("git", s.Git, "must be a URL; write git@host:org/repo as ssh://git@host/org/repo")
+			return badURL("git", s.Git, "must be a URL without \"?\" or \"#\"; write git@host:org/repo as ssh://git@host/org/repo")
 		}
 		if hasCredentials(u) {
 			return loginError("git", "set net.git-fetch-with-cli = true in ~/.cargo/config.toml and use a git credential helper")
