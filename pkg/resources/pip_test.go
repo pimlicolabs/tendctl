@@ -77,8 +77,8 @@ func TestPipPackageSpecNormalize(t *testing.T) {
 		{PipPackageSpec{Venv: "/v", Name: "x", Source: "x.whl"}, `source "x.whl" must be an absolute path or a URL`},
 		{PipPackageSpec{Venv: "/v", Name: "x", Source: "/opt/../x"}, `source: path "/opt/../x" is not clean`},
 		{PipPackageSpec{Venv: "/v", Name: "x", Source: "git@github.com:o/r.git"}, `write git@host:org/repo as git+ssh://git@host/org/repo`},
-		{PipPackageSpec{Venv: "/v", Name: "x", Source: "https://u:t@h/x.whl"}, `holds credentials`},
-		{PipPackageSpec{Venv: "/v", Name: "x", Source: "git+https://ghp_x@github.com/o/r"}, `holds credentials`},
+		{PipPackageSpec{Venv: "/v", Name: "x", Source: "https://u:t@h/x.whl"}, `source holds a password or token`},
+		{PipPackageSpec{Venv: "/v", Name: "x", Source: "git+https://ghp_x@github.com/o/r"}, `source holds a password or token`},
 		{PipPackageSpec{Venv: "/v", Name: "x", Installer: "pipx"}, `installer "pipx" must be "pip" or "uv"`},
 	}
 	for _, c := range bad {

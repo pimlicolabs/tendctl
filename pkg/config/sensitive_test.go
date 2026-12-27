@@ -659,3 +659,43 @@ git_config "x" {
 		t.Errorf("%v: %s", r.Sensitive, r.Spec)
 	}
 }
+
+// A URL that is refused for its password is in no error, also when the password
+// makes it no URL. The reason is, also when the URL is sensitive.
+func TestURLWithPassword(t *testing.T) {
+	const login = " holds a password or token, which plans and logs would show"
+	for typ, c := range map[string]struct{ spec, attr, form string }{
+		"pip_package":    {"name = \"x\"\n venv = \"/v\"", "source", " must be an absolute path or a URL"},
+		"pipx_package":   {`name = "x"`, "source", " must be an absolute path or a URL"},
+		"uv_tool":        {`name = "x"`, "source", " must be an absolute path or a URL"},
+		"npm_package":    {`name = "x"`, "source", " must be the absolute path of a tarball"},
+		"cargo_package":  {`name = "x"`, "git", " must be a URL"},
+		"dnf_repository": {"name = \"x\"\n key = \"\"", "url", " must be an http, https, ftp or file URL"},
+		"flatpak_remote": {"name = \"x\"\n key = \"\"", "url", " must be an http, https or file URL"},
+		"brew_tap":       {`name = "a/b"`, "url", " must be a URL that git clones from"},
+	} {
+		wants := map[string]string{
+			"https://bot:" + hunter + "@h.example/x": login,
+			"https://" + hunter + "@h.example/x":     login,
+			"HTTPS://bot:hunter2 x@h.example/x":      c.form,
+			"https://bot:hunter2/%x@h.example/x":     c.form,
+			"https://bot:hunter2 x@h.example/x":      c.form,
+		}
+		switch typ {
+		case "dnf_repository":
+			delete(wants, "https://bot:hunter2/%x@h.example/x") // accepted: only the host part is checked, since it can hold ${var}
+			wants["https://bot:hunter2 x@h.example/x"] = " must not contain whitespace"
+		case "flatpak_remote", "brew_tap":
+			wants["https://bot:hunter2/%x@h.example/x"] = " cannot be parsed as a URL"
+		}
+		for url, want := range wants {
+			for _, value := range []string{`"` + url + `"`, "var.s"} {
+				src := "variable \"s\" { sensitive = true }\n" + typ + " \"x\" {\n " + c.spec + "\n " + c.attr + " = " + value + "\n}\n"
+				text := printed(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": src})}, Facts: testFacts, Vars: map[string]string{"s": url}})
+				if !strings.Contains(text, typ+".x: "+c.attr+want) || strings.Contains(text, "hunter2") {
+					t.Errorf("%s = %s: want %q\n%s", c.attr, url, c.attr+want, text)
+				}
+			}
+		}
+	}
+}

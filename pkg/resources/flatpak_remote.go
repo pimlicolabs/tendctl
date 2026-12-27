@@ -50,14 +50,14 @@ func checkFlatpakURL(u string) error {
 	bad := strings.ContainsFunc(u, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 	scheme, _, _ := strings.Cut(u, "://")
 	if bad || !strings.Contains(u, "://") || scheme != "http" && scheme != "https" && scheme != "file" {
-		return fmt.Errorf("url %q must be an http, https or file URL, such as \"https://dl.flathub.org/repo/\"", u)
+		return badURL("url", u, "must be an http, https or file URL, such as \"https://dl.flathub.org/repo/\"")
 	}
 	p, err := url.Parse(u)
 	if err != nil {
-		return fmt.Errorf("url %q: %v", u, err)
+		return badURL("url", u, "cannot be parsed as a URL")
 	}
 	if p.User != nil {
-		return fmt.Errorf("url %q must not hold credentials: plans show it", u)
+		return loginError("url", "")
 	}
 	return nil
 }

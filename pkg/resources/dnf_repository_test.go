@@ -87,9 +87,9 @@ func TestDnfRepositoryNormalize(t *testing.T) {
 		"newline":           {func(s *DnfRepositorySpec) { s.URL = "https://h/x\ngpgcheck=0" }, "must not contain whitespace or control characters"},
 		"space in url":      {func(s *DnfRepositorySpec) { s.URL = "https://h/x y" }, "must not contain whitespace"},
 		"control":           {func(s *DnfRepositorySpec) { s.URL = "https://h/x\x00" }, "control characters"},
-		"user and password": {func(s *DnfRepositorySpec) { s.URL = "https://user:token@h.example.com/x" }, "must not hold credentials: plans show it"},
-		"token as user":     {func(s *DnfRepositorySpec) { s.URL = "https://token@h.example.com/x" }, "must not hold credentials"},
-		"user, no path":     {func(s *DnfRepositorySpec) { s.URL = "ftp://user@h.example.com" }, "must not hold credentials"},
+		"user and password": {func(s *DnfRepositorySpec) { s.URL = "https://user:token@h.example.com/x" }, "url holds a password or token, which plans and logs would show"},
+		"token as user":     {func(s *DnfRepositorySpec) { s.URL = "https://token@h.example.com/x" }, "url holds a password or token"},
+		"user, no path":     {func(s *DnfRepositorySpec) { s.URL = "ftp://user@h.example.com" }, "url holds a password or token"},
 		"empty key":         {func(s *DnfRepositorySpec) { s.Key = "" }, "key must be an ASCII-armored public key: export it with gpg --export --armor <key id>"},
 		"binary key":        {func(s *DnfRepositorySpec) { s.Key = string(binary) }, "gpg --export --armor <key id>"},
 		"armored file": {func(s *DnfRepositorySpec) {

@@ -86,11 +86,11 @@ func checkNpmSource(s string) error {
 		}
 	} else if u, err := url.Parse(s); err == nil && npmURL.MatchString(s) {
 		if hasCredentials(u) {
-			return fmt.Errorf("source %q holds credentials, which plans, state and logs would show: put them in .npmrc or a git credential helper, with a sensitive file", s)
+			return loginError("source", "put it in .npmrc or a git credential helper, with a sensitive file")
 		}
 		return nil
 	}
-	return fmt.Errorf("source %q must be the absolute path of a tarball (.tgz, .tar.gz or .tar) or a URL; write git@host:org/repo as git+ssh://git@host/org/repo", s)
+	return badURL("source", s, "must be the absolute path of a tarball (.tgz, .tar.gz or .tar) or a URL; write git@host:org/repo as git+ssh://git@host/org/repo")
 }
 
 // npmObserved holds the installed version only when the spec pins one, and

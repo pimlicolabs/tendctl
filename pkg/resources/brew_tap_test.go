@@ -20,7 +20,7 @@ func TestBrewTapNormalize(t *testing.T) {
 			t.Errorf("%+v: %v", s, err)
 		}
 	}
-	const credentials = "url must not hold credentials"
+	const login = "url holds a password or token, which plans and logs would show: put it in the git credentials of Homebrew's owner"
 	for _, tc := range []struct{ name, url, want string }{
 		{"tap", "", `name "tap" must be a tap's name as brew tap prints it`},
 		{"HashiCorp/tap", "", "in lowercase"},
@@ -28,9 +28,9 @@ func TestBrewTapNormalize(t *testing.T) {
 		{"a/b", "-x:y", "must be a URL that git clones from"},
 		{"a/b", "tools/tap", "must be a URL that git clones from"},
 		{"a/b", "https://e.com/a b", "must be a URL that git clones from"},
-		{"a/b", "https://token@e.com/x", credentials},
-		{"a/b", "https://u:p@e.com/x", credentials},
-		{"a/b", "ssh://u:p@e.com/x", credentials},
+		{"a/b", "https://token@e.com/x", login},
+		{"a/b", "https://u:p@e.com/x", login},
+		{"a/b", "ssh://u:p@e.com/x", login},
 		{"a/b", "https://u:secret@e.com:x/", "url cannot be parsed as a URL"},
 	} {
 		err := (&BrewTapSpec{Name: tc.name, URL: tc.url}).Normalize()

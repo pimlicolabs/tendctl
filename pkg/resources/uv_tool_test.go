@@ -81,8 +81,8 @@ func TestUvToolSpecNormalize(t *testing.T) {
 		{UvToolSpec{Name: "x", Source: "dist/x.whl"}, `source "dist/x.whl" must be an absolute path or a URL`},
 		{UvToolSpec{Name: "x", Source: "/opt/../x.whl"}, `source: path "/opt/../x.whl" is not clean; write "/x.whl"`},
 		{UvToolSpec{Name: "x", Source: "git@github.com:org/tool"}, `write git@host:org/repo as git+ssh://git@host/org/repo`},
-		{UvToolSpec{Name: "x", Source: "https://token@github.com/org/tool"}, `holds credentials`},
-		{UvToolSpec{Name: "x", Source: "git+https://u:p@github.com/org/tool"}, `holds credentials`},
+		{UvToolSpec{Name: "x", Source: "https://token@github.com/org/tool"}, `source holds a password or token`},
+		{UvToolSpec{Name: "x", Source: "git+https://u:p@github.com/org/tool"}, `source holds a password or token`},
 	} {
 		s := tc.spec
 		if err := s.Normalize(); err == nil || !strings.Contains(err.Error(), tc.want) {
