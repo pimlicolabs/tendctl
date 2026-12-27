@@ -44,7 +44,7 @@ type archiveEntry struct {
 	// mode holds permissions, setuid, setgid and sticky.
 	mode    fs.FileMode
 	modTime time.Time
-	// link is a symlink's target, or the name of a hard link's file.
+	// link is a symlink's target, or the name of the entry a hard link is to.
 	link string
 	// other names an entry of a kind tend does not extract.
 	other string
@@ -542,6 +542,16 @@ func (x *extraction) add(e archiveEntry) error {
 	if e.kind == kindOther {
 		return fmt.Errorf("%s: entry %q is a %s, which tend does not extract", x.source, e.name, e.other)
 	}
+	var target string
+	if e.kind == kindHardlink {
+		if target, err = x.linked(e); err != nil {
+			return err
+		}
+		// tar -cf x.tar f f writes f, and then f as a link to itself.
+		if target == rel {
+			return nil
+		}
+	}
 	// A later entry replaces an earlier file or symlink, as tar does.
 	switch was := x.types[rel]; {
 	case was == "dir" && e.kind == kindDir:
@@ -566,18 +576,34 @@ func (x *extraction) add(e archiveEntry) error {
 		x.types[rel] = "symlink"
 		return x.root.Lchown(rel, x.uid, x.gid)
 	case kindHardlink:
-		target, ok, err := entryPath(e.link, x.strip)
-		target = x.named(target)
-		if err != nil || !ok || x.types[target] != "file" {
-			return fmt.Errorf("%s: entry %q links to %q, which is not an earlier file", x.source, e.name, e.link)
-		}
+		// To a symlink itself, not to what it leads to, as GNU tar links.
 		if err := x.root.Link(target, rel); err != nil {
 			return err
 		}
-		x.types[rel], x.sums[rel] = "file", x.sums[target]
+		x.types[rel], x.sums[rel] = x.types[target], x.sums[target]
 		return nil
 	}
 	return x.file(rel, e)
+}
+
+// linked is the path of the entry that the hard link e is to: an earlier file
+// or symlink. add refuses a name that entryPath does, so none came before.
+func (x *extraction) linked(e archiveEntry) (string, error) {
+	why := "the archive does not have before it"
+	target, ok, err := entryPath(e.link, x.strip)
+	switch {
+	case ok:
+		target = x.named(target)
+		switch x.types[target] {
+		case "file", "symlink":
+			return target, nil
+		case "dir":
+			why = "is a directory"
+		}
+	case err == nil && x.strip > 0:
+		why = "strip_components removes"
+	}
+	return "", fmt.Errorf("%s: entry %q links to %q, which %s", x.source, e.name, e.link, why)
 }
 
 // mkdir makes a directory owned by the archive's owner; its mode is set
