@@ -25,19 +25,21 @@ func (h *host) tryApply(g *graph.Graph) (p *engine.Plan, logs []string, err erro
 
 // TestTriggerForWhatAPackageStarted installs nginx, whose package starts it on
 // Debian, before tend writes the site it serves: the same apply reloads it, and
-// leaves nothing to do. On the RHEL family tend starts it, and does no more.
+// leaves nothing to do. On the RHEL family tend starts it, and does no more. Then
+// the site moves: nginx refuses two default servers for one port, so the old
+// file has to be gone when it reloads.
 func TestTriggerForWhatAPackageStarted(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.absent("nginx*")
 		h.fixture("rm -rf /etc/nginx", "rm -rf /etc/nginx /var/log/nginx")
 		pkg := map[string]string{"debian": "apt_package", "rhel": "dnf_package"}[h.family]
-		cfg := func(answer string) *graph.Graph {
+		cfg := func(file, answer string) *graph.Graph {
 			return h.graph(pkg + ` "nginx" {
   name = "nginx"
 }
 file "site" {
-  path       = "/etc/nginx/conf.d/tend.conf"
-  content    = "server {\n  listen 8008;\n  return 200 '` + answer + `';\n}\n"
+  path       = "/etc/nginx/conf.d/` + file + `.conf"
+  content    = "server {\n  listen 8008 default_server;\n  return 200 '` + answer + `';\n}\n"
   depends_on = [` + pkg + `.nginx]
 }
 systemd_service "nginx" {
@@ -64,7 +66,7 @@ systemd_service "nginx" {
 			return strings.TrimSpace(h.sh("journalctl -q -b -u nginx -o cat --since -10min | grep -c '^Reloaded ' || true"))
 		}
 
-		p, logs, err := h.tryApply(cfg("one"))
+		p, logs, err := h.tryApply(cfg("app", "one"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,16 +86,103 @@ systemd_service "nginx" {
 		want(t, "the log", logged, wantLog)
 		want(t, "reloads", reloads(), wantReloads)
 		answers("one")
-		if p := h.plan(cfg("one")); !p.Done() || p.HasDrift() {
+		if p := h.plan(cfg("app", "one")); !p.Done() || p.HasDrift() {
 			t.Fatalf("not converged: %+v", p)
 		}
 
 		first := pid()
-		if got := summary(h.apply(cfg("two"))); got != "file.site:update systemd_service.nginx:trigger" {
+		if got := summary(h.apply(cfg("app", "two"))); got != "file.site:update systemd_service.nginx:trigger" {
 			t.Fatalf("got %s", got)
 		}
 		answers("two")
+		if got := summary(h.apply(cfg("web", "three"))); got != "file.site:replace systemd_service.nginx:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		answers("three")
 		want(t, "the main process", pid(), first)
+	})
+}
+
+// TestTriggerAfterAPathChanged: what a file triggers finds it at its new path
+// alone, also after an apply that failed before it deleted the old one.
+func TestTriggerAfterAPathChanged(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("moved")
+		h.sh("mkdir " + dir + "/conf")
+		cfg := func(name, between string) *graph.Graph {
+			return h.graph(between + `
+file "site" {
+  path    = "` + dir + "/conf/" + name + `"
+  content = "x"
+}
+exec "reader" {
+  command      = "ls ` + dir + `/conf > ` + dir + `/read && test $(ls ` + dir + `/conf | wc -l) -eq 1"
+  creates      = "` + dir + `/read"
+  undo         = "rm -f ` + dir + `/read"
+  triggered_by = file.site
+}`)
+		}
+		step := func(name, plan string) {
+			t.Helper()
+			want(t, "the plan", summary(h.apply(cfg(name, ""))), plan)
+			want(t, "what the exec read", h.sh("cat "+dir+"/read"), name+"\n")
+		}
+		step("app.conf", "file.site:create exec.reader:create")
+		step("web.conf", "file.site:replace exec.reader:trigger")
+
+		_, _, err := h.tryApply(cfg("www.conf", `
+exec "between" {
+  command      = "false"
+  creates      = "`+dir+`/never"
+  irreversible = true
+  depends_on   = file.site
+  triggers     = exec.reader
+}`))
+		if err == nil || !strings.Contains(err.Error(), "exec.between") {
+			t.Fatalf("err = %v", err)
+		}
+		want(t, "after the failure", h.sh("ls "+dir+"/conf"), "web.conf\nwww.conf\n")
+		step("www.conf", "file.site:delete exec.reader:trigger")
+	})
+}
+
+// TestTriggerLetsGoOfWhatIsReplaced: a service runs as a user and in a
+// filesystem that the config replaces. Neither can go before the service has
+// restarted as the new user, in the new filesystem.
+func TestTriggerLetsGoOfWhatIsReplaced(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		dir := h.scratch("held")
+		cfg := func(name string) *graph.Graph {
+			return h.graph(`
+group "app" {
+  name = "tend-` + name + `"
+}
+user "app" {
+  name = group.app.name
+}
+mount "data" {
+  path   = "` + dir + "/" + name + `"
+  source = "tmpfs"
+  fstype = "tmpfs"
+}
+systemd_service "s" {
+  name         = "tend-held"
+  unit_file    = <<-EOT
+    [Service]
+    User=${user.app.name}
+    WorkingDirectory=${mount.data.path}
+    ExecStart=/usr/bin/sleep infinity
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  restarted_by = [group.app, user.app, mount.data]
+}`)
+		}
+		h.apply(cfg("old"))
+		want(t, "the plan", summary(h.apply(cfg("new"))), "group.app:replace user.app:replace mount.data:replace systemd_service.s:update")
+		want(t, "the service runs as", h.sh("ps -o user= -p $(systemctl show -p MainPID --value tend-held)"), "tend-new\n")
+		want(t, "what is left of the old", h.sh("getent passwd tend-old; getent group tend-old; ls "+dir), "new\n")
 	})
 }
 

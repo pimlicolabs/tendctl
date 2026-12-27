@@ -129,6 +129,9 @@ var User = resource.Define[UserSpec, userObserved, userData]("user",
 	"A user account. Removing it deletes the account, and the group of its name unless a group resource manages it or it was there when tend created the user; the user's files stay. It fails while a process runs as the user, so neither root nor the user tend connects as is ever deleted.",
 	false, userImpl{})
 
+// DeleteUnused: userdel refuses a user who runs processes.
+func (userImpl) DeleteUnused() {}
+
 func (userImpl) ID(s *UserSpec) string { return s.Name }
 
 // Needs: a user's primary group is the group of its name, so a group

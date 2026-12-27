@@ -160,6 +160,9 @@ var Mount = resource.Define[MountSpec, mountObserved, mountData]("mount",
 	"A filesystem listed in /etc/fstab and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS. A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, unless /etc/fstab did not list that: then the apply fails until you unmount it. Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. The unmount of a network share waits 30 seconds at most for a server that does not answer. With fstab_only, only the line goes.",
 	false, mountImpl{})
 
+// DeleteUnused: umount refuses a filesystem with an open file.
+func (mountImpl) DeleteUnused() {}
+
 func (mountImpl) ID(s *MountSpec) string { return s.Path }
 
 // ManagedPaths keeps a purging directory out of the mount point: a

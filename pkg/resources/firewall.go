@@ -266,6 +266,10 @@ var FirewallPort = resource.Define[FirewallPortSpec, portObserved, struct{}]("fi
 	"An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on. It does not open the port on an interface, or to a source, that firewalld has in another zone. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one. Removing it deletes the rule, saved and live; the plan fails when that is the last rule letting new ssh connections in while the firewall is on and denies the rest, also when the firewall resource leaves the config too, as the firewall then stays on: turn the firewall off first, or keep the rule with on_remove = \"forget\". Rules that leave the config are deleted before new ones are added, so swapping that last rule for another resource's takes two applies.",
 	false, firewallPortImpl{})
 
+// DeleteUnused: Delete refuses the last rule for the port where sshd listens,
+// which its restart can change.
+func (firewallPortImpl) DeleteUnused() {}
+
 // ID is "<port>/<protocol>", and " from <source>" with a source.
 func (firewallPortImpl) ID(s *FirewallPortSpec) string {
 	id := s.Port + "/" + s.Protocol

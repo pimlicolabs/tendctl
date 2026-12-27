@@ -128,6 +128,12 @@ and a path before the directory that holds it. They go before anything is
 created, except what still needs something first: when someone deleted or
 broke `uv` by hand, a Python that uv installed is removed once the apply has put uv back.
 
+When a resource is replaced, such as a `file` that gets another `path`, the new one is
+mostly made first. The old one is then deleted before the [trigger](#triggers) actions of
+the resources that list it, so a service does not load both files, and otherwise at the end
+of the apply. Some can be in use until a service or container has restarted, such as a
+user, a mounted filesystem or a Docker image: the old one of these goes at the end.
+
 The plan also says what else a removal, or `absent`, takes along, under "takes along". One that
 cannot go ahead, or that would take what the config has to decide about, fails
 the plan before anything changes.

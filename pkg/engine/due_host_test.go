@@ -2,7 +2,9 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
@@ -262,5 +264,124 @@ func TestDueForARemovalThePlanDidNotSee(t *testing.T) {
 			t.Errorf("planned %s", actions(p))
 		}
 		h.runs(tc.ran, rs...)
+	}
+}
+
+// TestReplacedGoesBeforeWhatItTriggers: the old one of a replaced source goes
+// once the new one is there, and before a daemon that lists the source runs its
+// action, which would read both.
+func TestReplacedGoesBeforeWhatItTriggers(t *testing.T) {
+	site := func(key string) graph.Resource { return res(t, "site", key, "1") }
+	page := func(key string) graph.Resource { return res(t, "page", key, "1") }
+	instance := func(key string) graph.Resource { return res(t, `site["a"]`, key, "1") }
+	// An apply that fails does so at mid, between the source and the daemon.
+	mid := func(v string) graph.Resource { return res(t, "mid", "mid", v) }
+	d := daemon(t, "d", "d", "kv.site reload")
+	d.DependsOn = []string{"kv.mid"}
+	unlisted := daemon(t, "d", "d")
+	for _, tc := range []struct {
+		name                  string
+		before, failed, after []graph.Resource
+		plan, calls           string
+		ran, read             string
+	}{
+		{"replaced", []graph.Resource{site("app"), mid("1"), d}, nil, []graph.Resource{site("web"), mid("1"), d},
+			"kv.site:replace svc.d:trigger", "create web, delete app", "reload d", "mid=1 web=1"},
+		{"left by a failed apply", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{site("web"), mid("2"), d},
+			"kv.mid:update kv.site:delete svc.d:trigger", "update mid, delete app", "reload d", "mid=2 web=1"},
+		{"left by a failed apply, and replaced again", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{site("www"), mid("2"), d},
+			"kv.site:replace kv.mid:update kv.site:delete svc.d:trigger", "create www, update mid, delete web, delete app", "reload d", "mid=2 www=1"},
+		{"left by a failed apply, and renamed", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{page("web"), mid("2"), daemon(t, "d", "d", "kv.page reload", "kv.mid reload")},
+			"kv.site:delete kv.page:move kv.mid:update svc.d:trigger", "delete app, update mid", "reload d", "mid=2 web=1"},
+		{"left by a failed apply, and gone from the config", []graph.Resource{site("app"), mid("1"), d}, []graph.Resource{site("web"), mid("2"), d}, []graph.Resource{mid("2"), unlisted},
+			"kv.site:delete kv.site:delete kv.mid:update svc.d:trigger", "delete web, delete app, update mid", "reload d", "mid=2"},
+		{"one of a for_each", []graph.Resource{instance("app"), mid("1"), d}, nil, []graph.Resource{instance("web"), mid("1"), d},
+			`kv.site["a"]:replace svc.d:trigger`, "create web, delete app", "reload d", "mid=1 web=1"},
+		{"no longer listed", []graph.Resource{site("app"), mid("1"), d}, nil, []graph.Resource{site("web"), mid("1"), unlisted},
+			"kv.site:replace svc.d:trigger", "create web, delete app", "reload d", "mid=1 web=1"},
+		// The daemon has had its turn: the old one waits for the new one.
+		{"no longer listed, and later in the config", []graph.Resource{site("app"), mid("1"), d}, nil, []graph.Resource{unlisted, mid("1"), site("web")},
+			"kv.site:replace", "create web, delete app", "", "app=1 mid=1"},
+	} {
+		for _, claimsPath := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, a path %v", tc.name, claimsPath), func(t *testing.T) {
+				h := newDueHost(t)
+				h.engine.Registry["kv"] = resource.Define[kvSpec, kvObserved, kvData]("kv", "", claimsPath, dueSource{h.kv(), h})
+				h.apply(tc.before...)
+				if tc.failed != nil {
+					h.fail["update mid"] = "before"
+					h.fails(tc.failed...)
+				}
+				h.ran()
+				h.calls = nil
+				if got := actions(h.apply(tc.after...)); got != tc.plan {
+					t.Errorf("planned %s, want %s", got, tc.plan)
+				}
+				if got := strings.Join(h.calls, ", "); got != tc.calls {
+					t.Errorf("calls %s, want %s", got, tc.calls)
+				}
+				if ran := h.ran(); ran != tc.ran || h.read["d"] != tc.read {
+					t.Errorf("ran %q, read %q, want %q and %q", ran, h.read["d"], tc.ran, tc.read)
+				}
+				h.settled(tc.after...)
+			})
+		}
+	}
+}
+
+// lastSource and unusedSource are sources that a daemon holds until its action.
+type (
+	lastSource   struct{ dueSource }
+	unusedSource struct{ dueSource }
+)
+
+func (lastSource) DeleteLast()     {}
+func (unusedSource) DeleteUnused() {}
+
+// TestReplacedGoesAfterWhatHoldsIt: the removal of an image fails while a
+// container runs it, and that of a user while a service runs as them. The old one
+// of such a source goes after the action that lets go of it, and so does what the
+// old one was made from. A source that nothing holds still goes before.
+func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
+	for _, typ := range []string{"last", "unused"} {
+		held := func(key, dep string) graph.Resource {
+			r := resOfType(t, typ, "image", key, "1")
+			r.TriggeredBy = []string{dep}
+			return r
+		}
+		d := daemon(t, "d", "d", typ+".image restart", "kv.conf restart")
+		sources := func(repo, image, conf string) []graph.Resource {
+			return []graph.Resource{res(t, "repo", repo, "1"), held(image, "kv.repo"), res(t, "conf", conf, "1"), d}
+		}
+		for _, tc := range []struct {
+			name  string
+			after []graph.Resource
+			want  string
+		}{
+			{"alone", sources("r1", "i2", "c1"), "TYPE.image:replace svc.d:trigger TYPE.image:delete"},
+			{"with what it is made from", sources("r2", "i2", "c1"),
+				"kv.repo:replace TYPE.image:replace svc.d:trigger TYPE.image:delete kv.repo:delete"},
+			{"with one that nothing holds", sources("r1", "i2", "c2"),
+				"TYPE.image:replace kv.conf:replace kv.conf:delete svc.d:trigger TYPE.image:delete"},
+		} {
+			t.Run(typ+", "+tc.name, func(t *testing.T) {
+				h := newDueHost(t)
+				src := dueSource{h.kv(), h}
+				h.engine.Registry["last"] = resource.Define[kvSpec, kvObserved, kvData]("last", "", false, lastSource{src})
+				h.engine.Registry["unused"] = resource.Define[kvSpec, kvObserved, kvData]("unused", "", false, unusedSource{src})
+				h.apply(sources("r1", "i1", "c1")...)
+				var order []string
+				h.engine.OnEvent = func(e Event) {
+					if e.Kind == "start" {
+						order = append(order, e.Address+":"+string(e.Action))
+					}
+				}
+				h.apply(tc.after...)
+				if got, want := strings.Join(order, " "), strings.ReplaceAll(tc.want, "TYPE", typ); got != want {
+					t.Errorf("got  %s\nwant %s", got, want)
+				}
+				h.settled(tc.after...)
+			})
+		}
 	}
 }

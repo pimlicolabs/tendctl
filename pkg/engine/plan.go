@@ -798,21 +798,22 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return ch, nil
 	}
 
-	// Records that leave the config are deleted first, so what replaces
-	// them finds the host clear and a resource they triggered reacts to
-	// their removal; those of a resource.DeleteLast type go last, below,
-	// with what they depend on. Replaced records, and records deposed by an
-	// interrupted run, are deleted last, once their replacements exist; but
-	// a replaced path that is forgotten goes first too, as a record leaving
-	// the config does, so a purging directory removes what it leaves in the
-	// same apply, and so do a replaced path under a resource that puts its
-	// own back there (resource.Refiller) and one that a record going first
-	// must wait for (deleteOrder). A deleteFirst record goes right before
+	// Records whose resource left the config are deleted first, so what
+	// replaces them finds the host clear and a resource they triggered reacts
+	// to their removal; those of a resource.DeleteLast type go last, below,
+	// with what they depend on. Replaced records, by this run or one that was
+	// interrupted, are deleted last, once their replacements exist; but one
+	// that triggers an item goes before that item, whose action must not find
+	// the old beside the new. A replaced path that is forgotten goes first, as
+	// a record leaving the config does, so a purging directory removes what it
+	// leaves in the same apply, and so do a replaced path under a resource that
+	// puts its own back there (resource.Refiller) and one that a record going
+	// first must wait for (deleteOrder). A deleteFirst record goes right before
 	// the item it makes way for, and a path under a resource.Redirector's
 	// before that leads elsewhere.
 	orphan := map[*state.Record]bool{}
-	for addr, rec := range st.Resources {
-		orphan[rec] = byAddr[addr] == nil && !taken[rec]
+	for _, rec := range allRecords(st) {
+		orphan[rec] = byAddr[rec.Address] == nil && !taken[rec]
 	}
 	clears := map[*state.Record]*item{}
 	for _, it := range items {
@@ -833,24 +834,29 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// for the items, which may still use it. One that an item lists in
 	// triggered_by, now or at the last apply, goes before that item, whose
 	// trigger reacts to its removal, and a path that is refilled before the
-	// item that does so. One that depends on what someone deleted or changed
-	// by hand waits until the items have put that back: its removal may need
-	// it, as a cron_job's needs crontab.
+	// item that does so. A replaced record that an item after its replacement
+	// lists goes before that item too, unless the item may have to let go of it
+	// first (resource.DeleteUnused, resource.DeleteLast): then it stays until
+	// the end. One that depends on what someone deleted or changed by hand
+	// waits until the items have put that back: its removal may need it, as a
+	// cron_job's needs crontab.
 	arrange := func() ([][]*state.Record, map[*item]*item) {
-		triggering := map[string]int{}
 		leave := map[*state.Record]removal{}
-		for i, it := range slices.Backward(items) {
-			for _, src := range it.res.TriggeredBy {
-				triggering[src] = i
+		for i, it := range items {
+			if it.deleteFirst != nil {
+				leave[it.deleteFirst] = removal{at: i, by: i, trigger: last, clears: true}
 			}
-			if it.rec != nil {
-				for _, src := range it.rec.TriggeredBy {
-					triggering[src] = i
+		}
+		// triggered is the first item that rec triggers, of those after the
+		// item at its address, or last.
+		triggered := func(rec *state.Record) int {
+			names := graph.Names(rec.Address)
+			for i := slices.Index(items, byAddr[rec.Address]) + 1; i < last; i++ {
+				if items[i].lists(names) {
+					return i
 				}
 			}
-			if it.deleteFirst != nil {
-				leave[it.deleteFirst] = removal{at: i, by: i, clears: true}
-			}
+			return last
 		}
 		repaired := waitsForRepair(items, st)
 		waits := func(rec *state.Record) int {
@@ -865,7 +871,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 			t := e.Registry[rec.Type]
 			lasts := t != nil && t.DeletesLast()
-			rm := removal{at: last, from: waits(rec), by: last}
+			rm := removal{at: last, from: waits(rec), by: last, trigger: triggered(rec), held: lasts || !orphan[rec] && t != nil && t.DeletesUnused()}
 			if claims(rec) && forgets(rec) {
 				rm.at = 0
 			}
@@ -882,11 +888,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				} else {
 					rm.at = 0
 				}
-				for _, n := range graph.Names(rec.Address) {
-					if i, ok := triggering[n]; ok {
-						rm.by = min(rm.by, i)
-					}
-				}
+				rm.by = min(rm.by, rm.trigger)
 			}
 			leave[rec] = rm
 		}
@@ -1230,16 +1232,19 @@ func checkTriggerActions(t *resource.Type, r graph.Resource) error {
 // or taken over by an import first, is not checked: the host is not yet as
 // its removal finds it.
 func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
-	matched := map[*state.Record]bool{}
-	for _, it := range pl.items {
+	matched, place := map[*state.Record]bool{}, map[string]int{}
+	for i, it := range pl.items {
 		matched[it.rec] = it.unmarked
+		place[it.res.Address()] = i
 	}
 	c.RemovedLast = map[string]bool{}
 	// Without items, the first step is the last one too: nothing is applied
 	// before it.
-	if last := len(pl.items); last > 0 {
-		for _, rec := range pl.steps[last] {
-			c.RemovedLast[rec.Type+" "+rec.ID] = true
+	for step, recs := range pl.steps {
+		for _, rec := range recs {
+			if i, replaced := place[rec.Address]; replaced && step > i || step > 0 && step == len(pl.items) {
+				c.RemovedLast[rec.Type+" "+rec.ID] = true
+			}
 		}
 	}
 	byType := map[string][]*state.Record{}
@@ -1724,6 +1729,11 @@ type removal struct {
 	at   int // when it goes if nothing else matters
 	from int // it must not go sooner
 	by   int // it must not go later; this wins over from
+	// trigger is the item whose trigger action must not find it, or the last
+	// step. It counts as by does, but not for a record that is held, which the
+	// action may let go of, nor for one that must wait for such a record.
+	trigger int
+	held    bool
 	// clears: it goes at the end of step at, to make way for that item.
 	clears bool
 }
@@ -1753,7 +1763,8 @@ type removal struct {
 //     waits for its tool to come back would be gone when it does.
 //
 // A record that must go by a step, such as one a trigger lists, takes the
-// records it waits for with it, whatever those wait for.
+// records it waits for with it, whatever those wait for. A replaced one that a
+// trigger lists stays instead when one of those is held.
 func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, types resource.Registry) [][]*state.Record {
 	recs := slices.SortedFunc(maps.Keys(leave), func(a, b *state.Record) int {
 		if a.Serial != b.Serial {
@@ -1811,11 +1822,22 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		visit(r)
 	}
 
+	// held holds the records that are held, or wait for one that is.
+	held := map[*state.Record]bool{}
+	for _, r := range order {
+		held[r] = held[r] || leave[r].held
+		for _, other := range after[r] {
+			held[other] = held[other] || held[r]
+		}
+	}
 	// by is the last step each record can go at: its own, or that of a
 	// record that waits for it.
 	by := map[*state.Record]int{}
 	for _, r := range recs {
 		by[r] = leave[r].by
+		if !held[r] {
+			by[r] = min(by[r], leave[r].trigger)
+		}
 	}
 	for _, r := range slices.Backward(order) {
 		for _, other := range before[r] {

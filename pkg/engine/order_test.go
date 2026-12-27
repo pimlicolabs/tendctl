@@ -600,6 +600,12 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 				cleared[k] = true
 				leave[r] = removal{at: k, by: k, clears: true}
 			}
+			rm := leave[r]
+			rm.trigger, rm.held = last, rnd.IntN(8) == 0
+			if rnd.IntN(4) == 0 {
+				rm.trigger = rnd.IntN(last)
+			}
+			leave[r] = rm
 		}
 		cyclic := seed%4 == 0
 		if cyclic {
@@ -621,11 +627,18 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 		if cyclic {
 			continue
 		}
+		// held reports whether r, or one that it waits for, is held.
+		var held func(r *state.Record) bool
+		held = func(r *state.Record) bool {
+			return leave[r].held || slices.ContainsFunc(recs, func(o *state.Record) bool {
+				return slices.Contains(o.DependsOn, r.Address) && held(o)
+			})
+		}
 		// forced reports whether r, or one that waits for it, had to go
 		// before step.
 		var forced func(r *state.Record, step int) bool
 		forced = func(r *state.Record, step int) bool {
-			return leave[r].by < step || slices.ContainsFunc(r.DependsOn, func(d string) bool {
+			return leave[r].by < step || leave[r].trigger < step && !held(r) || slices.ContainsFunc(r.DependsOn, func(d string) bool {
 				i := slices.IndexFunc(recs, func(o *state.Record) bool { return o.Address == d })
 				return forced(recs[i], step)
 			})
@@ -640,6 +653,8 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 				t.Errorf("seed %d: %s goes at %d, later than %d", seed, r.Address, step[r.Address], l.by)
 			} else if step[r.Address] < l.from && !forced(r, l.from) {
 				t.Errorf("seed %d: %s goes at %d, sooner than %d", seed, r.Address, step[r.Address], l.from)
+			} else if step[r.Address] > l.trigger && !held(r) {
+				t.Errorf("seed %d: %s goes at %d, after what it triggers at %d", seed, r.Address, step[r.Address], l.trigger)
 			}
 		}
 	}

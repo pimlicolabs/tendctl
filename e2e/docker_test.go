@@ -484,7 +484,7 @@ docker logout localhost:5000`)
 		image := func(v, attrs string) string {
 			return "docker_image \"app\" {\n  name = \"localhost:5000/app:" + v + "\"\n  depends_on = [docker_login.r]\n" + attrs + "}\n"
 		}
-		const run = "docker_container \"app\" {\n  name = \"app\"\n  image = docker_image.app.name\n}\n"
+		const run = "docker_container \"app\" {\n  name = \"app\"\n  image = docker_image.app.name\n  triggered_by = docker_image.app\n}\n"
 		// Its password is a secret, so what docker prints is only shown when asked for.
 		h.fails(h.graph(dockerProvider+login("wrong")), "docker_login.r: docker: exit status 1 (output hidden)\nThe output is hidden")
 		h.target.(*target.Remote).Reveal = true
@@ -496,7 +496,8 @@ docker logout localhost:5000`)
 			t.Errorf("the plan has the password: %s", raw)
 		}
 
-		// Another version: the old image goes once the container has moved on.
+		// Another version: the old image goes once the container has moved on,
+		// though it triggers the container.
 		want(t, "another version", summary(h.apply(h.graph(dockerProvider+login("right")+image("2", "")+run))), "docker_image.app:replace docker_container.app:update")
 		want(t, "images", h.sh("docker image ls --format '{{.Tag}}' localhost:5000/app"), "2\n")
 
