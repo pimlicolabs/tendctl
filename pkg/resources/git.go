@@ -346,7 +346,7 @@ type gitRepoImpl struct{}
 
 // GitRepo manages a git checkout.
 var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_repo",
-	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
+	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
 	true, gitRepoImpl{})
 
 func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
@@ -557,12 +557,74 @@ func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, 
 	return updateRepo(c, s, cur, live)
 }
 
+// Preview shows nothing. It fails the plan of an update that would drop
+// commits, which updateRepo refuses too.
+func (gitRepoImpl) Preview(c *resource.Ctx, s *GitRepoSpec) (resource.Preview, error) {
+	if there, err := hasCheckout(s.Path); err != nil || !there || ignored(c, "commit") {
+		return resource.Preview{}, nil // an error is of what makes way for the clone
+	}
+	err := refuseLocalCommits(c, s)
+	if cannotAsk(err, s.User) != "" {
+		err = nil // the same apply may install git or create the user
+	}
+	return resource.Preview{}, err
+}
+
+// refuseLocalCommits fails when moving the checkout to what the spec names
+// would drop commits: those of HEAD, which moves, and of the spec's branch,
+// which is reset, that nothing else holds. Local changes that are not committed
+// are for git to refuse.
+//
+// What the remote had is no local commit, also after its history was
+// rewritten. So this goes by the remote's branches as they were last fetched,
+// and comes before a fetch. The commit of the last apply came from the remote
+// too: a fetch since, or a pinned commit that no branch or tag holds, can leave
+// it without a ref.
+func refuseLocalCommits(c *resource.Ctx, s *GitRepoSpec) error {
+	args := []string{"-C", s.Path, "rev-list", "--oneline", "--ignore-missing", "HEAD"}
+	if !s.pinned() {
+		args = append(args, "refs/heads/"+s.Branch)
+	}
+	// The apply also resets the spec's tag, when it has one.
+	args = append(args, "--not", "--exclude="+s.Branch, "--branches", "--exclude="+s.Tag, "--tags", "--remotes")
+	if last, _ := c.Recorded["commit"].(string); gitCommitID.MatchString(last) {
+		args = append(args, last)
+	}
+	out, err := gitAs(c, s.User, args...)
+	if err != nil || out == "" {
+		return err
+	}
+	// The checkout moves to the remote's commit, which can have them: that of
+	// the tag, or one that was pushed from elsewhere.
+	to, err := gitRepoImpl{}.Desired(c, s)
+	if err != nil {
+		return err
+	}
+	out, err = gitAs(c, s.User, append(args, to.Commit)...)
+	if err != nil || out == "" {
+		return err
+	}
+	var commits []string
+	for line := range strings.Lines(out) {
+		id, subject, _ := strings.Cut(strings.TrimSpace(line), " ")
+		commits = append(commits, fmt.Sprintf("%s %q", id, c.Shown(subject)))
+	}
+	newest, _, _ := strings.Cut(commits[0], " ")
+	return fmt.Errorf("%s has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: %s; push them, put them on another branch (git branch <name> %s), or drop them yourself (git reset --hard <commit>)",
+		s.Path, strings.Join(atMost(commits), ", "), newest)
+}
+
 // updateRepo points origin at the URL and checks out what the spec names,
 // each where cur differs from the config: live, what is there, is something
 // else than cur only where the lifecycle ignores it.
 func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) error {
 	if err := s.refuseRootWork(c); err != nil {
 		return err
+	}
+	if !ignored(c, "commit") {
+		if err := refuseLocalCommits(c, s); err != nil {
+			return err
+		}
 	}
 	from := "origin"
 	if cur.URL != s.URL {

@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes.
 
-For a repository to push to, use `git_bare_repo`.
+A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. For a repository to push to, use `git_bare_repo`.
 
-Removing it deletes the checkout, local changes included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.
+Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.
 
 Works on Linux and macOS.
 

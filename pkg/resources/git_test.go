@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -411,7 +412,7 @@ func gitConverged(t *testing.T, s *GitRepoSpec, commit string) {
 func TestGitRepoMoves(t *testing.T) {
 	r := newGitRemote(t)
 	r.git("tag", "tip")
-	path := filepath.Join(t.TempDir(), "app")
+	path, at := filepath.Join(t.TempDir(), "app"), r.two
 	if _, err := (gitRepoImpl{}).Create(gitCtx(), r.spec(path, "", "", ""), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -440,10 +441,155 @@ func TestGitRepoMoves(t *testing.T) {
 		if cur == want {
 			t.Fatalf("%+v: no change planned from %+v", to, cur)
 		}
-		if err := (gitRepoImpl{}).Update(gitCtx(), s, cur, gitRepoData{}); err != nil {
+		// No branch or tag holds the hidden commit: the last apply does.
+		c := gitCtx()
+		c.Recorded = map[string]any{"commit": at}
+		if err := (gitRepoImpl{}).Update(c, s, cur, gitRepoData{}); err != nil {
 			t.Fatalf("%+v: %v", to, err)
 		}
 		gitConverged(t, s, to.at)
+		at = to.at
+	}
+}
+
+// TestGitRepoLocalCommits: the plan and the apply refuse to move a checkout
+// away from commits that nothing else holds, and name them.
+func TestGitRepoLocalCommits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// script runs in a checkout of main, which the last apply left at the
+		// commit two. commit makes a commit, there or in the remote.
+		script string
+		// The config then says one of these. at is a commit by any name.
+		branch, tag, at string
+		// lost are the subjects of the commits that the error names, newest
+		// first.
+		lost []string
+	}{
+		{"on the branch", `commit . a; commit . 'b "c"'`, "main", "", "", []string{`b "c"`, "a"}},
+		{"on the branch, with a newer remote", `commit . a; commit $remote three`, "main", "", "", []string{"a"}},
+		{"on the branch, while another is checked out", `commit . a; git checkout -q -b other v1`, "main", "", "", []string{"a"}},
+		{"detached, back to the branch", `git checkout -q --detach; commit . a`, "main", "", "", []string{"a"}},
+		{"detached, to a tag", `git checkout -q --detach v1; commit . a`, "", "v1", "", []string{"a"}},
+		{"detached, to a commit", `git checkout -q --detach; commit . a`, "", "", "v1^{commit}", []string{"a"}},
+		{"detached, to one of them", `git checkout -q --detach; commit . a; commit . b`, "", "", "HEAD~1", []string{"b"}},
+		{"with the tag that the apply fetches", `git checkout -q --detach; commit . a; git tag -f v1`, "", "v1", "", []string{"a"}},
+
+		{"on the branch, to a tag", `commit . a`, "", "v1", "", nil},
+		{"on another branch too", `commit . a; git branch keep`, "main", "", "", nil},
+		{"with another tag", `commit . a; git tag keep`, "main", "", "", nil},
+		{"pushed to another branch", `commit . a; git push -q origin HEAD:refs/heads/topic`, "main", "", "", nil},
+		{"pushed from elsewhere", `commit . a; git -C $remote pull -q --ff-only $PWD main`, "main", "", "", nil},
+		{"rolled back", `git reset -q --hard HEAD~1`, "main", "", "", nil},
+		{"none, and the remote's history is rewritten", `git -C $remote reset -q --hard v1; commit $remote three`, "main", "", "", nil},
+		{"none, and the rewritten history is fetched", `git -C $remote reset -q --hard v1; commit $remote three; git fetch -q`, "main", "", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newGitRemote(t)
+			path := filepath.Join(t.TempDir(), "app")
+			if _, err := (gitRepoImpl{}).Create(gitCtx(), r.spec(path, "main", "", ""), nil); err != nil {
+				t.Fatal(err)
+			}
+			script := exec.Command("sh", "-ec", `commit() { git -C "$1" commit -q --allow-empty -m "$2"; }`+"\n"+tc.script)
+			script.Dir, script.Env = path, append(os.Environ(), "remote="+r.dir)
+			if out, err := script.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			git := func(args ...string) string { t.Helper(); return gitIn(t, path, args...) }
+			if tc.at != "" {
+				tc.at = git("rev-parse", tc.at)
+			}
+			s := r.spec(path, tc.branch, tc.tag, tc.at)
+			c := gitCtx()
+			c.Recorded = map[string]any{"commit": r.two}
+			refs := func() string { t.Helper(); return git("for-each-ref") + "\n" + git("rev-parse", "HEAD") }
+			before := refs()
+			_, planned := gitRepoImpl{}.Preview(c, s)
+			if got := refs(); got != before {
+				t.Fatalf("the plan changed the checkout from\n%s\nto\n%s", before, got)
+			}
+			// Nothing is changed when the apply fails, the URL neither.
+			s.URL = strings.Replace(s.URL, "file://", "file://localhost", 1)
+			cur, _, err := gitRepoImpl{}.Read(c, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			applied := gitRepoImpl{}.Update(c, s, cur, gitRepoData{})
+			if len(tc.lost) == 0 {
+				if planned != nil || applied != nil {
+					t.Fatalf("plan: %v\napply: %v", planned, applied)
+				}
+				want, err := gitRepoImpl{}.Desired(c, s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gitConverged(t, s, want.Commit)
+				return
+			}
+			var commits []string
+			for _, subject := range tc.lost {
+				id := git("log", "--all", "--reflog", "--format=%h", "--fixed-strings", "--grep="+subject)
+				commits = append(commits, fmt.Sprintf("%s %q", id, subject))
+			}
+			id, _, _ := strings.Cut(commits[0], " ")
+			want := path + " has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: " +
+				strings.Join(commits, ", ") + "; push them, put them on another branch (git branch <name> " + id + "), or drop them yourself (git reset --hard <commit>)"
+			for _, err := range []error{planned, applied} {
+				if err == nil || err.Error() != want {
+					t.Errorf("error %v\nwant  %s", err, want)
+				}
+			}
+			if got := refs(); got != before {
+				t.Errorf("the checkout changed from\n%s\nto\n%s", before, got)
+			}
+			if got := git("config", "remote.origin.url"); got != "file://"+r.dir {
+				t.Errorf("origin is now %s", got)
+			}
+			// What the lifecycle ignores does not move.
+			c.Ignored = map[string]any{"commit": r.two}
+			if _, err := (gitRepoImpl{}).Preview(c, s); err != nil {
+				t.Errorf("ignored: %v", err)
+			}
+			if err := (gitRepoImpl{}).Update(c, s, cur, gitRepoData{}); err != nil {
+				t.Errorf("ignored: %v", err)
+			}
+			if got := refs(); got != before {
+				t.Errorf("ignored, the checkout changed from\n%s\nto\n%s", before, got)
+			}
+			// A subject can have the sensitive value that the resource holds.
+			c.Ignored, c.HideOutput = nil, true
+			if _, err := (gitRepoImpl{}).Preview(c, s); err == nil || !strings.Contains(err.Error(), id+` "(output hidden)"`) {
+				t.Errorf("a resource with a sensitive value: %v", err)
+			}
+		})
+	}
+}
+
+// TestGitRepoAdoptedCommits: without a last apply that says what came from the
+// remote, a checkout has no local commits when it is a clone of the tag alone,
+// nor when the remote's history was rewritten since.
+func TestGitRepoAdoptedCommits(t *testing.T) {
+	r := newGitRemote(t)
+	path := filepath.Join(t.TempDir(), "app")
+	for _, at := range []struct{ branch, tag string }{{"", "v1"}, {"main", ""}} {
+		s := r.spec(path+at.tag, at.branch, at.tag, "")
+		want := r.one
+		gitIn(t, r.dir, "clone", "-q", "--depth=1", "--branch="+at.branch+at.tag, s.URL, s.Path)
+		if at.branch != "" {
+			r.git("reset", "-q", "--hard", r.one)
+			want = r.commit("three")
+		}
+		cur, ok, err := gitRepoImpl{}.Read(gitCtx(), s)
+		if err != nil || !ok {
+			t.Fatalf("%+v: %v, %v", at, ok, err)
+		}
+		if _, err := (gitRepoImpl{}).Preview(gitCtx(), s); err != nil {
+			t.Fatalf("%+v: %v", at, err)
+		}
+		if _, err := (gitRepoImpl{}).Create(gitCtx(), s, &cur); err != nil {
+			t.Fatalf("%+v: %v", at, err)
+		}
+		gitConverged(t, s, want)
 	}
 }
 

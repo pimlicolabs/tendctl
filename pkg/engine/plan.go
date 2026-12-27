@@ -737,8 +737,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 
 		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
 			c.Ignored = it.settled
+			if it.continues() {
+				c.Recorded = it.rec.Observed
+			}
 			pv, err := it.typ.Preview(c, it.spec)
-			c.Ignored = nil
+			c.Ignored, c.Recorded = nil, nil
 			if err != nil {
 				return nil, fmt.Errorf("%s: preview: %w", addr, err)
 			}
