@@ -478,6 +478,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		absent, forced := akSpec(t, testEd25519, true), akSpec(t, testEd25519, false, "no-pty", `Command="x"`)
 		plain, ca := akSpec(t, testEd25519, false), akSpec(t, testEd25519, false, "Cert-authority")
 		asWanted := authorizedKeyObserved{Options: []string{"no-pty", `Command="x"`}, Lines: 1}
+		twoLines := authorizedKeyObserved{Options: []string{}, Lines: 2}
 		for _, tc := range []struct {
 			user    string
 			spec    *AuthorizedKeySpec
@@ -508,6 +509,8 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			{"app", ca, nil, testEd25519 + "\n", "Cert-authority " + testEd25519 + "\n", false},
 			// The options are as the update is to leave them (ignore_changes).
 			{"root", forced, &asWanted, testEd25519 + "\n", testEd25519 + "\n", false},
+			// The first line of a key stays, whatever it lets in, and the others go.
+			{"root", plain, &twoLines, `command="x" ` + testEd25519 + "\n" + testEd25519 + "\n", "deleting a line of the last key that logs in from " + file + " could lock root out", true},
 		} {
 			mustWrite(t, file, tc.content, 0o600)
 			s := *tc.spec
@@ -893,6 +896,7 @@ func TestAuthorizedKeyPlanKeepsTheLast(t *testing.T) {
 		{name: "made absent, no home", config: keys{absent("gone", ed)}},
 		{name: "to run a command", content: ed, config: keys{key("root", ed, "no-pty", forced)}, refused: "setting command on the last key"},
 		{name: "to run a command, ignored", content: ed, config: keys{key("root", ed, forced)}, ignored: map[string]any{"options": nil}},
+		{name: "ignored options, one line of two to go", content: forced + " " + ed + "\n" + ed, config: keys{key("root", ed)}, ignored: map[string]any{"options": nil}, refused: "deleting a line of the last key that logs in"},
 		{name: "to run a command, new", content: "# none", config: keys{key("root", ed, forced)}},
 		{name: "other options", content: ed, config: keys{key("root", ed, "restrict")}},
 		{name: "to be a CA", content: ed, config: keys{key("root", ed, "no-pty", ca)}, refused: toCA},

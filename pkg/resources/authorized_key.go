@@ -709,7 +709,7 @@ func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec, current *authori
 	edit := func(old []byte) ([]byte, error) {
 		out := s.converge(old, current)
 		if guarded(s.User, loginUser()) && lastLogin(logins(old), logins(out)) {
-			return nil, s.refuseLastKey(filepath.Join(r.Name(), authorizedKeysName))
+			return nil, s.refuseLastKey(filepath.Join(r.Name(), authorizedKeysName), old, out)
 		}
 		return out, nil
 	}
@@ -791,8 +791,9 @@ func (authorizedKeyImpl) Preview(c *resource.Ctx, s *AuthorizedKeySpec) (resourc
 		o.Options = s.options()
 		current = &o
 	}
-	if f.change(s.converge(f.content, current)) {
-		return resource.Preview{}, s.refuseLastKey(f.path)
+	old := f.content
+	if out := s.converge(old, current); f.change(out) {
+		return resource.Preview{}, s.refuseLastKey(f.path, old, out)
 	}
 	return resource.Preview{}, nil
 }
@@ -854,13 +855,16 @@ func lastKeyRefusal(done, path, user string) string {
 	return fmt.Sprintf("%s the last key that logs in from %s could lock %s out of the host", done, path, user)
 }
 
-// refuseLastKey is the error of an absent, or an option, that would take the
-// last key at path, and says how to go on.
-func (s *AuthorizedKeySpec) refuseLastKey(path string) error {
+// refuseLastKey is the error of a change from old to out that would take the last
+// key at path, and says how to go on. When the key's first line keeps its options,
+// only other lines of the key go.
+func (s *AuthorizedKeySpec) refuseLastKey(path string, old, out []byte) error {
 	const first = ": add another key first, in an apply of its own, and log in with it"
 	switch {
 	case s.Absent:
 		return errors.New(lastKeyRefusal("deleting", path, s.User) + first + ". To leave no key at all, replace this resource with a file that has absent = true and this path")
+	case slices.Equal(observeKey(old, s).Options, observeKey(out, s).Options):
+		return errors.New(lastKeyRefusal("deleting a line of", path, s.User) + first)
 	case forcesCommand(s.Options):
 		return errors.New(lastKeyRefusal("setting command on", path, s.User) + first)
 	}
