@@ -233,6 +233,7 @@ One cause reads the same in every type:
 | No tool to remove with | `<tool> is needed to remove <type> "<id>": remove it before <tool> (depends_on), or forget it with a removed block (on_remove = "forget")` |
 | Old tool | `<tool> <version> is too old: <type> needs <min> or later` |
 | Root's Python that others can change | `root runs no Python in <path>, as not only root can change it (<who>): ...`, which says to build it anew, or what else puts it right; for an interpreter that the config names, `root does not run <python>, as not only root can change it (<who>): set python to one that only root can change, or user to the user it is for` (`python_trust.go`) |
+| Installed by hand from elsewhere | `<name> was installed from <origin>, which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first` (`otherOrigin`) |
 | Excluded attributes | `absent excludes <attributes>` |
 | Kept, or waiting (log) | `keeping <x>: <y> needs it`; `waiting: <reason>`, once per reason |
 

@@ -460,3 +460,39 @@ func TestProbeRealPython(t *testing.T) {
 		t.Errorf("probe of %s = %q, %q, %q; want the file %s", python, v, home, exe, real)
 	}
 }
+
+// TestParseDirectURL: the files that pip 26.3 and uv 0.14 write.
+func TestParseDirectURL(t *testing.T) {
+	for content, want := range map[string]string{
+		`{"archive_info": {"hash": "sha256=4a7a", "hashes": {"sha256": "4a7a"}}, "url": "file:///srv/x-1.0-py3-none-any.whl"}`:                          "/srv/x-1.0-py3-none-any.whl",
+		`{"url":"file:///srv/my%20wheels/x-1.0.tar.gz","archive_info":{}}`:                                                                              "/srv/my wheels/x-1.0.tar.gz",
+		`{"dir_info": {}, "url": "file:///srv/x"}`:                                                                                                      "/srv/x",
+		`{"url":"file:///srv/x","dir_info":{"editable":true}}`:                                                                                          "/srv/x",
+		`{"archive_info": {}, "url": "https://example.org/x-1.0-py3-none-any.whl"}`:                                                                     "https://example.org/x-1.0-py3-none-any.whl",
+		`{"url":"https://example.org/x.tar.gz","archive_info":{},"subdirectory":"sub/dir"}`:                                                             "https://example.org/x.tar.gz#subdirectory=sub/dir",
+		`{"url": "https://github.com/org/x", "vcs_info": {"commit_id": "987c", "vcs": "git"}}`:                                                          "git+https://github.com/org/x",
+		`{"url":"file:///srv/x","vcs_info":{"vcs":"git","commit_id":"ca1b","requested_revision":"v1"}}`:                                                 "git+file:///srv/x@v1",
+		`{"subdirectory": "sub/dir", "url": "ssh://git@github.com/org/x", "vcs_info": {"commit_id": "987c", "requested_revision": "v2", "vcs": "git"}}`: "git+ssh://git@github.com/org/x@v2#subdirectory=sub/dir",
+	} {
+		if got, err := parseDirectURL(content); err != nil || got != want {
+			t.Errorf("parseDirectURL(%s) = %q, %v; want %q", content, got, err, want)
+		}
+	}
+	if _, err := parseDirectURL("{"); err == nil {
+		t.Error("a broken file is read")
+	}
+}
+
+func TestRedactSource(t *testing.T) {
+	for source, want := range map[string]string{
+		"/srv/x-1.0-py3-none-any.whl":                       "/srv/x-1.0-py3-none-any.whl",
+		"git+https://github.com/org/x@v1":                   "git+https://github.com/org/x@v1",
+		"git+ssh://git@github.com/org/x@v1#subdirectory=a":  "git+ssh://git@github.com/org/x@v1#subdirectory=a",
+		"git+https://t0ken@github.com/org/x@v1":             "git+https://****@github.com/org/x@v1",
+		"https://alice:s3cret@example.org/x.whl?sig=s3cret": "https://alice:****@example.org/x.whl?****",
+	} {
+		if got := redactSource(source); got != want {
+			t.Errorf("redactSource(%q) = %q, want %q", source, got, want)
+		}
+	}
+}

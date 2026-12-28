@@ -535,6 +535,97 @@ pip_package "six" {
 	})
 }
 
+// TestPipPackageAdoptedOrigin: a package that a person installed from a file is
+// not taken from the index instead, where one of its name and version is too, when
+// a trigger reinstalls it.
+func TestPipPackageAdoptedOrigin(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-origin"
+		h.pipVenv(venv, "root", false)
+		pipAdoptedOrigin(h, venv, "pip", "root", venv+"/bin/python -m pip --disable-pip-version-check")
+	})
+}
+
+func TestPipPackageUvAdoptedOrigin(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-uvorigin"
+		uv, owner := pipUv(h, "/opt/tend-pip-uvorigin-tools", venv)
+		pipAdoptedOrigin(h, venv, "uv", owner, "VIRTUAL_ENV="+venv+" "+uv+" pip")
+	})
+}
+
+// pipAdoptedOrigin does so with installer in owner's venv, where pip is the
+// command of its installer.
+func pipAdoptedOrigin(h *host, venv, installer, owner, pip string) {
+	t := h.t
+	t.Helper()
+	// Its module has a main, which the index's has not.
+	file, data := pipxWheel("six", "1.16.0", "")
+	wheel := h.wheel(h.scratch("pip-origin"), file, data)
+	run := func(cmd string) {
+		t.Helper()
+		if owner == "root" {
+			h.sh(cmd)
+		} else {
+			h.as(owner, cmd)
+		}
+	}
+	run(pip + " install -q " + wheel)
+	marker := venv + ".marker"
+	h.fixture("true", "rm -f "+marker)
+	cfg := func(content, source string) *graph.Graph {
+		return h.graph(`
+file "marker" {
+  path    = "` + marker + `"
+  content = "` + content + `"
+}
+pip_package "six" {
+  venv         = "` + venv + `"
+  name         = "six"
+  installer    = "` + installer + `"
+  triggered_by = [file.marker]
+  ` + source + `
+}`)
+	}
+	theirs := func() bool {
+		return h.root("grep -q 'def main' "+venv+"/lib/python3*/site-packages/six.py").Run() == nil
+	}
+	refused := func(what string, g *graph.Graph) {
+		t.Helper()
+		want := "six was installed from " + wheel + ", which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first"
+		if err := pipApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %s", what, err, want)
+		}
+		if !theirs() {
+			t.Fatalf("%s: six is the index's now", what)
+		}
+	}
+
+	// The file that triggers it is made in the apply that adopts it.
+	refused("triggered as it is adopted", cfg("1", ""))
+	refused("the trigger that is still due", cfg("1", ""))
+	h.apply(cfg("1", `source = "`+wheel+`"`))
+	if !theirs() {
+		t.Fatal("not installed from source")
+	}
+	refused("without its source again", cfg("2", ""))
+
+	// Uninstalled by hand, it comes from the index, and a trigger's reinstall
+	// too.
+	yes := " -y"
+	if installer == "uv" {
+		yes = ""
+	}
+	run(pip + " uninstall -q" + yes + " six")
+	h.apply(cfg("2", ""))
+	if pipInstalled(h, venv, "six") == "" || theirs() {
+		t.Fatal("not installed from the index")
+	}
+	if got := summary(h.apply(cfg("3", ""))); got != "file.marker:update pip_package.six:trigger" {
+		t.Fatalf("got %s", got)
+	}
+}
+
 // pipSdist writes, as a fixture, an sdist of tendpipdemo version at
 // dir/tendpipdemo-1.0.tar.gz, whatever the version, whose module holds
 // VALUE = value: each call rebuilds it at that path. pip keeps the wheel
@@ -1250,6 +1341,25 @@ pip_package "urllib3" {
 		logs = pipApplyLogs(h, h.graph(""))
 		if want := "keeping junit-xml in " + venv + ": its Python cannot tell what extras need it (importlib.metadata comes with Python 3.8)"; !slices.Contains(logs, want) {
 			t.Fatalf("logs %q, want %q", logs, want)
+		}
+
+		// Where a package came from is found without importlib.metadata.
+		file, data := pipxWheel("tend-pip-nine", "1.0", "")
+		wheel := h.wheel(h.scratch("pip-nine"), file, data)
+		h.sh(venv + "/bin/python -m pip install -q --disable-pip-version-check " + wheel)
+		h.fixture("true", "rm -f "+venv+".marker")
+		err = pipApplyErr(h, h.graph(`
+file "marker" {
+  path    = "`+venv+`.marker"
+  content = "1"
+}
+pip_package "nine" {
+  venv         = "`+venv+`"
+  name         = "tend-pip-nine"
+  triggered_by = [file.marker]
+}`))
+		if want := "tend-pip-nine was installed from " + wheel + ", which a reinstall by tend would replace"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want %s", err, want)
 		}
 	})
 }
