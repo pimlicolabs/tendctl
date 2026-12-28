@@ -104,17 +104,30 @@ func TestMountFstabOnly(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before := mountFstabSum(h)
-		cfg := func(path, options string) *graph.Graph {
-			return h.graph(`
+		src := func(path, options string) string {
+			return `
 mount "x" {
   path       = "` + path + `"
   source     = "tmpfs"
   fstype     = "tmpfs"
   options    = [` + options + `]
   fstab_only = true
-}`)
+}`
 		}
+		cfg := func(path, options string) *graph.Graph { return h.graph(src(path, options)) }
 		const line = "tmpfs /mnt/tend-fstab-only tmpfs noauto,size=8m 0 0"
+		// The plan prints the line that each new entry adds to an fstab, and not
+		// the whole of one that tend makes.
+		out, err := h.tend(h.config(src("/mnt/tend-fstab-only", `"noauto", "size=8m"`)+`
+swap_file "s" {
+  path = "/tend-fstab-swapfile"
+  size = "16M"
+}`), "plan")
+		for _, l := range []string{line, "/tend-fstab-swapfile none swap sw 0 0"} {
+			if err != nil || strings.Contains(out, "\n        +"+l+"\n") != (before != "none\n") {
+				t.Fatalf("tend plan prints %q? fstab before: %s; %v\n%s", l, before, err, out)
+			}
+		}
 		g := cfg("/mnt/tend-fstab-only", `"noauto", "size=8m"`)
 		p := h.apply(g)
 		if got := summary(p); got != "mount.x:create" {

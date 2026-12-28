@@ -342,7 +342,7 @@ func (r *remote) Needs(s any) []resource.Need {
 
 func (r *remote) Read(c *resource.Ctx, s any) (map[string]any, bool, error) {
 	ans, err := r.callFor(c, s, request{Call: callRead})
-	c.Unseen = ans.Unseen
+	c.Unseen, c.Unmet = ans.Unseen, ans.Unmet
 	return ans.Observed, ans.Exists, err
 }
 

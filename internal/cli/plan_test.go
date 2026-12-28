@@ -66,6 +66,7 @@ func TestRenderGone(t *testing.T) {
 		{Address: "file.a", ID: "/a", Gone: true},
 		{Address: "exec.b", ID: "exec.b", Gone: true, Reason: "its creates path /b does not exist"},
 		{Address: "exec.c", ID: "exec.c", Gone: true, Reason: "its unless fails", Printed: "quota is off\nmail too"},
+		{Address: "postgres_role.d", ID: "app", Reason: "could not be read: no PostgreSQL server answers on the local socket"},
 	}})
 	want := `Changed outside tend since the last apply:
   - file.a (/a) was deleted
@@ -74,6 +75,7 @@ func TestRenderGone(t *testing.T) {
       it printed:
         quota is off
         mail too
+  ~ postgres_role.d (app): could not be read: no PostgreSQL server answers on the local socket
 
 No changes: the host matches the config.
 `
@@ -240,6 +242,43 @@ func TestRenderTriggers(t *testing.T) {
   + systemd_service.g (g.service), adopting what is there, also reload, triggered by file.x
 
 Plan: 1 to create, 1 to update, 3 to trigger, 1 to move.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+// What is new in a file that is there shows the lines that it changes, and none of
+// its attributes. The whole of a new file, and what replaces something, does not:
+// the diff of the second is against a file that still has the old one.
+func TestRenderEdits(t *testing.T) {
+	const diff = "--- /f\n+++ /f\n@@ -1 +1,2 @@\n old\n+new\n"
+	attrs := []engine.FieldDiff{{Attr: "sha256", New: "aa"}}
+	p := &engine.Plan{Changes: []engine.Change{
+		{Address: "file_block.a", ID: "/f: a", Action: engine.Create, Diff: attrs, TextDiff: diff, Edits: true},
+		{Address: "file_block.b", ID: "/new: b", Action: engine.Create, Diff: attrs, TextDiff: "--- /new\n+++ /new\n@@ -0,0 +1 @@\n+new\n"},
+		{Address: "file_block.c", ID: "/f: c", Action: engine.Create, Diff: attrs, Sensitive: true},
+		{Address: "file_block.d", ID: "/f: d2", OldID: "/f: d1", Action: engine.Replace, OldAction: engine.Delete, Diff: attrs, TextDiff: diff, Edits: true},
+		{Address: "file_block.e", ID: "/f: e", Action: engine.Create, Adopt: true, Diff: attrs, TextDiff: diff, Edits: true},
+	}}
+	var out strings.Builder
+	renderPlan(&out, p)
+	want := `Changes:
+  + file_block.a (/f: a)
+        @@ -1 +1,2 @@
+         old
+        +new
+  + file_block.b (/new: b)
+  + file_block.c (/f: c)
+      content: (sensitive)
+  -/+ file_block.d (/f: d2, replacing /f: d1: deleted)
+  + file_block.e (/f: e), adopting what is there
+      sha256: (none) → "aa"
+        @@ -1 +1,2 @@
+         old
+        +new
+
+Plan: 4 to create, 1 to replace.
 `
 	if out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)

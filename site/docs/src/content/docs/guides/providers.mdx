@@ -70,7 +70,10 @@ A [module](/docs/guides/modules/) that uses the provider's types has the
 `provider` block itself. The flag is the same.
 
 One apply can install the server and create the role and its database. While
-PostgreSQL or Docker is not running, the plan shows everything in it as new.
+PostgreSQL or Docker is not running, the plan shows everything in it as new, and says
+of what tend knows there that it
+[could not be read](/docs/how-it-works/#drift). Nothing is lost: an apply that starts
+the server goes on with what it has.
 
 ## Remove a database
 

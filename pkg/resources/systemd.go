@@ -19,7 +19,7 @@ import (
 // SystemdServiceSpec is a systemd unit, optionally with its unit file.
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
-	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed."`
+	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
 	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
@@ -80,7 +80,7 @@ type unitImpl struct{}
 
 // SystemdService manages a systemd unit.
 var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]("systemd_service",
-	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service and its other sockets, also when they are not in the config, and starts them again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
+	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service and its other sockets, also when they are not in the config, and starts them again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is. When unit_file was taken out of the config earlier and tend made the file, that unit is stopped, disabled and deleted too, unless another resource manages the file by then. The plan says what happens.",
 	false, unitImpl{})
 
 func (unitImpl) NeedsSystemd() {}
@@ -123,8 +123,9 @@ func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	return s.properties(c, s.Name, "Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload")
 }
 
-// properties reads properties of any unit. With SELinux, systemd denies access
-// to a loaded unit whose file was deleted, until it reads the unit files again.
+// properties reads properties of any unit. One that systemctl prints several times,
+// such as Listen, has a line for each. With SELinux, systemd denies access to a
+// loaded unit whose file was deleted, until it reads the unit files again.
 func (s *SystemdServiceSpec) properties(c *resource.Ctx, unit, names string) (map[string]string, error) {
 	args := []string{"show", unit, "-p", names}
 	out, err := s.systemctl(c, args...)
@@ -140,6 +141,9 @@ func (s *SystemdServiceSpec) properties(c *resource.Ctx, unit, names string) (ma
 	props := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
+			if before, more := props[k]; more {
+				v = before + "\n" + v
+			}
 			props[k] = v
 		}
 	}
@@ -502,15 +506,7 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, links b
 	}
 	change := &unitChange{links: links, undo: func() error { return nil }}
 	if s.UnitFile == "" || cur.UnitSHA256 == sha256Hex([]byte(s.UnitFile)) {
-		err = convergeUnit(c, s, change, start)
-		if err == nil {
-			err = start.again(c, s)
-		}
-		if err == nil || len(start.stopped) == 0 {
-			return err
-		}
-		halted := start.halt(c, s)
-		return errors.Join(err, halted, start.again(c, s))
+		return start.finish(c, s, convergeUnit(c, s, change, start))
 	}
 	change.file = true
 	putFileBack, err := saveFile(s.unitPath())
@@ -874,7 +870,7 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 // Delete stops, disables and deletes the unit. Without unit_file it leaves
 // the unit as it is, unless tend wrote its file while unit_file was set: that
 // file goes, and a unit the file hid, such as a package's, takes over the
-// state.
+// state. A socket beside which its service does not start stays down.
 func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error {
 	if err := removeNamedLinks(c, s); err != nil {
 		return err
@@ -907,8 +903,16 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 	if staying(c, s.unitPath()) || forgottenFile(c, s.unitPath()) {
 		return nil // another resource's file, which stays
 	}
-	err = replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start)
-	return errors.Join(err, start.again(c, s))
+	return start.finish(c, s, replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start))
+}
+
+// Deletes: a unit file that tend wrote goes with its unit, also once unit_file
+// has left the spec.
+func (unitImpl) Deletes(c *resource.Ctx, s *SystemdServiceSpec, d unitData) (bool, error) {
+	if s.UnitFile != "" {
+		return true, nil
+	}
+	return s.wroteUnit(c, d)
 }
 
 // wroteUnit reports whether the unit's file is one tend wrote for this
