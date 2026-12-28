@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on.
 
-It does not open the port on an interface, or to a source, that firewalld has in another zone. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one.
+It does not open the port on an interface, or to a source, that firewalld has in another zone. The rule goes into the zone that is the default when tend adds it: after a change of the default zone tend adds it to the new one, and the rule in the old zone is yours to delete. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one. A rule that refuses the port can still win, and tend does not show it: on firewalld a reject or drop rich rule for the port, on ufw a broader deny listed before this rule.
 
-Removing it deletes the rule, saved and live; the plan fails when that is the last rule letting new ssh connections in while the firewall is on and denies the rest, also when the firewall resource leaves the config too, as the firewall then stays on: turn the firewall off first, or keep the rule with `on_remove` = `"forget"`. Rules that leave the config are deleted before new ones are added, so swapping that last rule for another resource's takes two applies.
+Removing it deletes the rule, saved and live. A ufw rule that this one replaced does not come back: the port is then left to the firewall's other rules and its default policy. The plan fails when the rule is the last one letting new ssh connections in while the firewall is on and denies the rest, also when the firewall resource leaves the config too, as the firewall then stays on: turn the firewall off first, or keep the rule with `on_remove` = `"forget"`. Rules that leave the config are deleted before new ones are added, so swapping that last rule for another resource's takes two applies.
 
 Works on Linux.
 
