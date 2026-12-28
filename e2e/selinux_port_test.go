@@ -161,6 +161,10 @@ func TestSELinuxPortLifecycle(t *testing.T) {
 		}
 		spCheck(h, "tcp", "18400", "tend_test_port_t", "tend_test_port_t")
 
+		show := h.hide("semanage")
+		h.unread(spConfig(h, "18400", "tcp", "tend_test_port_t"), "semanage is not installed", "selinux_port.p")
+		show()
+
 		// Modified by hand.
 		h.sh("semanage port -m -t tend_other_port_t -p tcp 18400")
 		p = h.plan(spConfig(h, "18400", "tcp", "tend_test_port_t"))

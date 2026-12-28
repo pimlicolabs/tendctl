@@ -124,6 +124,62 @@ file_block "b" {
 	})
 }
 
+// The plan prints the lines that a new block adds to a file that is there, as
+// those of a line beside it, also when someone deleted the block. A file that
+// the block makes is in the config whole, and a sensitive block is hidden.
+func TestFileBlockPlanPrintsItsLines(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("block-plan")
+		h.sh("printf 'zero = 0\\n' > " + dir + "/app.conf && cp " + dir + "/app.conf " + dir + "/secret.conf")
+		cfg := `
+file_block "limits" {
+  path    = "` + dir + `/app.conf"
+  content = "one = 1\ntwo = 2\n"
+}
+file_line "three" {
+  path       = "` + dir + `/app.conf"
+  line       = "three = 3"
+  depends_on = [file_block.limits]
+}
+file_block "made" {
+  path       = "` + dir + `/made.conf"
+  content    = "four = 4\n"
+  create     = true
+  depends_on = [file_line.three]
+}
+file_block "secret" {
+  path       = "` + dir + `/secret.conf"
+  content    = "password = hunter2\n"
+  sensitive  = true
+  depends_on = [file_block.made]
+}`
+		const marker = ": # {mark} TEND MANAGED BLOCK)\n"
+		limits := "  + file_block.limits (" + dir + "/app.conf" + marker +
+			"        @@ -2 +2,4 @@\n" +
+			"        +# BEGIN TEND MANAGED BLOCK\n        +one = 1\n        +two = 2\n        +# END TEND MANAGED BLOCK\n"
+		plan := func(want string) {
+			t.Helper()
+			if out, err := h.tend(h.config(cfg), "plan"); err != nil || out != want {
+				t.Fatalf("tend plan: %v\n%s\nwant\n%s", err, out, want)
+			}
+		}
+		plan("Changes:\n" + limits +
+			"  + file_line.three (" + dir + "/app.conf: \"three = 3\")\n" +
+			"      lines: (none) → [\"three = 3\"]\n" +
+			"        @@ -1 +1,2 @@\n         zero = 0\n        +three = 3\n" +
+			"  + file_block.made (" + dir + "/made.conf" + marker +
+			"  + file_block.secret (" + dir + "/secret.conf" + marker +
+			"      content: (sensitive)\n" +
+			"\nPlan: 4 to create.\n")
+
+		h.apply(h.graph(cfg))
+		h.sh("printf 'zero = 0\\nthree = 3\\n' > " + dir + "/app.conf")
+		plan("Changed outside tend since the last apply:\n  - file_block.limits (" + dir + "/app.conf" + marker[:len(marker)-1] + " was deleted\n\n" +
+			"Changes:\n" + strings.Replace(limits, "@@ -2 +2,4 @@", "@@ -3 +3,4 @@", 1) +
+			"\nPlan: 1 to create.\n")
+	})
+}
+
 func TestFileBlockAdopted(t *testing.T) {
 	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-adopted"

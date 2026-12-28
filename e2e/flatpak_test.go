@@ -420,18 +420,22 @@ func TestFlatpakRemoteWithInstalledRefs(t *testing.T) {
 func TestFlatpakRemoteNeedsFlatpakToRemove(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fpSetup(h)
+		both := h.graph(fpRemote(fpURL)+fpPackage("hello", "org.tend.Hello"), "key.asc", fpFile(t, "key.asc"))
+		h.apply(both)
+		show := h.hide("flatpak")
+		h.unread(both, "flatpak is not installed", "flatpak_remote.tend", "flatpak_package.hello")
+		show()
 		h.apply(h.graph(fpRemote(fpURL), "key.asc", fpFile(t, "key.asc")))
-		bin := strings.TrimSpace(h.sh("command -v flatpak"))
-		h.fixture("mv "+bin+" "+bin+".tend-saved", "if [ -e "+bin+".tend-saved ]; then mv "+bin+".tend-saved "+bin+"; fi")
+		show = h.hide("flatpak")
 
-		// Without flatpak the remote reads absent: the plan shows it gone.
+		// Without flatpak the remote reads absent, and cannot be deleted.
 		err := fpApplyErr(h, h.graph(""))
 		want := `flatpak is needed to remove flatpak_remote "tend-test": remove it before flatpak (depends_on), or forget it with a removed block (on_remove = "forget")`
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
 
-		h.sh("mv " + bin + ".tend-saved " + bin)
+		show()
 		h.apply(h.graph(""))
 		if got := fpRemotes(h, ""); strings.Contains(got, "tend-test") {
 			t.Fatalf("remotes: %q", got)
