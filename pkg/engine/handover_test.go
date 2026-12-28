@@ -305,20 +305,26 @@ func TestHandedOverByAFailedApply(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name          string
+		first         string // applied before the file is in the config
 		before, value string // what is in the config with the file, and the text that takes its place
 		plan          string
 		handed        bool // the file stays for the unit, which was in the config
 	}{
-		{"a setting until now", unit(""), "v", "file.f:delete fake_note.n:update", true},
-		{"a setting until now, with other text", unit(""), "w", "file.f:delete fake_note.n:update unit.a:update", true},
-		{"new", "", "v", "file.f:delete fake_note.n:update unit.a:create", false},
-		{"new, with other text", "", "w", "file.f:delete fake_note.n:update unit.a:create", false},
+		{"a setting until now", "", unit(""), "v", "file.f:delete fake_note.n:update", true},
+		{"a setting until now, with other text", "", unit(""), "w", "file.f:delete fake_note.n:update unit.a:update", true},
+		{"a setting that once made it", unit("v"), unit(""), "v", "file.f:delete fake_note.n:update", true},
+		{"a setting that once made it, with other text", unit("v"), unit(""), "w", "file.f:delete fake_note.n:update unit.a:update", true},
+		{"new", "", "", "v", "file.f:delete fake_note.n:update unit.a:create", false},
+		{"new, with other text", "", "", "w", "file.f:delete fake_note.n:update unit.a:create", false},
 	} {
 		// failed is an engine whose apply of the text's move failed twice.
 		failed := func(t *testing.T) *watched {
 			w := watch(t)
 			w.e.Registry["unit"] = resource.Define[kvSpec, kvObserved, placedData]("unit", "", false,
-				diskImpl{files: func(key string) []string { return []string{w.dir + "/" + key + ".unit"} }})
+				madeImpl{diskImpl{files: func(key string) []string { return []string{w.dir + "/" + key + ".unit"} }}, map[string]bool{}})
+			if tc.first != "" {
+				w.apply("first", note("1", "false")+tc.first)
+			}
 			w.apply("the file", file+note("1", "false")+tc.before)
 			after := note("2", "true") + unit(tc.value)
 			for i := range 2 {

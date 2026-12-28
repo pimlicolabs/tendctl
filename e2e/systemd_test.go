@@ -572,12 +572,17 @@ systemd_service "s" {
 		}
 
 		// Back to the old config after the failure: only the command that had left
-		// it is new.
+		// it is new. The file is still the file resource's, also when the service had
+		// made it before that.
 		h.sh("rm -f " + dir + "/ready")
-		h.apply(h.graph(file + service))
-		h.fails(h.graph(moved(other)), "exec.prepare")
-		if got := summary(h.apply(h.graph(file + service))); got != "exec.reload:create" {
-			t.Fatalf("the old config: %s", got)
+		for _, first := range []string{withText(same, ""), file + service} {
+			h.apply(h.graph("")) // no decision
+			h.apply(h.graph(first))
+			h.apply(h.graph(file + service))
+			h.fails(h.graph(moved(other)), "exec.prepare")
+			if got := summary(h.apply(h.graph(file + service))); got != "exec.reload:create" {
+				t.Fatalf("the old config, after %q: %s", first, got)
+			}
 		}
 
 		// A failure after the service leaves no removal of the file pending, which
