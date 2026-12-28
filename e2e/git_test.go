@@ -271,7 +271,7 @@ cd app && git reset -q --hard origin/main
 cd ~/work && git commit -q --allow-empty -m late && git push -q ~/third.git main:next && git reset -q --hard HEAD~1`)
 		late := cfg("third.git", "commit", lateExec("cd "+home+"/third.git/refs/heads && cp next main && touch /var/tmp/tend-git-late", "/var/tmp/tend-git-late"), "exec.late")
 		h.fixture("true", "rm -f /var/tmp/tend-git-late")
-		applyLate(h, late)
+		h.apply(late)
 		check("third.git", "two")
 		h.apply(cfg("mirror.git", "commit"))
 
@@ -286,6 +286,65 @@ cd ~/work && git commit -q --allow-empty -m three && git push -q origin main`)
 		}
 		check("mirror.git", "three")
 		h.apply(h.graph(""))
+	})
+}
+
+// TestGitRepoIgnoredCommit: an ignored commit stays where the checkout is when its
+// branch or tag moves on, or that of a new url is elsewhere, until the config names
+// another branch, tag or commit.
+func TestGitRepoIgnoredCommit(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
+		one, two, _ := gitOrigin(h)
+		cfg := func(repo, at, ignore string) *graph.Graph {
+			return h.graph(`
+git_repo "app" {
+  url  = "file://` + home + `/` + repo + `"
+  path = "` + home + `/app"
+  user = "tend-git"
+  ` + at + `
+  lifecycle {
+    ignore_changes = [` + ignore + `]
+  }
+}`)
+		}
+		// push makes a commit, moves refs to it in the repository, and returns its ID.
+		push := func(repo string, refs ...string) string {
+			t.Helper()
+			out := h.as("tend-git", "cd work && git commit -q --allow-empty -m more && git push -q -f ~/"+repo+" HEAD:"+strings.Join(refs, " HEAD:")+" && git rev-parse HEAD")
+			return strings.TrimSpace(out)
+		}
+		// step applies g, which must change what want says and leave the checkout at commit.
+		step := func(what string, g *graph.Graph, want, commit string) {
+			t.Helper()
+			var diff string
+			if p := h.apply(g); !p.Empty() {
+				diff = akDiff(p.Changes[0].Diff)
+			}
+			if got := strings.TrimSpace(h.as("tend-git", "git -C app rev-parse HEAD")); got != commit || !strings.HasPrefix(diff, want) || want == "" && diff != "" {
+				t.Fatalf("%s: at %s, want %s; the diff is %q", what, got, commit, diff)
+			}
+		}
+		const ignore = `"commit"`
+		url := func(repo string) string { return "file://" + home + "/" + repo }
+
+		h.apply(cfg("origin.git", "", ignore))
+		h.as("tend-git", "git -C app reset -q --hard HEAD~1")
+		step("rolled back by hand", cfg("origin.git", "", ignore), "", one)
+		push("origin.git", "refs/heads/main")
+		step("the branch moved on", cfg("origin.git", "", ignore), "", one)
+		h.as("tend-git", "cp -r origin.git mirror.git")
+		latest := push("mirror.git", "refs/heads/main", "refs/heads/next")
+		step("a url whose branch is elsewhere", cfg("mirror.git", "", ignore), "url: "+url("origin.git")+" -> "+url("mirror.git"), one)
+		step("another branch", cfg("mirror.git", `branch = "next"`, ignore), "commit: "+one+" -> "+latest, latest)
+		step("a tag", cfg("mirror.git", `tag = "tip"`, ignore), "commit: "+latest+" (on branch next) -> "+two, two)
+		latest = push("mirror.git", "refs/heads/main", "refs/tags/tip")
+		step("the tag was moved", cfg("mirror.git", `tag = "tip"`, ignore), "", two)
+		step("a commit", cfg("mirror.git", `commit = "`+one+`"`, ignore), "commit: "+two+" -> "+one, one)
+		step("the branch again", cfg("mirror.git", "", ignore), "commit: "+one+" (detached) -> "+latest, latest)
+		latest = push("mirror.git", "refs/heads/main")
+		step("no longer ignored", cfg("mirror.git", "", ""), "commit: ", latest)
 	})
 }
 

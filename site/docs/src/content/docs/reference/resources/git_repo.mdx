@@ -50,7 +50,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `url`
 
-Repository URL.
+Repository URL. A password or token in it is not recommended: plans and logs show it, unless the URL comes from a sensitive variable, and every user of the host can read it in .git/config of the checkout. Give git a credential helper instead, with `git_config`.
 
 </Attribute>
 
@@ -66,7 +66,7 @@ Absolute path of the checkout. Its parent directory must exist. The checkout's d
 
 ### `branch`
 
-Branch to track: every apply moves the checkout to the branch's latest commit. Default `"main"`, unless tag or commit is set.
+Branch to track: every apply moves the checkout to the branch's latest commit. With commit in `ignore_changes`, only a change of branch, tag or commit moves it. Default `"main"`, unless tag or commit is set.
 
 </Attribute>
 

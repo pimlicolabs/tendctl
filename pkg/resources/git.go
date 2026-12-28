@@ -279,9 +279,9 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 // GitRepoSpec is a git checkout that tracks a branch, or is pinned to a tag or
 // a commit.
 type GitRepoSpec struct {
-	URL    string `hcl:"url" json:"url" doc:"Repository URL."`
+	URL    string `hcl:"url" json:"url" doc:"Repository URL. A password or token in it is not recommended: plans and logs show it, unless the URL comes from a sensitive variable, and every user of the host can read it in .git/config of the checkout. Give git a credential helper instead, with git_config."`
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist. The checkout's directory is made for user, also where they could not make it themselves, with permissions 0755. For others, manage it with a directory resource and refer to its path: an empty directory that belongs to user is cloned into."`
-	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\", unless tag or commit is set."`
+	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. With commit in ignore_changes, only a change of branch, tag or commit moves it. Default \"main\", unless tag or commit is set."`
 	Tag    string `hcl:"tag,optional" json:"tag,omitempty" doc:"Check out this tag's commit, detached, instead of a branch. When the tag is moved in the repository, the next apply follows it. Set only one of branch, tag and commit."`
 	Commit string `hcl:"commit,optional" json:"commit,omitempty" doc:"Check out this commit, detached, instead of a branch: its full ID, 40 (or, in a SHA-256 repository, 64) lowercase hexadecimal digits. Plans do not contact the repository for it. Set only one of branch, tag and commit."`
 	User   string `hcl:"user,optional" json:"user" doc:"Clone and update as this user, who owns the checkout and whose git credentials are used. Root needs a directory that no other user can change. Default \"root\"."`
@@ -351,6 +351,9 @@ var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_re
 
 func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
 
+// DeleteUnused: as a directory.
+func (gitRepoImpl) DeleteUnused() {}
+
 func (gitRepoImpl) ID(s *GitRepoSpec) string { return s.Path }
 
 // hasCheckout reports whether a checkout is at path. Nothing there and an
@@ -415,6 +418,12 @@ func cannotAsk(err error, user string) string {
 		return "unknown: user " + user + " does not exist"
 	}
 	return ""
+}
+
+// Follows: the commit is the latest one of the branch or tag. A new url alone moves
+// no checkout that ignore_changes keeps where it is.
+func (gitRepoImpl) Follows() map[string][]string {
+	return map[string][]string{"commit": {"branch", "tag", "commit"}}
 }
 
 // Desired asks the remote for the commit of the branch or tag; a pinned commit
@@ -756,6 +765,12 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	return err
 }
 
+// Deletes: the directory goes when tend made it. One that the checkout was
+// cloned into stays, empty.
+func (gitRepoImpl) Deletes(_ *resource.Ctx, _ *GitRepoSpec, d gitRepoData) (bool, error) {
+	return !d.InDir, nil
+}
+
 func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, d gitRepoData) error {
 	if !d.InDir {
 		return removeRepo(c, s.Path, d.placed)
@@ -785,7 +800,7 @@ func removeRepo(c *resource.Ctx, path string, d placed) error {
 // GitBareRepoSpec is an empty bare repository that people push to.
 type GitBareRepoSpec struct {
 	Path          string `hcl:"path" json:"path" doc:"Absolute path of the repository, such as \"/srv/git/app.git\". Its parent directory must exist."`
-	User          string `hcl:"user,optional" json:"user" doc:"Owns the repository and everything in it: people push to it as this user. An entry in its previous owner's primary group gets this user's; any other group, such as a shared repository's, stays. An entry this user may not read, in a directory others may write, could have been moved in to get it: it stays as it is, and the apply fails naming it. Root needs a directory that no other user can change. Default \"root\"."`
+	User          string `hcl:"user,optional" json:"user" doc:"Owns the repository and everything in it: people push to it as this user. An entry in its previous owner's primary group gets this user's; any other group, such as a shared repository's, stays. An entry this user may not read, in a directory others may write, could have been moved in to get it: it stays as it is, and the apply fails naming it. tend runs the git commands that write, and with them the repository's hooks, as the account that owns its directory: let nobody else write its hooks or its config. Root needs a directory that no other user can change. Default \"root\"."`
 	DefaultBranch string `hcl:"default_branch,optional" json:"default_branch" doc:"The branch HEAD names: the one a clone checks out. Default \"main\"."`
 }
 
@@ -858,6 +873,9 @@ var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, placed](
 	true, gitBareRepoImpl{})
 
 func (gitBareRepoImpl) Systems() []string { return linuxAndMacOS }
+
+// DeleteUnused: as a directory.
+func (gitBareRepoImpl) DeleteUnused() {}
 
 func (gitBareRepoImpl) ID(s *GitBareRepoSpec) string { return s.Path }
 

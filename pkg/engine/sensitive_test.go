@@ -642,7 +642,7 @@ func TestSensitiveLinesOnTheHost(t *testing.T) {
 		w.write(content + "port=1\n")
 		p = w.plan(what, port)
 		ch = change(t, p, "file_line.port")
-		if want := " (sensitive)\n (sensitive)\n (sensitive)\n-(sensitive)\n+port=2\n"; ch.Sensitive || !strings.HasSuffix(ch.TextDiff, want) || ch.Hidden == "" {
+		if want := " (sensitive)\n (sensitive)\n (sensitive)\n-(sensitive)\n+port=2\n"; ch.Sensitive || !strings.HasSuffix(ch.TextDiff, want) || ch.Hidden == "" || !ch.Edits {
 			t.Errorf("%s: %+v", what, ch)
 		}
 	}

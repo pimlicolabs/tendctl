@@ -102,7 +102,7 @@ func varLine(name, value string) string {
 func (cronEnvImpl) Read(c *resource.Ctx, s *CronEnvSpec) (cronEnvObserved, bool, error) {
 	lines, err := readCrontab(c, s.User)
 	if errors.Is(err, errNoUser) || errors.Is(err, errNoCrontab) || errors.Is(err, errDenied) {
-		c.Unseen = true
+		c.Unseen, c.Unmet.Now = true, err.Error()
 		return cronEnvObserved{}, false, nil
 	}
 	if err != nil {

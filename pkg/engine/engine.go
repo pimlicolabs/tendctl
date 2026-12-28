@@ -185,8 +185,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		}
 		return fmt.Errorf("%s: %w", addr, err)
 	}
-	// remove deletes or forgets a record, at a step of pl.steps.
-	remove := func(rec *state.Record, step int) error {
+	// remove deletes or forgets a record.
+	remove := func(rec *state.Record) error {
 		current = rec.Address
 		hostenv.Refresh()
 		if err := before(rec.Address); err != nil {
@@ -202,7 +202,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		}
 		a := pl.actions[recKey(rec)]
 		e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
-		if err := e.deleteRecord(c, st, pl, rec, step); err != nil {
+		if err := e.deleteRecord(c, st, pl, rec); err != nil {
 			return failed(rec.Address, err)
 		}
 		// A replaced record can be forgotten after its replacement was made.
@@ -210,11 +210,15 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 		return nil
 	}
-	touched := append(rehome(st, pl.items), takeLifecycles(st, g, pl.items)...)
-	if rehomeDue(st, pl) || len(touched) > 0 {
-		if err := e.Store.Commit(st, touched...); err != nil {
-			return pl.plan, err
-		}
+	touched := append(rehome(st, pl), takeLifecycles(st, g, pl.items)...)
+	owed := rehomeDue(st, pl)
+	if keepListed(st, pl) {
+		err = e.Store.Save(st)
+	} else if owed || len(touched) > 0 {
+		err = e.Store.Commit(st, touched...)
+	}
+	if err != nil {
+		return pl.plan, err
 	}
 	// batch holds the items that were made in one go with the one Apply is
 	// at, and have no record yet: that one, then those whose turn is still to
@@ -229,8 +233,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		return err
 	}
 	for i, it := range pl.items {
+		pl.turn = i
 		for _, rec := range pl.steps[i] {
-			if err := remove(rec, i); err != nil {
+			if err := remove(rec); err != nil {
 				return pl.plan, err
 			}
 		}
@@ -240,7 +245,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		if err := e.recheck(c, pl, it, changed); err != nil {
 			return pl.plan, stop(failed(addr, err))
 		}
-		if it.change == nil && st.Due[it.key()] != nil {
+		if it.change == nil && st.Due[it.key()] != nil && !it.waits {
 			it.change = it.trigger() // by what no plan could see, as recheck finds
 		}
 		if it.change == nil {
@@ -290,27 +295,62 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		}
 	}
 	dropLeft()
-	late := pl.steps[len(pl.items)]
-	if len(late) == 0 {
-		st.Forgotten = nil
-	}
-	// Every change is in the journal: the whole state is written once, and
-	// the journal emptied. The items took over what `tend import` named.
+	// The items took over what `tend import` named.
 	st.Imports = nil
-	settleLeft(st)
-	if err := e.Store.Save(st); err != nil {
-		return pl.plan, err
+	pl.turn = len(pl.items)
+	removeLast := func(recs []*state.Record) error {
+		for _, rec := range recs {
+			if err := remove(rec); err != nil {
+				return err
+			}
+		}
+		dropLeft()
+		return nil
 	}
-	if len(late) == 0 {
-		return pl.plan, e.pruneProviders(st)
-	}
-	for _, rec := range late {
-		if err := remove(rec, len(pl.items)); err != nil {
+	if len(slices.Concat(pl.steps[pl.turn:]...)) > 0 {
+		// Every change is in the journal: the whole state is written here, and
+		// the journal emptied.
+		settleLeft(st)
+		if err := e.Store.Save(st); err != nil {
 			return pl.plan, err
 		}
 	}
-	dropLeft()
-	st.Forgotten = nil
+	if err := removeLast(pl.steps[pl.turn]); err != nil {
+		return pl.plan, err
+	}
+	late, err := lateOrder(g, pl.items, func(it *item) bool { return st.Due[it.key()] != nil })
+	if err != nil {
+		return pl.plan, err
+	}
+	for i, it := range late {
+		if st.Due[it.key()] == nil {
+			continue
+		}
+		addr := it.res.Address()
+		current = addr
+		hostenv.Refresh()
+		if err := before(addr); err != nil {
+			return pl.plan, err
+		}
+		if it.change = it.late; it.change == nil {
+			it.change = it.trigger()
+		}
+		it.waits, pl.toRun = false, late[i+1:]
+		e.emit(Event{Kind: "start", Address: addr, Action: Trigger})
+		if err := e.pay(c, st, pl, it, changed); err != nil {
+			return pl.plan, failed(addr, err)
+		}
+		e.emit(Event{Kind: "done", Address: addr, Action: Trigger})
+	}
+	if err := removeLast(pl.steps[pl.turn+1]); err != nil {
+		return pl.plan, err
+	}
+	// Nothing is left to do for what they listed until now (item.sources).
+	for _, it := range pl.items {
+		rec := st.Resources[it.res.Address()]
+		rec.TriggeredBy, rec.TriggerActions = it.res.TriggeredBy, it.res.TriggerActions
+	}
+	st.Forgotten, st.Listed = nil, nil
 	settleLeft(st)
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
@@ -320,8 +360,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
 // the end of the apply (resource.Ctx.Left). One to forget only moves to the
-// state's forgotten records. What it triggers from step on is owed its action.
-func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record, step int) error {
+// state's forgotten records. What it triggers is owed its action.
+func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	if pl.actions[recKey(rec)] == Forget {
 		drop(st, rec)
 		return e.Store.Forget(st, rec)
@@ -330,7 +370,9 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	wanted := pl.release(c, t, rec)
 	unkeep := pl.keepForgotten(c)
 	c.Left = false
-	listed := pl.listed(st, rec.Address, step)
+	made := pl.madeAt(rec, pl.turn)
+	reacts := func(it *item) bool { return it.at >= pl.turn || it.at < made }
+	listed := len(pl.triggers(st, rec.Address, reacts)) > 0
 	var was sight
 	if listed {
 		was = see(c, t, rec.Spec)
@@ -339,7 +381,13 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	// resource.
 	deleted := func() {
 		if listed && !was.same(see(c, t, rec.Spec)) {
-			owe(st, pl, rec.Address, step)
+			owe(st, pl, rec.Address, reacts)
+			if it := pl.clears[rec]; it != nil && it.prior == rec {
+				// Until that is made nothing is at the path, also when this apply
+				// ends before: the action is due for both.
+				names := graph.Names(rec.Address)
+				owe(st, pl, it.res.Address(), func(it *item) bool { return reacts(it) && it.lists(names) })
+			}
 		}
 	}
 	if why := pl.notIts(t, rec); why != "" {
@@ -437,7 +485,7 @@ func (e *Engine) keep(c *resource.Ctx, st *state.State, pl *planned, batch []*it
 	for _, it := range batch {
 		if _, ok, rerr := it.typ.Read(c, it.spec); rerr != nil || !ok {
 			if rerr != nil { // it can be there
-				owe(st, pl, it.res.Address(), it.at+1)
+				oweFor(st, pl, it)
 				err = errors.Join(err, rerr, e.Store.Commit(st))
 			}
 			if missing == nil {
@@ -445,7 +493,7 @@ func (e *Engine) keep(c *resource.Ctx, st *state.State, pl *planned, batch []*it
 			}
 			continue
 		}
-		owe(st, pl, it.res.Address(), it.at+1)
+		oweFor(st, pl, it)
 		if rerr := e.record(c, st, it, it.ownership, nil, nil, serial(st, it)); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("%s: %w", it.res.Address(), rerr))
 			continue
@@ -465,14 +513,14 @@ func serial(st *state.State, it *item) int {
 }
 
 // owe notes that a change of the resource at src, which reached the host, asks
-// for the trigger action of what it triggers: each item from pl.items[from] on,
-// and each record that leaves and is still there, as the next config can go back
-// to it. The commit of the change writes the notes, so that no apply that ends
-// before one of them has its turn loses its action.
-func owe(st *state.State, pl *planned, src string, from int) {
+// for the trigger action of what it triggers: each item for which reacts holds, and
+// each record that leaves and is still there, as the next config can go back to
+// it. The commit of the change writes the notes, so that no apply that ends before
+// the action loses it.
+func owe(st *state.State, pl *planned, src string, reacts func(*item) bool) {
 	left := pl.left(src)
 	since := time.Now().UTC().Truncate(time.Second)
-	for _, it := range pl.triggers(st, src, from) {
+	for _, it := range pl.triggers(st, src, reacts) {
 		addr := it.res.Address()
 		if it.leaves {
 			addr = it.rec.Address
@@ -481,12 +529,19 @@ func owe(st *state.State, pl *planned, src string, from int) {
 	}
 }
 
+// oweFor is owe for a change of the item itself.
+func oweFor(st *state.State, pl *planned, it *item) {
+	owe(st, pl, it.res.Address(), it.isOther)
+}
+
+func (it *item) isOther(other *item) bool { return other != it }
+
 // triggers returns what a change of the resource at src triggers (owe).
-func (pl *planned) triggers(st *state.State, src string, from int) []*item {
+func (pl *planned) triggers(st *state.State, src string, reacts func(*item) bool) []*item {
 	names := graph.Names(src)
 	var out []*item
-	for _, it := range pl.items[from:] {
-		if it.lists(names) {
+	for _, it := range pl.toRun {
+		if reacts(it) && it.lists(names) {
 			out = append(out, it)
 		}
 	}
@@ -496,11 +551,6 @@ func (pl *planned) triggers(st *state.State, src string, from int) []*item {
 		}
 	}
 	return out
-}
-
-// listed reports whether a change of the resource at src triggers anything.
-func (pl *planned) listed(st *state.State, src string, from int) bool {
-	return len(pl.triggers(st, src, from)) > 0
 }
 
 // sight is what a resource looked like on the host. It is not known when it
@@ -535,24 +585,24 @@ func (s sight) same(now sight) bool {
 // was, or cannot be read: a next plan can find that nothing is left to do for it.
 func (e *Engine) oweForPart(c *resource.Ctx, st *state.State, pl *planned, it *item) error {
 	addr := it.res.Address()
-	if !pl.listed(st, addr, it.at+1) {
+	if len(pl.triggers(st, addr, it.isOther)) == 0 {
 		return nil
 	}
 	defer it.surveying(c)()
 	if (sight{it.live, it.exists, true}).same(seeSpec(c, it.typ, it.spec)) {
 		return nil
 	}
-	owe(st, pl, addr, it.at+1)
+	oweFor(st, pl, it)
 	return e.Store.Commit(st)
 }
 
-// pay runs the trigger action that is due for an item, if any: of several, the
-// strongest. Only when that worked is it no longer due. Running it is a change
-// that fires triggers in turn.
+// pay runs the trigger action that is due for an item, if any and unless that
+// waits for the end: of several, the strongest. Only when that worked is it no
+// longer due. Running it is a change that fires triggers in turn.
 func (e *Engine) pay(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
 	addr := it.res.Address()
 	due := st.Due[it.key()]
-	if due == nil {
+	if due == nil || it.waits {
 		return nil
 	}
 	by := slices.Sorted(maps.Keys(due.By))
@@ -575,7 +625,7 @@ func (e *Engine) pay(c *resource.Ctx, st *state.State, pl *planned, it *item, ch
 		return err
 	}
 	st.Settle(it.key())
-	owe(st, pl, addr, it.at+1)
+	oweFor(st, pl, it)
 	return e.Store.Commit(st)
 }
 
@@ -631,7 +681,7 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 			return err
 		}
 		changed[addr] = true
-		owe(st, pl, addr, it.at+1)
+		oweFor(st, pl, it)
 		if c.Started {
 			st.Settle(it.key())
 		}
@@ -688,7 +738,7 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	// What it found decides, and not what the plan saw. A batch made what is
 	// there, and a replaced resource that is still there goes later.
 	if it.batched || !existed || it.oldGoes && it.deleteFirst == nil || len(diff(before, it.desired, nil)) > 0 {
-		owe(st, pl, addr, it.at+1)
+		oweFor(st, pl, it)
 	}
 	if c.Started {
 		st.Settle(it.key())
@@ -787,8 +837,9 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		live = it.desired
 	}
 	if prev != nil {
-		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
+		keepIgnored(it.settled, live, prev)
 	}
+	triggeredBy, triggerActions := it.sources()
 	st.Resources[it.res.Address()] = &state.Record{
 		Address:        it.res.Address(),
 		Type:           it.res.Type,
@@ -801,8 +852,8 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Observed:       live,
 		Data:           data,
 		DependsOn:      deps(it.res),
-		TriggeredBy:    it.res.TriggeredBy,
-		TriggerActions: it.res.TriggerActions,
+		TriggeredBy:    triggeredBy,
+		TriggerActions: triggerActions,
 		Lifecycle:      it.res.Lifecycle,
 		Serial:         serial,
 	}
@@ -813,7 +864,10 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 // absent although it was applied.
 func (e *Engine) absentAfter(c *resource.Ctx, it *item) error {
 	text := c.Unmet.Still
-	if !c.Started {
+	switch {
+	case c.Unseen:
+		text = unread(c.Unmet)
+	case !c.Started:
 		text = c.Unmet.Now // it was there, so nothing made it
 	}
 	if text == "" {
@@ -837,8 +891,35 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 	if err != nil || !changed {
 		return err
 	}
+	rec.TriggeredBy, rec.TriggerActions = it.sources()
 	*it.rec = rec
 	return e.Store.Commit(st, rec.Address)
+}
+
+// sources returns what triggers the item, and the actions, as its record has them
+// until the apply is done: also what the config no longer lists. That can change
+// after the item's turn, and in the next apply when this one fails before.
+func (it *item) sources() (by []string, actions map[string]string) {
+	return alsoListed(it.res.TriggeredBy, it.res.TriggerActions, it.listed, it.listedActions)
+}
+
+// alsoListed returns what triggers a resource, and the actions, with what triggered
+// it before and is not among it.
+func alsoListed(now []string, nowActions map[string]string, before []string, beforeActions map[string]string) (by []string, actions map[string]string) {
+	by, actions = slices.Clip(now), maps.Clone(nowActions)
+	for _, src := range before {
+		if slices.Contains(by, src) {
+			continue
+		}
+		by = append(by, src)
+		if a, ok := beforeActions[src]; ok {
+			if actions == nil {
+				actions = map[string]string{}
+			}
+			actions[src] = a
+		}
+	}
+	return by, actions
 }
 
 // refreshed is the record an item goes on with, as an apply that changes
@@ -856,7 +937,7 @@ func refreshed(it *item) (state.Record, bool, error) {
 	rec.Sensitive, rec.Secrets = it.res.Sensitive, secretsOf(it.res, it.stored)
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
-	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)
+	keepIgnored(it.settled, rec.Observed, it.rec.Observed)
 	before, err := json.Marshal(it.rec)
 	if err != nil {
 		return rec, false, fmt.Errorf("encode state: %w", err)
@@ -872,9 +953,11 @@ func refreshed(it *item) (state.Record, bool, error) {
 // and returns the addresses it changed. A record whose identity left an
 // address still in the config is deposed there, so it is kept until its
 // removal runs, even across a crash; one another item goes on with moves
-// to that item's address.
-func rehome(st *state.State, items []*item) []string {
+// to that item's address. What a record lists as a trigger counts at its new
+// address then too.
+func rehome(st *state.State, pl *planned) []string {
 	var touched []string
+	items := pl.items
 	kept := map[*state.Record]bool{}
 	for _, it := range items {
 		if it.continues() {
@@ -906,7 +989,35 @@ func rehome(st *state.State, items []*item) []string {
 		st.Resources[addr] = rec
 		touched = append(touched, addr)
 	}
+	for _, it := range slices.Concat(items, pl.leaving) {
+		if rec := it.rec; rec != nil && !(slices.Equal(rec.TriggeredBy, it.listed) && maps.Equal(rec.TriggerActions, it.listedActions)) {
+			rec.TriggeredBy, rec.TriggerActions = it.listed, it.listedActions
+			touched = append(touched, rec.Address)
+		}
+	}
 	return touched
+}
+
+// keepListed notes in the state what listed the items that have no record yet, and
+// reports whether that changed anything. It stays there until an apply is done.
+func keepListed(st *state.State, pl *planned) bool {
+	listed := maps.Clone(st.Listed)
+	for _, it := range pl.items {
+		addr := it.res.Address()
+		delete(listed, addr)
+		if it.continues() || len(it.listed) == 0 {
+			continue
+		}
+		if listed == nil {
+			listed = map[string]state.Triggers{}
+		}
+		listed[addr] = state.Triggers{By: it.listed, Actions: it.listedActions}
+	}
+	if maps.EqualFunc(listed, st.Listed, func(a, b state.Triggers) bool { return slices.Equal(a.By, b.By) && maps.Equal(a.Actions, b.Actions) }) {
+		return false
+	}
+	st.Listed = listed
+	return true
 }
 
 // rehomeDue gives what is owed in the state to the items that setDue found for

@@ -596,6 +596,15 @@ To leave k4 on the host instead, set
 		t.Fatalf("got %+v", p.Changes)
 	}
 
+	// A replaced one that goes before what it triggers finds the new one there.
+	checked = nil
+	svc := res(t, "svc", "svc", "v")
+	svc.TriggeredBy = []string{"kv.a"}
+	f.plan(res(t, "a", "k6", "v"), svc, res(t, "z", "z", "v"), last)
+	if got := strings.Join(checked, ", "); got != "k5+" {
+		t.Fatalf("checked %s", got)
+	}
+
 	// With nothing left in the config, no removal waits for a resource.
 	checked = nil
 	f.plan()

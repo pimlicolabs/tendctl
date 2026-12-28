@@ -135,7 +135,7 @@ func answer(c *resource.Ctx, t *resource.Type, r request) (ans reply, err error)
 		ans.Resource, ans.Setting = t.ID(spec), t.IsSetting(c, spec)
 	case callRead:
 		ans.Observed, ans.Exists, err = t.Read(c, spec)
-		ans.Unseen = c.Unseen
+		ans.Unseen, ans.Unmet = c.Unseen, c.Unmet
 	case callDesired:
 		ans.Observed, err = t.Desired(c, spec)
 	case callCreate:
