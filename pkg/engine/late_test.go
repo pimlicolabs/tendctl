@@ -255,6 +255,50 @@ func TestLateTriggerAfterAFailure(t *testing.T) {
 	}
 }
 
+// A daemon that the same edit replaces: until the new one is there, the old one's
+// record alone has the list, through any number of applies that fail. It also does
+// when the old one goes first, as a source that it listed leaves the config.
+func TestLateTriggerOfAReplacedDaemonAfterAFailure(t *testing.T) {
+	mid := func(v string) graph.Resource { return res(t, "mid", "mid", v) }
+	d := func(key string) graph.Resource { return daemon(t, "d", key) }
+	forgets := d("d2")
+	forgets.Lifecycle.OnRemove = graph.OnRemoveForget
+	settings := res(t, "settings", "conf", "2")
+	for _, tc := range []struct {
+		name    string
+		failing []string // in one apply after the other
+		after   []graph.Resource
+		plan    string // the next one
+	}{
+		{"before the new daemon is made", []string{"update mid"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "kv.mid:update svc.d:create kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made", []string{"create d2"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "svc.d:create kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made, twice", []string{"create d2", "create d2"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "svc.d:create kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made, with a renamed source", []string{"create d2", "create d2"}, []graph.Resource{mid("2"), d("d2"), settings}, "svc.d:create kv.settings:update svc.d:delete svc.d:trigger"},
+		{"before the source changes", []string{"update conf"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made and before the source changes", []string{"create d2", "update conf"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made, after another source left", []string{"create d2"}, []graph.Resource{d("d2"), conf(t, "2")}, "svc.d:replace kv.conf:update svc.d:trigger"},
+		{"when it is made, after another source left, twice", []string{"create d2", "create d2"}, []graph.Resource{d("d2"), conf(t, "2")}, "svc.d:create kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made, after another source left and the old one was forgotten", []string{"create d2", "create d2"}, []graph.Resource{forgets, conf(t, "2")}, "svc.d:create kv.conf:update svc.d:trigger"},
+		{"in the action", []string{"trigger d2"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "svc.d:trigger"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLateHost(t)
+			h.apply(conf(t, "1"), mid("1"), daemon(t, "d", "d", "kv.conf restart", "kv.mid restart"))
+			for _, what := range tc.failing {
+				h.fail[what] = "before"
+				h.fails(tc.after...)
+			}
+			if p := h.plan(tc.after...); actions(p) != tc.plan {
+				t.Errorf("planned %s", actions(p))
+			}
+			h.runs("restart d2", tc.after...)
+			if h.read["d2"] != h.sources() {
+				t.Errorf("read %q", h.read["d2"])
+			}
+		})
+	}
+}
+
 // An action that failed because of what its source held waits for the change that
 // puts that right, which would never come if the daemon went first.
 func TestDueWaitsForItsSource(t *testing.T) {
@@ -406,10 +450,11 @@ func TestPlanDifferencesOfTwoChanges(t *testing.T) {
 }
 
 // TestLateAtRandom applies random configs of two sources and two daemons, in any
-// order, with lists that come and go, sources that get another name or path, and
-// failures. The host tells: after an apply that worked, each daemon has read, or
-// run its action after, every change of what it listed, now or until now. A resource
-// that comes after a daemon finds that it has read what it lists now.
+// order, with lists that come and go, sources that get another name or path, daemons
+// that are replaced, and failures. The host tells: after an apply that worked, each
+// daemon has read, or run its action after, every change of what it listed, now or
+// until now. A resource that comes after a daemon finds that it has read what it lists
+// now.
 func TestLateAtRandom(t *testing.T) {
 	for seed := range uint64(300) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -418,16 +463,24 @@ func TestLateAtRandom(t *testing.T) {
 			pick := func(s ...string) string { return s[r.IntN(len(s))] }
 			h := newLateHost(t)
 			var log []string
-			// All by "<type> <key>". known has what each daemon listed as of the last
-			// apply that worked, tried also what one that failed since had, and missed
-			// when what it has not read yet changed.
-			daemons := []string{"svc da", "svc db"}
+			// By the address of each daemon, and then by "<type> <key>": known has what
+			// it listed as of the last apply that worked, and tried also what one that
+			// failed since had. By its "<type> <key>", missed has when what it has not
+			// read yet changed.
+			daemons := map[string][]string{"svc.a": {"svc da", "svc da2"}, "svc.b": {"svc db", "svc db2"}}
 			known, tried, missed := map[string]map[string]bool{}, map[string]map[string]bool{}, map[string]map[string]int{}
-			for _, d := range daemons {
-				known[d], tried[d], missed[d] = map[string]bool{}, map[string]bool{}, map[string]int{}
+			for d, keys := range daemons {
+				known[d], tried[d] = map[string]bool{}, map[string]bool{}
+				for _, k := range keys {
+					missed[k] = map[string]int{}
+				}
 			}
+			there := map[string]bool{} // what has a record
 			for step := range 12 {
-				ids := map[string]string{"svc.a": "svc da", "svc.b": "svc db"}
+				ids := map[string]string{}
+				for _, d := range []string{"svc.a", "svc.b"} {
+					ids[d] = pick(daemons[d][0], daemons[d][0], daemons[d][0], daemons[d][1])
+				}
 				var rs []graph.Resource
 				for _, k := range []string{"x", "y"} {
 					if r.IntN(8) == 0 {
@@ -453,15 +506,29 @@ func TestLateAtRandom(t *testing.T) {
 				if r.IntN(2) == 0 {
 					first, second = second, first
 				}
-				rs = append(rs, daemon(t, first, "d"+first, lists()...))
-				rs = append(rs, daemon(t, second, "d"+second, lists("svc."+first)...))
+				daemonOf := func(name string, by []string) graph.Resource {
+					d := daemon(t, name, strings.TrimPrefix(ids["svc."+name], "svc "), by...)
+					d.Lifecycle.OnRemove = graph.OnRemoveDelete // also of one that a failed apply made
+					return d
+				}
+				rs = append(rs, daemonOf(first, lists()), daemonOf(second, lists("svc."+first)))
 				user := res(t, "user", "duser", fmt.Sprint(r.IntN(3)))
 				user.DependsOn = []string{"svc." + first}
 				rs = append(rs, user)
 				r.Shuffle(len(rs), func(i, j int) { rs[i], rs[j] = rs[j], rs[i] })
 				clear(h.fail)
 				if r.IntN(2) == 0 {
-					h.fail[pick("create", "update", "trigger", "delete")+" "+pick("x", "y", "x2", "y2", "da", "db")] = pick("before", "after")
+					h.fail[pick("create", "update", "trigger", "delete")+" "+pick("x", "y", "x2", "y2", "da", "db", "da2", "db2")] = pick("before", "after")
+				}
+
+				// One that a failed create left running has no record. When the config
+				// names another one instead, someone removes it.
+				for d, keys := range daemons {
+					for _, k := range keys {
+						if k != ids[d] && !there[k] {
+							delete(h.host, strings.TrimPrefix(k, "svc "))
+						}
+					}
 				}
 
 				began := h.clock
@@ -470,11 +537,11 @@ func TestLateAtRandom(t *testing.T) {
 					if s.Address() != "svc."+first {
 						continue
 					}
-					d := "svc d" + first
+					d := "svc." + first
 					h.on["create duser"] = func() {
 						for _, src := range s.TriggeredBy {
 							at := h.changed[ids[src]]
-							if at > h.readAt[d] && (at > began || missed[d][ids[src]] > 0) {
+							if at > h.readAt[ids[d]] && (at > began || missed[ids[d]][ids[src]] > 0) {
 								faults = append(faults, fmt.Sprintf("%s has not read %s before what needs it", d, src))
 							}
 						}
@@ -489,10 +556,10 @@ func TestLateAtRandom(t *testing.T) {
 					if r.Type != "svc" {
 						continue
 					}
-					id := ids[r.Address()]
-					now[id] = map[string]bool{}
+					d := r.Address()
+					now[d] = map[string]bool{}
 					for _, src := range r.TriggeredBy {
-						now[id][ids[src]], tried[id][ids[src]] = true, true
+						now[d][ids[src]], tried[d][ids[src]] = true, true
 					}
 				}
 				// An action that failed has still to run, though it can have done its work.
@@ -501,36 +568,48 @@ func TestLateAtRandom(t *testing.T) {
 						delete(h.changed, "svc "+d)
 					}
 				}
-				for _, d := range daemons {
+				// The old one of a replaced daemon goes before what it depended on. So the
+				// old one of a source that is replaced as well can go after the turn of a
+				// daemon that lists it.
+				holds := slices.ContainsFunc(p.Changes, func(c Change) bool { return c.Type == "svc" && c.Action != Update && c.Action != Trigger })
+				for d, keys := range daemons {
 					// Of two that trigger each other, by what the config says and said
 					// before, one is the last.
-					other := daemons[1-slices.Index(daemons, d)]
-					both := tried[d][other] && tried[other][d]
-					for src, at := range h.changed {
-						if at > began && (now[d][src] || known[d][src]) && !(both && src == other) {
-							missed[d][src] = at
-						}
+					other := map[string]string{"svc.a": "svc.b", "svc.b": "svc.a"}[d]
+					lists := func(d, other string) bool {
+						return slices.ContainsFunc(daemons[other], func(k string) bool { return tried[d][k] })
 					}
-					maps.DeleteFunc(missed[d], func(_ string, at int) bool { return at < h.readAt[d] })
-					if err == nil && len(missed[d]) > 0 {
-						faults = append(faults, fmt.Sprintf("%s has not read %v", d, missed[d]))
+					both := lists(d, other) && lists(other, d)
+					for _, k := range keys {
+						for src, at := range h.changed {
+							if at > began && (k == ids[d] && now[d][src] || known[d][src]) && !(both && slices.Contains(daemons[other], src)) {
+								missed[k][src] = at
+							}
+						}
+						maps.DeleteFunc(missed[k], func(src string, at int) bool {
+							_, key, _ := strings.Cut(src, " ")
+							return at < h.readAt[k] || holds && h.host[key] == ""
+						})
+					}
+					if err == nil && len(missed[ids[d]]) > 0 {
+						faults = append(faults, fmt.Sprintf("%s has not read %v", d, missed[ids[d]]))
 					}
 					planned := 0
 					for _, c := range p.Changes {
-						if ids[c.Address] == d && len(c.TriggeredBy) > 0 {
+						if c.Address == d && len(c.TriggeredBy) > 0 {
 							planned++
 						}
 					}
-					if n := strings.Count(ran, strings.TrimPrefix(d, "svc")); n > planned {
+					if n := strings.Count(ran, " d"+strings.TrimPrefix(d, "svc.")); n > planned {
 						faults = append(faults, fmt.Sprintf("%s ran its action %d times, planned %d", d, n, planned))
 					}
 				}
 				st := h.state()
-				there := map[string]bool{}
+				there = map[string]bool{}
 				for _, rec := range allRecords(st) {
 					there[rec.Type+" "+rec.ID] = true
 				}
-				for _, d := range daemons {
+				for d := range daemons {
 					if err == nil {
 						known[d], tried[d] = now[d], maps.Clone(now[d])
 					}

@@ -298,20 +298,22 @@ systemd_service "s" {
 	})
 }
 
-// TestTriggerTheConfigDrops: a service has read the file of a config that no longer
-// says so, in the edit that changes the file, gives its path to a symlink, or gives
-// the file's resource another name. It restarts once, with what the path has then,
-// wherever the config has the service.
-func TestTriggerTheConfigDrops(t *testing.T) {
-	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
-		dir := h.scratch("dropped")
-		start := "cat " + dir + "/conf >> " + dir + "/reads"
-		svc, service := "systemd_service.s", func(more string) string {
-			return `systemd_service "s" {
-  name      = "tend-dropped"
+// readerProgram writes the program of a reader.
+func readerProgram(dir string) string {
+	return "printf '#!/bin/sh\\ncat " + dir + "/conf >> " + dir + "/reads\\nexec sleep $1\\n' > " + dir + "/prog && chmod 755 " + dir + "/prog"
+}
+
+// reader is systemd_service.s, or launchd_service.j on a Mac: at each start it adds
+// what conf in dir holds to reads there. It does not start without its program.
+func (h *host) reader(name, dir, more string) string {
+	if h.mac {
+		return job("dev.tend.e2e."+name, strings.Replace(jobPlist("dev.tend.e2e."+name, "86061", keepAlive), "/bin/sleep", dir+"/prog", 1), more)
+	}
+	return `systemd_service "s" {
+  name      = "` + name + `"
   unit_file = <<-EOT
     [Service]
-    ExecStartPre=/bin/sh -c '` + start + `'
+    ExecStartPre=/bin/sh ` + dir + `/prog 0
     ExecStart=/usr/bin/sleep infinity
 
     [Install]
@@ -319,10 +321,32 @@ func TestTriggerTheConfigDrops(t *testing.T) {
   EOT
 ` + more + `}
 `
+}
+
+// reads is what the reader with this directory has read, once that is read: launchd
+// starts a job after it has loaded it.
+func (h *host) reads(dir, read string) (got string) {
+	h.t.Helper()
+	for range 50 {
+		if got = h.sh("cat " + dir + "/reads"); got == read {
+			break
 		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return got
+}
+
+// TestTriggerTheConfigDrops: a service has read the file of a config that no longer
+// says so, in the edit that changes the file, gives its path to a symlink, or gives
+// the file's resource another name. It restarts once, with what the path has then,
+// wherever the config has the service.
+func TestTriggerTheConfigDrops(t *testing.T) {
+	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped")
+		h.sh(readerProgram(dir))
+		svc, service := "systemd_service.s", func(more string) string { return h.reader("tend-dropped", dir, more) }
 		if h.mac {
-			plist := strings.Replace(jobPlist("dev.tend.e2e.dropped", "-c</string><string>"+start+"; exec /bin/sleep 86061", keepAlive), "/bin/sleep", "/bin/sh", 1)
-			svc, service = "launchd_service.j", func(more string) string { return job("dev.tend.e2e.dropped", plist, more) }
+			svc = "launchd_service.j"
 		}
 		file := func(name, content string) string {
 			return `file "` + name + `" {
@@ -348,15 +372,7 @@ func TestTriggerTheConfigDrops(t *testing.T) {
 				}
 				what = fmt.Sprintf("%s, the service first %v", what, first)
 				want(t, "the plan: "+what, summary(h.apply(h.graph(cfg))), strings.ReplaceAll(plan, "S:", svc+":"))
-				// launchd starts a job after it has loaded it.
-				var got string
-				for range 50 {
-					if got = h.sh("cat " + dir + "/reads"); got == read {
-						break
-					}
-					time.Sleep(100 * time.Millisecond)
-				}
-				want(t, "the service read: "+what, got, read)
+				want(t, "the service read: "+what, h.reads(dir, read), read)
 				h.sh("rm " + dir + "/reads")
 				h.sh("touch " + dir + "/reads")
 			}
@@ -417,6 +433,41 @@ exec "check" {
 			t.Fatalf("due %v", c.Due)
 		}
 		want(t, "at the next apply", h.sh("cat "+dir+"/read"), "one\ntwo\n")
+	})
+}
+
+// TestTriggerTheConfigDropsReplaced: one edit gives a service another name, stops
+// listing its two files, takes one of them away and changes the other, which comes
+// after the service. The new service has no program at first, so that apply fails,
+// after it removed the old one. The next apply starts the new one, and restarts it
+// for the file that it changes then.
+func TestTriggerTheConfigDropsReplaced(t *testing.T) {
+	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped-replaced")
+		svc := "systemd_service.s"
+		if h.mac {
+			svc = "launchd_service.j"
+		}
+		file := func(name, content string) string {
+			return `file "` + name + `" {
+  path    = "` + dir + "/" + name + `"
+  content = "` + content + `\n"
+}
+`
+		}
+		h.sh(readerProgram(dir))
+		h.apply(h.graph(file("conf", "one") + file("extra", "one") + h.reader("tend-dropped-old", dir, "  restarted_by = [file.conf, file.extra]\n")))
+		want(t, "the old one read", h.reads(dir, "one\n"), "one\n")
+		h.sh("rm " + dir + "/prog " + dir + "/reads && touch " + dir + "/reads")
+
+		after := h.graph(h.reader("tend-dropped-new", dir, "") + file("conf", "two"))
+		if _, _, err := h.tryApply(after); err == nil || !strings.Contains(err.Error(), svc) {
+			t.Fatalf("err = %v", err)
+		}
+		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/reads"), "one\n")
+		h.sh(readerProgram(dir))
+		want(t, "the plan", summary(h.apply(after)), strings.ReplaceAll("S:replace file.conf:update S:trigger", "S:", svc+":"))
+		want(t, "the new one read", h.reads(dir, "one\ntwo\n"), "one\ntwo\n")
 	})
 }
 

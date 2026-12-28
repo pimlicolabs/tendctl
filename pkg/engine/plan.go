@@ -330,7 +330,7 @@ type planned struct {
 	// leaving stands for the records that no item goes on with, of types with a
 	// trigger action.
 	leaving []*item
-	kept    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	kept    []*state.Record // deleted, but kept until the apply ends (deleteRecord)
 	// turn is the item that an apply is at, and toRun has those whose trigger action
 	// can still run: all of them, as it runs at the end for what changes after the
 	// turn of one, and then those after the one it is at (lateOrder).
@@ -457,7 +457,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	for _, it := range items {
-		it.setListed(moved)
+		rec := it.rec
+		if rec == nil {
+			// An apply can have failed after it took the old one away from the address
+			// and before it made this. The last such record has what the others listed.
+			for _, was := range slices.Concat(st.Forgotten, st.Deposed) {
+				if was.Address == it.res.Address() && !taken[was] {
+					rec = was
+				}
+			}
+		}
+		it.setListed(rec, moved)
 	}
 	dueToNone := setDue(items, st, moved)
 	names := e.pathNames(c, items, st)
@@ -1051,7 +1061,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for _, rec := range allRecords(st) {
 		if t := e.Registry[rec.Type]; t != nil && t.Triggerable() && ids[rec.Type+" "+rec.ID] == "" {
 			it := &item{typ: t, id: rec.ID, rec: rec, leaves: true}
-			it.setListed(moved)
+			it.setListed(rec, moved)
 			leaving = append(leaving, it)
 		}
 	}
@@ -1260,15 +1270,16 @@ func setDue(items []*item, st *state.State, moved map[string][]string) (none []s
 	return none
 }
 
-// setListed sets listed and listedActions from the item's record. A source that
-// the config has elsewhere now (moved) counts there as well.
-func (it *item) setListed(moved map[string][]string) {
-	if it.rec == nil {
+// setListed sets listed and listedActions from rec, the item's record or that of
+// what it is to replace. A source that the config has elsewhere now (moved) counts
+// there as well.
+func (it *item) setListed(rec *state.Record, moved map[string][]string) {
+	if rec == nil {
 		return
 	}
-	it.listed, it.listedActions = slices.Clip(it.rec.TriggeredBy), maps.Clone(it.rec.TriggerActions)
-	for _, name := range it.rec.TriggeredBy {
-		action, named := it.rec.TriggerActions[name]
+	it.listed, it.listedActions = slices.Clip(rec.TriggeredBy), maps.Clone(rec.TriggerActions)
+	for _, name := range rec.TriggeredBy {
+		action, named := rec.TriggerActions[name]
 		for _, to := range moved[name] {
 			if !slices.Contains(it.listed, to) {
 				it.listed = append(it.listed, to)

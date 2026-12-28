@@ -355,8 +355,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 }
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
-// the end of the apply (resource.Ctx.Left). One to forget only moves to the
-// state's forgotten records. What it triggers is owed its action.
+// the end of the apply (resource.Ctx.Left, onlyLists). One to forget only moves
+// to the state's forgotten records. What it triggers is owed its action.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	if pl.actions[recKey(rec)] == Forget {
 		drop(st, rec)
@@ -398,7 +398,7 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	for _, p := range wanted {
 		delete(c.Leaving, p)
 	}
-	if c.Left {
+	if c.Left || pl.onlyLists(rec) {
 		pl.kept = append(pl.kept, rec)
 		if st.Resources[rec.Address] != nil {
 			return e.Store.Commit(st)
@@ -420,6 +420,15 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 		}
 	}
 	return e.Store.Commit(st, rec.Address)
+}
+
+// onlyLists reports whether rec alone has what triggered a resource until now
+// (item.listed): its replacement is still to be made, and this apply can fail
+// before that.
+func (pl *planned) onlyLists(rec *state.Record) bool {
+	return len(rec.TriggeredBy) > 0 && slices.ContainsFunc(pl.items, func(it *item) bool {
+		return it.res.Address() == rec.Address && !it.there
+	})
 }
 
 // drop takes rec out of the state.
