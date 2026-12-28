@@ -1931,8 +1931,9 @@ systemd_service "s" {
 				t.Errorf("the plan after: %s", got)
 			}
 			links("applied again", k.target+".wants/tend-install-alias.service "+link)
-			want := "enabled\nactive\nFragmentPath=" + k.vendor + "tend-install-alias.service\n"
-			if got := k.sh("systemctl is-enabled tend-install-alias || true; systemctl is-active tend-install-alias || true; systemctl show -p FragmentPath tend-install-alias"); got != want {
+			// Some have /lib, a link to /usr/lib, in the path.
+			want := "enabled\nactive\n" + k.vendor + "tend-install-alias.service\n"
+			if got := k.sh("systemctl is-enabled tend-install-alias || true; systemctl is-active tend-install-alias || true; readlink -f $(systemctl show -p FragmentPath --value tend-install-alias)"); got != want {
 				t.Errorf("the unit of the name: %q, want %q", got, want)
 			}
 			h.apply(h.graph(""))
