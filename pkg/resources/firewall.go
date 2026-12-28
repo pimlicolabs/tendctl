@@ -52,7 +52,7 @@ func (firewallImpl) Read(c *resource.Ctx, _ *FirewallSpec) (firewallObserved, bo
 		return firewallObserved{}, false, err
 	}
 	if ok, err := toolInstalled(tool); !ok || err != nil {
-		c.Unseen = !ok
+		c.Unseen, c.Unmet.Now = !ok, tool.name()+" is not installed"
 		return firewallObserved{}, false, err
 	}
 	st, err := tool.state(c)
@@ -288,7 +288,8 @@ func (firewallPortImpl) Read(c *resource.Ctx, s *FirewallPortSpec) (portObserved
 		return portObserved{}, false, err
 	}
 	if ok, err := toolInstalled(tool); !ok || err != nil {
-		c.Unseen = !ok // a package that was removed leaves its rules
+		// A package that was removed leaves its rules.
+		c.Unseen, c.Unmet.Now = !ok, tool.name()+" is not installed"
 		return portObserved{}, false, err
 	}
 	saved, live, err := tool.readPort(c, s.rule())

@@ -144,9 +144,11 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
   they show nothing. What only the tool or its daemon can tell, such as a role of a
-  PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
-  `Create` finds. Without that, tend would take it for its own and delete it unasked,
-  and a plan that removes it would take it for gone and leave out what that triggers.
+  PostgreSQL that is down, it reports absent with `Ctx.Unseen`, and says in `Ctx.Unmet`
+  what keeps it from looking: tend then adopts what `Create` finds, and the plan says that
+  the thing could not be read, and why. Without that, the plan would say that it was
+  deleted, tend would take it for its own and delete it unasked, and a plan that removes
+  it would take it for gone and leave out what that triggers.
   Where nothing in an apply lets `Read` look, such as a permission of macOS, it fails.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.

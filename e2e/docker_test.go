@@ -737,8 +737,10 @@ docker_container "c" {
 		h.apply(h.graph(cfg))
 		want(t, "containers", h.sh("docker ps --format '{{.Names}}' | sort"), "app-web-1\ncc\n")
 
-		// While Docker is down, nothing can be removed.
+		// While Docker is down, nothing is known to be gone, and nothing can be
+		// removed.
 		h.sh(stopDocker)
+		h.unread(h.graph(cfg), "Docker does not answer on this host", "docker_compose.app", "docker_container.c", "docker_network.n")
 		p := h.undecided(h.graph(dockerProvider), "docker_compose.app", "docker_container.c", "docker_network.n")
 		if !strings.Contains(p.Problems[0].Message, "Docker has to run") {
 			t.Errorf("got %s", p.Problems[0].Message)

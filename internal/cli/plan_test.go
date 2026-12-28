@@ -66,6 +66,7 @@ func TestRenderGone(t *testing.T) {
 		{Address: "file.a", ID: "/a", Gone: true},
 		{Address: "exec.b", ID: "exec.b", Gone: true, Reason: "its creates path /b does not exist"},
 		{Address: "exec.c", ID: "exec.c", Gone: true, Reason: "its unless fails", Printed: "quota is off\nmail too"},
+		{Address: "postgres_role.d", ID: "app", Reason: "could not be read: no PostgreSQL server answers on the local socket"},
 	}})
 	want := `Changed outside tend since the last apply:
   - file.a (/a) was deleted
@@ -74,6 +75,7 @@ func TestRenderGone(t *testing.T) {
       it printed:
         quota is off
         mail too
+  ~ postgres_role.d (app): could not be read: no PostgreSQL server answers on the local socket
 
 No changes: the host matches the config.
 `

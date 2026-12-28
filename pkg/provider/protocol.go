@@ -53,6 +53,8 @@ type reply struct {
 	Error string `json:"error,omitempty"`
 	// Disappeared is set with Error for resource.ErrDisappeared.
 	Disappeared bool `json:"disappeared,omitempty"`
+	// Unmet is for read: resource.Ctx.Unmet.
+	Unmet resource.Unmet `json:"unmet,omitzero"`
 
 	Schema *Schema `json:"schema,omitempty"` // hello
 	// Resource is the ID of a checked spec, and Setting whether it is one.

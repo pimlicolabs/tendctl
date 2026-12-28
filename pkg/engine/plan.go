@@ -120,7 +120,8 @@ type Drift struct {
 	// Reason says how that is when nothing was deleted, such as "its unless
 	// fails" of an exec, and Printed is the end of what its check printed. That
 	// can be another text each time, so two plans that differ in it alone are the
-	// same.
+	// same. Without Gone, Reason says why the resource could not be read: it may
+	// be there.
 	Reason  string      `json:"reason,omitempty"`
 	Printed string      `json:"printed,omitempty"`
 	Diff    []FieldDiff `json:"diff,omitempty"`
@@ -206,6 +207,7 @@ type item struct {
 	id      string
 	live    map[string]any
 	exists  bool
+	unseen  bool           // when it does not exist: Read could not look
 	unmet   resource.Unmet // when it does not exist
 	desired map[string]any
 	// rec is the record the resource goes on with (same ID), or the one it
@@ -686,8 +688,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
-		it.unmet = c.Unmet
-		unseen := !it.exists && c.Unseen
+		it.unseen, it.unmet = !it.exists && c.Unseen, c.Unmet
 		if !it.exists {
 			if err := match(c, it, p); err != nil {
 				return nil, fmt.Errorf("%s: %w", addr, err)
@@ -722,7 +723,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if adopts && !imports && !takesOver {
 			it.ownership = state.Adopted
 		}
-		if unseen && !it.setting && !it.typ.NeedsImport() && it.imp == nil {
+		if it.unseen && !it.setting && !it.typ.NeedsImport() && it.imp == nil {
 			it.found = state.Adopted
 		}
 
@@ -757,9 +758,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 					it.ownership = it.rec.Ownership
 				}
 			}
-			was, now, existed, unmet := readSince(c, it, kept, declared)
+			was, now, existed, unseen, unmet := readSince(c, it, kept, declared)
 			if !it.exists && !existed {
-				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true, Reason: unmet.Now, Printed: e.printed(c, it, unmet.Printed, c.Reveal)})
+				d := Drift{Address: addr, ID: it.id, Gone: true, Reason: unmet.Now, Printed: e.printed(c, it, unmet.Printed, c.Reveal)}
+				if unseen {
+					d.Gone, d.Reason = false, unread(unmet)
+				}
+				p.Drift = append(p.Drift, d)
 				ch := base
 				ch.Action = Create
 				ch.Diff = diff(nil, shown(it.desired), nil)
@@ -1906,9 +1911,19 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 	return taken
 }
 
+// unread says of a resource that Read could not look for it (resource.Ctx.Unseen),
+// and why.
+func unread(unmet resource.Unmet) string {
+	if unmet.Now == "" {
+		return "could not be read"
+	}
+	return "could not be read: " + unmet.Now
+}
+
 // readSince returns what to compare for drift: the observation recorded at
 // the last apply and the resource as it is now, and whether it exists now, or
-// what a message says instead (resource.Unmet).
+// that Read could not look (resource.Ctx.Unseen) and what a message says instead
+// (resource.Unmet).
 // Both are read under the spec of the last apply, so a spec that starts or
 // stops observing an attribute changes nothing on the host, and both are
 // shown as the config lets a plan show them now (resource.Concealer), so a
@@ -1923,7 +1938,7 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // the update of a purging directory or of a repository that owns what is in
 // it, not a change outside tend. So is a resource.Surveyor's when a record
 // leaves the config.
-func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists bool, unmet resource.Unmet) {
+func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists, unseen bool, unmet resource.Unmet) {
 	spec, specChanged := it.spec, false
 	if !bytes.Equal(it.rec.Spec, it.stored) {
 		// Both as the state keeps them: one can have a digest where the
@@ -1935,7 +1950,7 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 		}
 	}
 	was, now, exists = it.typ.Conceal(c, spec, it.spec, it.rec.Observed), it.typ.Conceal(c, it.spec, it.spec, it.live), it.exists
-	unmet = it.unmet
+	unseen, unmet = it.unseen, it.unmet
 	view := lastView(c, it, kept, declared)
 	if !specChanged && view == c {
 		return
@@ -1947,9 +1962,9 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 		return
 	}
 	if !ok {
-		return was, now, false, view.Unmet
+		return was, now, false, view.Unseen, view.Unmet
 	}
-	return was, it.typ.Conceal(c, spec, it.spec, live), true, unmet
+	return was, it.typ.Conceal(c, spec, it.spec, live), true, false, unmet
 }
 
 // lastView is c with the paths in kept under the item's managed again and the
