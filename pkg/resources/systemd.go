@@ -20,7 +20,7 @@ import (
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
 	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed."`
-	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
@@ -251,37 +251,42 @@ func (unitImpl) OwnedFiles(c *resource.Ctx, s *SystemdServiceSpec) ([]string, er
 	return []string{s.unitPath()}, nil
 }
 
-// HidesFile: a unit file in unitDir hides one of its name, or for an instance
-// of its template's, in the other directories systemd reads, such as a
-// package's or those of transient units and of what generators wrote. It also
-// hides an init script of its name, for which systemd generates a unit only
-// while there is no other. A mount, a swap or a slice can be there without any
-// file.
+// HidesFile: a unit file in unitDir hides one of its name in the other directories
+// systemd reads. A mount, a swap or a slice can be there without any file.
 func (unitImpl) HidesFile(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	switch filepath.Ext(s.Name) {
 	case ".mount", ".swap", ".slice":
 		return true, nil
 	}
+	return hidesUnit(c, s, s.unitPath())
+}
+
+// hidesUnit reports whether the file or link at path, which gives the unit its
+// name, hides another one of that name, or for an instance of its template's, in the
+// directories systemd reads, such as a package's or those of transient units and of
+// what generators wrote. It also hides an init script of its name, for which systemd
+// generates a unit only while there is no other.
+func hidesUnit(c *resource.Ctx, s *SystemdServiceSpec, path string) (bool, error) {
 	dirs, err := unitPath(c, s)
 	if err != nil {
 		return false, err
 	}
-	var paths []string
+	var others []string
 	for _, dir := range dirs {
 		for _, name := range fileNames(s.Name) {
-			paths = append(paths, filepath.Join(dir, name))
+			others = append(others, filepath.Join(dir, name))
 		}
 	}
-	if script, ok := strings.CutSuffix(s.Name, ".service"); ok {
+	if script, ok := strings.CutSuffix(s.Name, ".service"); ok && s.User == "" {
 		for _, dir := range []string{"/etc/init.d", "/etc/rc.d/init.d"} {
-			paths = append(paths, filepath.Join(dir, script), filepath.Join(dir, script+".sh"))
+			others = append(others, filepath.Join(dir, script), filepath.Join(dir, script+".sh"))
 		}
 	}
-	for _, path := range paths {
-		if path == s.unitPath() {
+	for _, other := range others {
+		if other == path {
 			continue
 		}
-		if fi, err := lstat(path); err != nil || fi != nil {
+		if fi, err := lstatPlain(other); err != nil || fi != nil { // some are in a user's home
 			return fi != nil, err
 		}
 	}

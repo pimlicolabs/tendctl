@@ -39,7 +39,7 @@ func newLinkedUnit(t *testing.T) *linkedUnit {
 	args := fakeTool(t, dir, "systemctl", `case "$*" in
 --root=*) exec `+real+` "$@" ;;
 cat*) exec cat `+unitDir+`/x.service $(ls `+unitDir+`/x.service.d/*.conf 2>/dev/null) ;;
-"show -p UnitPath") echo "UnitPath=`+unitDir+`" ;;
+"show -p UnitPath") echo "UnitPath=`+unitDir+` `+root+`/usr/lib/systemd/system" ;;
 show*) printf 'Id=%s\nLoadState=loaded\nActiveState=inactive\nFragmentPath=`+unitDir+`/x.service\nUnitFileState=%s\n' "$(cat `+id+` 2>/dev/null || echo x.service)" "$(`+real+` --root=`+root+` is-enabled x.service)" ;;
 enable*|disable*|is-enabled*) exec `+real+` --root=`+root+` "$@" ;;
 start*|restart*) [ ! -e `+fails+` ] ;;
@@ -318,6 +318,29 @@ func TestUnitLinksOfAName(t *testing.T) {
 		"a.target.wants/x.service old.service y.service z.service")
 	u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
 	u.want("after the trigger", true, "b.target.wants/x.service y.service z.service")
+}
+
+// TestUnitLinksHidesUnit: such an alias goes when there is a unit of its own by that name,
+// which a package can bring with the same change: the link would hide it.
+func TestUnitLinksHidesUnit(t *testing.T) {
+	const inA, other = "a.target.wants/x.service", "[Service]\nExecStart=/bin/y\n"
+	for _, name := range []string{"x.service", "y.service"} { // the config has y too, or alone
+		u := newLinkedUnit(t)
+		u.s.Name = name
+		u.c.Declared = map[string]any{"systemd_service y.service": u.s, "systemd_service z.service": u.s}
+		u.write("x.service", "[Install]\nWantedBy=a.target\nAlias=y.service z.service\n")
+		for _, path := range []string{inA, "y.service", "z.service"} {
+			u.link(path, "x.service")
+		}
+		_, err := unitImpl{}.Create(u.c, u.s, &unitObserved{Enabled: true})
+		u.must(err)
+
+		u.write("x.service", "[Install]\nWantedBy=a.target\n")
+		u.write("../../../usr/lib/systemd/system/y.service", other)
+		u.want(name, "the link y.service is left of an earlier [Install] section", inA+" y.service z.service")
+		u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+		u.want(name+", after the trigger", true, inA+" z.service")
+	}
 }
 
 // TestUnitLinksSpecifiers: a section can name the machine and its distribution, which

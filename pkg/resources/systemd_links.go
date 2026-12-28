@@ -101,7 +101,12 @@ func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) 
 	if l.was != nil {
 		for _, path := range l.was.Links {
 			full := filepath.Join(dirs[0], path)
-			if _, own := findLink(l.unit, dirs[:1], path); own && !slices.Contains(l.now.Links, path) && !namesService(c, s, path) && !staying(c, full) && !forgottenFile(c, full) {
+			if _, own := findLink(l.unit, dirs[:1], path); !own || slices.Contains(l.now.Links, path) || staying(c, full) || forgottenFile(c, full) {
+				continue
+			}
+			if needed, err := namesService(c, s, path, full); err != nil {
+				return nil, err
+			} else if !needed {
 				l.left = append(l.left, path)
 			}
 		}
@@ -225,12 +230,17 @@ func linkDirs(s *SystemdServiceSpec) ([]string, error) {
 	return []string{filepath.Join(u.HomeDir, ".config/systemd/user"), "/etc/systemd/user"}, nil
 }
 
-// namesService reports whether the config has a service by the name of this link, an
-// alias, as it can have sshd for ssh on Debian. Without the link there is no unit of that
-// name, so it stays when the section names it no more.
-func namesService(c *resource.Ctx, s *SystemdServiceSpec, path string) bool {
+// namesService reports whether the config has a service by the name of this link at
+// full, an alias, as it can have sshd for ssh on Debian, and there is no unit of that name
+// without the link. It stays then, when the section names it no more. When there is one,
+// such as after a package was split in two, the link would hide it.
+func namesService(c *resource.Ctx, s *SystemdServiceSpec, path, full string) (bool, error) {
 	other := &SystemdServiceSpec{Name: path, User: s.User}
-	return slices.Contains(fileNames(s.Name), path) || declared(c, "systemd_service", unitImpl{}.ID(other))
+	if !slices.Contains(fileNames(s.Name), path) && !declared(c, "systemd_service", unitImpl{}.ID(other)) {
+		return false, nil
+	}
+	hides, err := hidesUnit(c, other, full)
+	return !hides, err
 }
 
 // findLink looks for a link in the directories. own says that it is one to the unit:

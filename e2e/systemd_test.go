@@ -1873,6 +1873,73 @@ systemd_service "s" {
 	})
 }
 
+// Such an alias goes when the change also brings a unit of its own by that name, as when a
+// package is split in two: the link would hide it. The next plan is about that unit.
+func TestSystemdServiceInstallAliasReplaced(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.lingering("tend-linger")
+		h.as("tend-linger", "mkdir -p ~/.config/systemd/user")
+		h.fixture("true", "systemctl stop tend-install tend-install-alias 2>/dev/null; find /etc/systemd/system -lname '*tend-install*' -delete; systemctl daemon-reload")
+		for _, k := range []struct {
+			dir, vendor, target, attrs string
+			sh                         func(cmd string) string
+		}{
+			{"/etc/systemd/system/", "/usr/lib/systemd/system/", "multi-user.target", "", h.sh},
+			{"/home/tend-linger/.config/systemd/user/", "/usr/lib/systemd/user/", "default.target", "user = \"tend-linger\"", func(cmd string) string {
+				return h.as("tend-linger", "export XDG_RUNTIME_DIR=/run/user/$(id -u); "+strings.ReplaceAll(cmd, "systemctl", "systemctl --user"))
+			}},
+		} {
+			file := func(name, path, sleep, install string) string {
+				return `
+file "` + name + `" {
+  path    = "` + path + `"
+  content = "[Service]\nExecStart=/usr/bin/sleep ` + sleep + `\n[Install]\nWantedBy=` + k.target + install + `\n"
+}
+`
+			}
+			unit := func(install string) string { return file("unit", k.dir+"tend-install.service", "10001", install) }
+			service := func(by string) string {
+				return `
+systemd_service "s" {
+  name         = "tend-install-alias"
+  restarted_by = [` + by + `]
+  ` + k.attrs + `
+}`
+			}
+			const alias = "\\nAlias=tend-install-alias.service"
+			links := func(what, want string) {
+				t.Helper()
+				if got := strings.Join(strings.Fields(h.sh("find "+k.dir+" -lname '*tend-install*' -printf '%P\\n' | sort")), " "); got != want {
+					t.Errorf("%s: links in %s: %q, want %q", what, k.dir, got, want)
+				}
+			}
+			link := k.target + ".wants/tend-install.service"
+
+			h.apply(h.graph(unit(alias)))
+			k.sh("systemctl daemon-reload; systemctl enable --now tend-install 2>/dev/null")
+			h.apply(h.graph(unit(alias) + service("file.unit")))
+			h.apply(h.graph(unit("") + service("file.unit")))
+			links("no unit of the name", link+" tend-install-alias.service")
+			h.apply(h.graph(unit(alias) + service("file.unit")))
+
+			split := h.graph(unit("") + file("own", k.vendor+"tend-install-alias.service", "10002", "") + service("file.unit, file.own"))
+			if err := mountApplyErr(h, split); err != nil {
+				t.Fatal(err)
+			}
+			links("a unit of the name", link)
+			if got := summary(h.apply(split)); got != "systemd_service.s:update" {
+				t.Errorf("the plan after: %s", got)
+			}
+			links("applied again", k.target+".wants/tend-install-alias.service "+link)
+			want := "enabled\nactive\nFragmentPath=" + k.vendor + "tend-install-alias.service\n"
+			if got := k.sh("systemctl is-enabled tend-install-alias || true; systemctl is-active tend-install-alias || true; systemctl show -p FragmentPath tend-install-alias"); got != want {
+				t.Errorf("the unit of the name: %q, want %q", got, want)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
 // A service moved to the target the host boots to starts at boot.
 func TestSystemdServiceInstallChangedBoot(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
