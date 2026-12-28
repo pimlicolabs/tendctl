@@ -754,8 +754,9 @@ func TestArchiveNested(t *testing.T) {
 
 // TestArchiveOddTars extracts tars that are valid but look otherwise, as
 // GNU tar extracts them: one whose first entry is named like bzip2's magic
-// number, and a GNU sparse file (tar --format=gnu -S: "head", a hole to
-// 1 MiB, "tail").
+// number, a GNU sparse file (tar --format=gnu -S: "head", a hole to
+// 1 MiB, "tail"), and hard links to symlinks, also to one that leads out of the
+// directory and to itself (tar -cf x.tar l l).
 func TestArchiveOddTars(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		opt := h.scratch("odd")
@@ -776,6 +777,26 @@ func TestArchiveOddTars(t *testing.T) {
 		h.apply(h.graph(archiveBlock("bzh", opt+"/bzh", bzh, bzhSum, 0) + archiveBlock("sparse", opt+"/sparse", sp, spSum, 0)))
 		if got := h.sh("cat " + opt + "/bzh" + "/BZh-notes.txt; echo; f=" + opt + "/sparse" + "/f; stat -c %s $f; head -c 4 $f; tail -c 4 $f; echo; tr -d '\\000' < $f"); got != "notes\n1048580\nheadtail\nheadtail" {
 			t.Fatalf("got %q", got)
+		}
+
+		links, linksSum := putArchive(h, "links.tar", tarOf(t, []archiveEntry{
+			{name: "l", link: "target"}, {name: "h", hard: "l"}, {name: "l", hard: "l"},
+			{name: "out", link: "/etc/passwd"}, {name: "out2", hard: "out"},
+		}))
+		g := h.graph(archiveBlock("links", opt+"/links", links, linksSum, 0))
+		h.apply(g)
+		show := "cd " + opt + "/links && for l in *; do echo $l $(stat -c %h $l) $(readlink $l); done"
+		if got := h.sh(show); got != "h 2 target\nl 2 target\nout 2 /etc/passwd\nout2 2 /etc/passwd\n" {
+			t.Fatalf("links: %q", got)
+		}
+		h.sh("cd " + opt + "/links && rm h && ln -sf elsewhere out2")
+		p := h.plan(g)
+		if got := changedDrift(p, "archive.links"); !slices.Equal(got, []string{"h: missing", "out2: target"}) {
+			t.Fatalf("drift %q", got)
+		}
+		h.apply(g)
+		if got := h.sh("cd " + opt + "/links && for l in *; do echo $l $(readlink $l); done"); got != "h target\nl target\nout /etc/passwd\nout2 /etc/passwd\n" {
+			t.Fatalf("links put back: %q", got)
 		}
 		h.apply(h.graph(""))
 	})

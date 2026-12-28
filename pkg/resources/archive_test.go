@@ -666,6 +666,23 @@ func TestArchiveExtract(t *testing.T) {
 		{name: "./a/l", mode: 0o644, body: "a file now"},
 		{name: "./a/m", mode: 0o644, body: "a link next"},
 		{name: "./a/m", link: "f"},
+		// Hard links to symlinks: to the link, wherever it leads.
+		{name: "./a/n", hard: "./a/m"},
+		{name: "./a/o", hard: "./a/n"},
+		{name: "./out", link: "/etc/passwd"},
+		{name: "./out2", hard: "./out"},
+		// The name of one, and then the other, holds something else later.
+		{name: "./was", link: "/nowhere"},
+		{name: "./was2", hard: "./was"},
+		{name: "./was", mode: 0o644, body: "a file later"},
+		{name: "./now", link: "/nowhere"},
+		{name: "./now2", hard: "./now"},
+		{name: "./now2", mode: 0o644, body: "a file later"},
+		// What tar -cf x.tar f f writes: the second f links to itself.
+		{name: "./twice", mode: 0o600, body: "once"},
+		{name: "./twice", hard: "./twice"},
+		{name: "./twicelink", link: "twice"},
+		{name: "./twicelink", hard: "./twicelink"},
 		{name: "./ro/", mode: 0o555, dir: true},
 		{name: "./ro/f", mode: 0o444, body: "read only"},
 		{name: "./ro/", mode: 0o555, dir: true},
@@ -699,6 +716,16 @@ func TestArchiveExtract(t *testing.T) {
 		fmt.Sprintf("a/g -rw-r----- %s 6 %s \"second\"", uid, mtime),
 		fmt.Sprintf("a/l -rw-r--r-- %s 10 %s \"a file now\"", uid, mtime),
 		"a/m Lrwxrwxrwx " + uid + " -> f",
+		"a/n Lrwxrwxrwx " + uid + " -> f",
+		"a/o Lrwxrwxrwx " + uid + " -> f",
+		"out Lrwxrwxrwx " + uid + " -> /etc/passwd",
+		"out2 Lrwxrwxrwx " + uid + " -> /etc/passwd",
+		fmt.Sprintf("was -rw-r--r-- %s 12 %s \"a file later\"", uid, mtime),
+		"was2 Lrwxrwxrwx " + uid + " -> /nowhere",
+		"now Lrwxrwxrwx " + uid + " -> /nowhere",
+		fmt.Sprintf("now2 -rw-r--r-- %s 12 %s \"a file later\"", uid, mtime),
+		fmt.Sprintf("twice -rw------- %s 4 %s \"once\"", uid, mtime),
+		"twicelink Lrwxrwxrwx " + uid + " -> twice",
 		"abs drwxr-xr-x " + uid,
 		fmt.Sprintf("abs/f -rw-r--r-- %s 8 %s \"absolute\"", uid, mtime),
 		"bin drwxr-xr-x " + uid,
@@ -719,10 +746,12 @@ func TestArchiveExtract(t *testing.T) {
 	}
 	sort.Strings(want)
 	sameListing(t, got, want)
-	f, _ := os.Stat(filepath.Join(s.Path, "a/f"))
-	g, _ := os.Stat(filepath.Join(s.Path, "a/g"))
-	if !os.SameFile(f, g) {
-		t.Error("a/g is not a hard link of a/f")
+	for link, first := range map[string]string{"a/g": "a/f", "a/n": "a/m", "a/o": "a/m", "out2": "out"} {
+		l, _ := os.Lstat(filepath.Join(s.Path, link))
+		f, _ := os.Lstat(filepath.Join(s.Path, first))
+		if !os.SameFile(l, f) {
+			t.Errorf("%s is not a hard link of %s", link, first)
+		}
 	}
 	// Removing an archive whose directory tend made deletes the directory
 	// and the manifest. (The test's user cannot delete from a read-only
@@ -821,7 +850,19 @@ func TestArchiveExtractErrors(t *testing.T) {
 		{"empty tar", buildTar(t, nil), 0, nil, "holds no entries"},
 		{"strip too high", buildTar(t, treeV1), 3, nil, "holds no entries after removing 3 components"},
 		{"not UTF-8", buildTar(t, []tarEntry{{name: "a\xff", mode: 0o644, body: "x"}}), 0, nil, "is not UTF-8"},
-		{"hard link to nothing", buildTar(t, []tarEntry{{name: "g", hard: "f"}}), 0, nil, `entry "g" links to "f", which is not an earlier file`},
+		{"entry under a hard link to a symlink", buildTar(t, []tarEntry{{name: "a", link: "/etc"}, {name: "b", hard: "a"}, {name: "b/passwd", mode: 0o644, body: "x"}}), 0, nil,
+			`entry "b/passwd" is inside "b", which is not a directory`},
+		{"hard link to nothing", buildTar(t, []tarEntry{{name: "g", hard: "f"}}), 0, nil, `entry "g" links to "f", which the archive does not have before it`},
+		{"hard link to a later entry", buildTar(t, []tarEntry{{name: "g", hard: "f"}, {name: "f", mode: 0o644, body: "x"}}), 0, nil,
+			`entry "g" links to "f", which the archive does not have before it`},
+		{"hard link out of the directory", buildTar(t, []tarEntry{{name: "g", hard: "../f"}}), 0, nil,
+			`entry "g" links to "../f", which the archive does not have before it`},
+		{"hard link to a stripped file", buildTar(t, []tarEntry{{name: "f", mode: 0o644, body: "x"}, {name: "a/g", hard: "f"}}), 1, nil,
+			`entry "a/g" links to "f", which strip_components removes`},
+		{"hard link to a stripped symlink", buildTar(t, []tarEntry{{name: "l", link: "target"}, {name: "a/h", hard: "l"}}), 1, nil,
+			`entry "a/h" links to "l", which strip_components removes`},
+		{"hard link to a directory", buildTar(t, []tarEntry{{name: "a/", mode: 0o755, dir: true}, {name: "g", hard: "a"}}), 0, nil,
+			`entry "g" links to "a", which is a directory`},
 		{"file over a directory", buildTar(t, []tarEntry{{name: "a/", mode: 0o755, dir: true}, {name: "a", mode: 0o644, body: "x"}}), 0, nil,
 			`entry "a" would replace a directory`},
 		{"a name tend keeps", buildTar(t, []tarEntry{{name: ".tend-old/x", mode: 0o644, body: "x"}}), 0, nil, "a name tend keeps for itself"},
