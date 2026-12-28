@@ -558,9 +558,10 @@ func TestUvToolSpecInstall(t *testing.T) {
 // uvToolHost runs uv_tool against a fake uv on PATH, for a user that is the
 // one running the test, so commands run without switching. The fake prints
 // the content of <dir>/list for tool list, fails for an install that names a
-// requirement listed in <dir>/fail, and then removes pycowsay's environment, as uv
-// does when a build fails, if <dir>/unbuilt is there. As uv removes the commands its
-// record lists, it uninstalls by removing the paths listed in <dir>/receipt. An
+// requirement listed in <dir>/fail, and then removes pycowsay's environment and what
+// is at its command, as uv does when a build fails, if <dir>/unbuilt is there. As uv
+// removes the commands its record lists, it uninstalls by removing the paths listed in
+// <dir>/receipt. An
 // install leaves <dir>/asked, if it is there, as uv's receipt of pycowsay.
 func uvToolHost(t *testing.T) (c *resource.Ctx, me, home, argsLog, dir string) {
 	t.Helper()
@@ -574,7 +575,7 @@ func uvToolHost(t *testing.T) (c *resource.Ctx, me, home, argsLog, dir string) {
 	env := filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay")
 	argsLog = fakeTool(t, dir, "uv", `case "$*" in
 *" tool list "*) cat `+dir+`/list 2>/dev/null ;;
-*" tool install "*) for a; do last=$a; done; grep -qxF "$last" `+dir+`/fail 2>/dev/null && { [ ! -f `+dir+`/unbuilt ] || rm -rf `+env+`; echo "error: $last failed" >&2; exit 2; }
+*" tool install "*) for a; do last=$a; done; grep -qxF "$last" `+dir+`/fail 2>/dev/null && { [ ! -f `+dir+`/unbuilt ] || rm -rf `+env+` `+home+`/.local/bin/pycowsay; echo "error: $last failed" >&2; exit 2; }
   [ -f `+dir+`/asked ] && mkdir -p `+env+` && cp `+dir+`/asked `+env+`/`+uvReceipt+` ;;
 *" tool uninstall "*) [ -f `+dir+`/receipt ] && while read -r p; do rm -f "$p"; done < `+dir+`/receipt ;;
 esac
@@ -691,8 +692,8 @@ func TestUvToolKeepsOrigin(t *testing.T) {
 }
 
 // TestUvToolPythonGone: uv does not list a tool whose Python is gone. Its repair
-// keeps what the config leaves open all the same: the version its environment
-// holds, and the pin and the Python request of uv's receipt.
+// keeps what the config leaves open, or ignores, all the same: the version and the
+// Python its environment has, and the pin and the Python request of uv's receipt.
 func TestUvToolPythonGone(t *testing.T) {
 	const (
 		pinned = "[tool]\nrequirements = [{ name = \"pycowsay\", specifier = \"==0.0.0.1\" }, { name = \"six\" }]\npython = \"3.11\"\n"
@@ -707,20 +708,24 @@ func TestUvToolPythonGone(t *testing.T) {
 		want    []string // the installs of an update
 		trigger string   // the first one of a trigger, if another than want's
 	}{
+		// A trigger installs the tool as it is.
 		"a pin and a Python":       {receipt: pinned, dist: dist, want: []string{"--python 3.11 pycowsay==0.0.0.1"}},
 		"a range":                  {receipt: loose, dist: dist, want: []string{"pycowsay==0.0.0.1", "pycowsay>=0.0.0.1,<1"}},
 		"no receipt":               {dist: dist, want: []string{"pycowsay==0.0.0.1", "pycowsay"}},
 		"not in its site-packages": {receipt: pinned, want: []string{"--python 3.11 pycowsay==0.0.0.1"}},
 		"extras and with": {receipt: pinned, dist: dist, s: UvToolSpec{Extras: []string{"moo"}, With: []string{"attrs"}},
 			want: []string{"--python 3.11 --with attrs pycowsay[moo]==0.0.0.1"}},
-		"a Python in the config": {receipt: pinned, dist: dist, s: UvToolSpec{Python: "3.13"}, want: []string{"--python 3.13 pycowsay==0.0.0.1"}},
-		// A trigger installs the tool as it is.
+		"a Python in the config": {receipt: pinned, dist: dist, s: UvToolSpec{Python: "3.13"},
+			want: []string{"--python 3.13 pycowsay==0.0.0.1"}, trigger: "--python 3.11 pycowsay==0.0.0.1"},
 		"a version in the config": {receipt: pinned, dist: dist, s: UvToolSpec{Version: "0.0.0.2"},
 			want: []string{"--python 3.11 pycowsay==0.0.0.2"}, trigger: "--python 3.11 pycowsay==0.0.0.1"},
 		"a version in the config alone": {receipt: pinned, s: UvToolSpec{Version: "0.0.0.2"}, want: []string{"--python 3.11 pycowsay==0.0.0.2"}},
 		"ignored": {receipt: pinned, dist: dist, s: UvToolSpec{Version: "0.0.0.2", Python: "3.13", With: []string{"attrs"}},
 			ignored: map[string]any{"version": "0.0.0.2", "python": "3.13", "with": []any{"attrs"}},
-			want:    []string{"--python 3.13 --with attrs pycowsay==0.0.0.1"}},
+			want:    []string{"--python 3.11 --with attrs pycowsay==0.0.0.1"}},
+		"ignored, of no receipt": {dist: dist, s: UvToolSpec{Version: "0.0.0.2", Python: "3.13"},
+			ignored: map[string]any{"version": "0.0.0.2", "python": "3.13"},
+			want:    []string{"--python 3.11 pycowsay==0.0.0.1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, me, home, argsLog, _ := uvToolHost(t)
@@ -755,8 +760,9 @@ func TestUvToolPythonGone(t *testing.T) {
 	}
 }
 
-// uvToolGone makes the environment of the user's pycowsay whose Python is gone, with
-// uv's receipt and dist in its site-packages, each if not "", and returns it.
+// uvToolGone makes the environment of the user's pycowsay whose Python, a 3.11, is
+// gone, with uv's receipt and dist in its site-packages, each if not "", and the link
+// to its command. It returns the environment.
 func uvToolGone(t *testing.T, home, receipt, dist string) (env string) {
 	t.Helper()
 	env = filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay")
@@ -766,6 +772,9 @@ func uvToolGone(t *testing.T, home, receipt, dist string) (env string) {
 		}
 	}
 	mustLink(t, "/nonexistent/python3.11", filepath.Join(env, "bin", "python"))
+	mustWrite(t, filepath.Join(env, "pyvenv.cfg"), "home = /nonexistent\nimplementation = CPython\nuv = 0.14.0\nversion_info = 3.11.14\n", 0o644)
+	mustWrite(t, filepath.Join(env, "bin", "pycowsay"), "#!"+env+"/bin/python\n", 0o755)
+	mustLink(t, filepath.Join(env, "bin", "pycowsay"), filepath.Join(home, ".local", "bin", "pycowsay"))
 	if receipt != "" {
 		mustWrite(t, filepath.Join(env, uvReceipt), receipt, 0o644)
 	}
@@ -773,14 +782,15 @@ func uvToolGone(t *testing.T, home, receipt, dist string) (env string) {
 }
 
 // TestUvToolPythonGoneFails: a repair that fails says which attributes let another
-// through, and leaves the environment, which uv removes, as it was: the next apply
-// keeps the same.
+// through, and leaves the environment and its command, which uv removes, as they were:
+// the next apply keeps the same, and the tool runs again once its Python is back.
 func TestUvToolPythonGoneFails(t *testing.T) {
 	c, me, home, argsLog, dir := uvToolHost(t)
 	receipt := "[tool]\nrequirements = [{ name = \"pycowsay\", specifier = \"==0.0.0.1\" }]\npython = \"3.11\"\n"
 	env := uvToolGone(t, home, receipt, "pycowsay-0.0.0.1.dist-info")
 	mustWrite(t, filepath.Join(dir, "fail"), "pycowsay==0.0.0.1\n", 0o644)
 	mustWrite(t, filepath.Join(dir, "unbuilt"), "", 0o644)
+	command := filepath.Join(home, ".local", "bin", "pycowsay")
 	const (
 		version = "\na reinstall keeps the version installed, 0.0.0.1: set version to install another"
 		python  = "\na reinstall keeps the --python given to uv tool install, 3.11: set python to install it on another"
@@ -802,6 +812,19 @@ func TestUvToolPythonGoneFails(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(env, uvReceipt)); err != nil || string(got) != receipt || !uvEnvBroken(env) || installedDists(env)["pycowsay"] != "0.0.0.1" {
 			t.Fatalf("%s: the environment is not back: %q, %v", tc.what, got, err)
 		}
+		if got, err := os.Readlink(command); got != filepath.Join(env, "bin", "pycowsay") {
+			t.Fatalf("%s: the command is not back: %q, %v", tc.what, got, err)
+		}
+	}
+
+	// uv removes what is at the command, also when a person put it there.
+	os.Remove(command)
+	mustWrite(t, command, "mine\n", 0o750)
+	if err := UvTool.Update(c, &UvToolSpec{Name: "pycowsay", User: me}, nil, map[string]any{}); err == nil {
+		t.Fatal("no error")
+	}
+	if fi, err := os.Lstat(command); err != nil || fi.Mode() != 0o750 || mustRead(t, command) != "mine\n" {
+		t.Fatalf("the person's file is not back: %v, %v", fi, err)
 	}
 
 	// Another version is installed, and no copy of the environment stays.

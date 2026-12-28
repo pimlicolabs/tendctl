@@ -321,7 +321,8 @@ func listUvTool(c *resource.Ctx, sc scope, name string) (t uvListed, ok bool, er
 // listUvToolReceipt is listUvTool with what the receipt of the tool asks for, for
 // an install of s over it that keeps that. What such an install would drop is an
 // error (keepsUvOrigin). A tool whose Python is gone, which uv does not list, has
-// the version that its environment holds, if any, and is else as s says.
+// the version that its environment holds and the Python that it was made for, if
+// tend can read them, and is else as s says.
 func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok bool, err error) {
 	t, ok, err = listUvTool(c, sc, s.Name)
 	if err != nil {
@@ -336,7 +337,9 @@ func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok
 	}
 	if env := uvToolEnv(sc, s.Name); !ok && uvEnvBroken(env) {
 		version := cmp.Or(installedDists(env)[s.Name], s.Version)
-		t, ok = uvListed{Version: version, Extras: s.Extras, With: s.With, Python: s.Python, PythonGone: true}, true
+		cfg, _ := parsePyvenvCfg(filepath.Join(env, "pyvenv.cfg"))
+		python := cmp.Or(cfg.Version, s.Python)
+		t, ok = uvListed{Version: version, Extras: s.Extras, With: s.With, Python: python, PythonGone: true}, true
 	}
 	if ok {
 		t.Specifier, t.PythonRequest = asked.Specifier, asked.Python
@@ -1008,31 +1011,46 @@ func uvReinstall(c *resource.Ctx, s *UvToolSpec, current uvToolObserved, trigger
 	return uvPythonDropKept(c, sc)
 }
 
-// uvCopyScript copies the directory $1 to $2, after removing what an earlier run
-// left there; gemPutBackScript puts it back.
-const uvCopyScript = `rm -rf -- "$2" && cp -pPR -- "$1" "$2" || { rm -rf -- "$2"; exit 1; }`
+// uvCopyScript copies a tool's environment $1, and what the directory of commands $2
+// has under the names in its bin, to $3, after removing what an earlier run left there.
+// uvPutBackScript puts the environment back, and of the commands those that are gone.
+const (
+	uvCopyScript = `rm -rf -- "$3" && mkdir -- "$3" "$3/bin" && cp -pPR -- "$1" "$3/env" || exit
+for c in "$1"/bin/*; do
+	c=$2/${c##*/}
+	if [ -L "$c" ] || [ -f "$c" ]; then cp -pPR -- "$c" "$3/bin/" || exit; fi
+done`
+	uvPutBackScript = `rm -rf -- "$1" && mv -- "$3/env" "$1" || exit
+for c in "$3"/bin/*; do
+	to=$2/${c##*/}
+	[ -L "$to" ] || [ -e "$to" ] && continue
+	if [ -L "$c" ] || [ -f "$c" ]; then cp -pPR -- "$c" "$to" || exit; fi
+done
+rm -rf -- "$3"`
+)
 
 // uvOrPutBack runs install over sc's tool name, whose Python is gone, and puts the
-// tool's environment back when that fails. By the time a build can fail, uv has
-// removed it with its receipt: the next apply would find no tool, and install the
-// newest version.
+// tool back when that fails. By the time a build can fail, uv has removed what is at
+// the tool's commands, also when a person put it there, and the environment with its
+// receipt: the next apply would find no tool, and install the newest version.
 func uvOrPutBack(c *resource.Ctx, sc scope, name string, install func() error) error {
-	env := uvToolEnv(sc, name)
-	copied := filepath.Join(filepath.Dir(filepath.Dir(env)), ".tend-replaced-"+name)
+	_, tools, bin := uvDirs(sc.User, sc.Owner.Home)
+	env, copied := uvToolEnv(sc, name), filepath.Join(filepath.Dir(tools), ".tend-replaced-"+name)
 	run := func(script string) error {
-		_, err := c.Run(sc.command("sh", []string{"-c", script, "sh", env, copied}))
+		_, err := c.Run(sc.command("sh", []string{"-c", script, "sh", env, bin, copied}))
 		return err
 	}
+	const drop = `rm -rf -- "$3"`
 	if err := run(uvCopyScript); err != nil {
-		return err
+		return errors.Join(err, run(drop))
 	}
 	if err := install(); err != nil {
-		if perr := run(gemPutBackScript); perr != nil {
-			err = fmt.Errorf("%w\nputting %s back failed: %v", err, env, perr)
+		if perr := run(uvPutBackScript); perr != nil {
+			err = fmt.Errorf("%w\nputting %s back from %s failed: %v", err, name, copied, perr)
 		}
 		return err
 	}
-	return run(`rm -rf -- "$2"`)
+	return run(drop)
 }
 
 // uvToolUninstall runs uv tool uninstall name in sc: its environment and
