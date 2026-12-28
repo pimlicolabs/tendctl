@@ -264,6 +264,9 @@ type item struct {
 	// item's own old record, when its type deletes before it replaces
 	// (resource.DeleteBeforeReplace), or prior.
 	deleteFirst *state.Record
+	// cleared: prior's removal deletes what is at its path now
+	// (resource.Ctx.Cleared).
+	cleared bool
 	// settled holds the attributes the lifecycle ignores and the config did
 	// not change, with their desired values: an update leaves them as they
 	// are while it converges the others, its preview does not show them, and
@@ -312,6 +315,27 @@ func (it *item) surveying(c *resource.Ctx) (done func()) {
 	}
 	c.Ignored = it.settled
 	return func() { c.Ignored = nil }
+}
+
+// preview adds to the item's change what its type shows of it. unsettled says
+// that something it depends on changes before it (resource.Ctx.Unsettled).
+func (it *item) preview(c *resource.Ctx, unsettled bool) error {
+	ch := it.change
+	if ch == nil || ch.Action != Create && ch.Action != Update && ch.Action != Replace {
+		return nil
+	}
+	c.Ignored, c.Cleared, c.Unsettled = it.settled, it.cleared, unsettled
+	if ch.Action == Update && !it.recreate {
+		c.Applied, _ = it.typ.Decode(it.rec.Spec)
+		c.Recorded = it.rec.Observed
+	}
+	pv, err := it.typ.Preview(c, it.spec)
+	c.Ignored, c.Cleared, c.Unsettled, c.Applied, c.Recorded = nil, false, false, nil, nil
+	if err != nil {
+		return fmt.Errorf("%s: %w", it.res.Address(), err)
+	}
+	ch.TextDiff, ch.Edits, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Edits, pv.Sensitive, pv.Takes
+	return nil
 }
 
 // key is the item's in state.State.Due.
@@ -683,7 +707,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
 		keeps := deletes && holds[names.records[prior]]
-		if deletes && !keeps {
+		it.cleared = deletes && !keeps
+		if it.cleared {
 			it.live, it.exists, c.Unseen = nil, false, false
 		} else if it.live, it.exists, err = it.read(c); err != nil {
 			if keeps {
@@ -821,19 +846,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change.Diff = append(it.change.Diff, ds...)
 		}
 
-		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
-			c.Ignored, c.Cleared = it.settled, deletes && !keeps
-			if ch.Action == Update && !it.recreate {
-				c.Applied, _ = it.typ.Decode(it.rec.Spec)
-				c.Recorded = it.rec.Observed
-			}
-			pv, err := it.typ.Preview(c, it.spec)
-			c.Ignored, c.Cleared, c.Applied, c.Recorded = nil, false, nil, nil
-			if err != nil {
-				return nil, fmt.Errorf("%s: preview: %w", addr, err)
-			}
-			ch.TextDiff, ch.Edits, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Edits, pv.Sensitive, pv.Takes
-		}
 		done := it.surveying(c)
 		notes, err := it.typ.Survey(c, it.spec)
 		done()
@@ -1090,6 +1102,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change.Recorded, it.recreate = false, true
 		}
 	}
+	unsettled := map[string]bool{} // what depends on a change, by each of its graph.Names
 	for i, it := range items {
 		it.at = i
 	}
@@ -1134,6 +1147,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for i, it := range items {
 		if it.fire(changed, left) && !it.reaches {
 			changed.add(changing{it.res.Address(), i, i})
+		}
+		follows := slices.ContainsFunc(deps(it.res), func(d string) bool {
+			return unsettled[d] || slices.ContainsFunc(changed[d], func(ch changing) bool { return ch.at <= i })
+		})
+		if follows {
+			for _, n := range graph.Names(it.res.Address()) {
+				unsettled[n] = true
+			}
+		}
+		if err := it.preview(c, follows); err != nil {
+			return nil, err
 		}
 	}
 	late, err := lateOrder(g, items, func(it *item) bool { return it.firesLate(changed) })

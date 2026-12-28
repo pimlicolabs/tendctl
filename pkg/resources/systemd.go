@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,7 +19,7 @@ import (
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
 	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
-	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
@@ -95,19 +96,22 @@ func (unitImpl) ID(s *SystemdServiceSpec) string {
 // or the user's, as the user, through their runtime directory. (systemctl
 // --machine=<user>@.host would need systemd 248; EL8 has 239.)
 func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string, error) {
-	if s.User == "" {
-		return c.Exec("systemctl", args...)
+	return s.systemctlEnv(c, nil, args...)
+}
+
+// systemctlEnv is systemctl with more variables in its environment.
+func (s *SystemdServiceSpec) systemctlEnv(c *resource.Ctx, env []string, args ...string) (string, error) {
+	cmd := resource.Command{Name: "systemctl", Args: args, Env: env}
+	if s.User != "" {
+		u, err := nss.Lookup(s.User)
+		if err != nil {
+			return "", err
+		}
+		cmd.Args = append([]string{"--user"}, args...)
+		cmd.Env = append([]string{"XDG_RUNTIME_DIR=/run/user/" + u.Uid}, env...)
+		cmd.User = s.User
 	}
-	u, err := nss.Lookup(s.User)
-	if err != nil {
-		return "", err
-	}
-	return c.Run(resource.Command{
-		Name: "systemctl",
-		Args: append([]string{"--user"}, args...),
-		Env:  []string{"XDG_RUNTIME_DIR=/run/user/" + u.Uid},
-		User: s.User,
-	})
+	return c.Run(cmd)
 }
 
 // show reads unit properties. With SELinux, systemd denies access to a loaded
@@ -253,13 +257,9 @@ func (unitImpl) HidesFile(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	names := []string{s.Name}
-	if prefix, instance, ok := strings.Cut(s.Name, "@"); ok {
-		names = append(names, prefix+"@"+filepath.Ext(instance))
-	}
 	var paths []string
 	for _, dir := range dirs {
-		for _, name := range names {
+		for _, name := range fileNames(s.Name) {
 			paths = append(paths, filepath.Join(dir, name))
 		}
 	}
@@ -333,6 +333,117 @@ func (unitImpl) Desired(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, e
 		o.UnitSHA256 = sha256Hex([]byte(s.UnitFile))
 	}
 	return o, nil
+}
+
+// Preview fails the plan for a unit that is to start at boot and has nothing to
+// enable. One that the apply may still give something passes: convergeUnit looks
+// again.
+func (unitImpl) Preview(c *resource.Ctx, s *SystemdServiceSpec) (resource.Preview, error) {
+	if !*s.Enabled || ignored(c, "enabled") {
+		return resource.Preview{}, nil
+	}
+	var can bool
+	var err error
+	if s.UnitFile != "" {
+		can, err = sectionEnables(c, s.Name, []byte(s.UnitFile))
+	} else if can = c.Unsettled; !can { // such as by a new version of its package
+		can, err = canEnable(c, s)
+	}
+	if !can && err == nil {
+		can, err = othersEnable(c, s)
+	}
+	if !can && err == nil {
+		err = errNothingToEnable(s)
+	}
+	return resource.Preview{}, err
+}
+
+func errNothingToEnable(s *SystemdServiceSpec) error {
+	return fmt.Errorf("%s has nothing to enable: set enabled = false, or give the unit an [Install] section with a WantedBy=", s.Name)
+}
+
+// canEnable reports whether the unit on the host is enabled, or systemctl enable
+// has something to do for it: without that, enable ends without an error.
+func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
+	// show can have the state from before a file or a link of the unit changed.
+	state, err := s.systemctl(c, "is-enabled", s.Name)
+	if resource.Interrupted(err) {
+		return false, err
+	}
+	switch strings.TrimSpace(state) {
+	case "disabled", "static", "indirect", "linked", "linked-runtime", "enabled-runtime":
+	default:
+		// Enabled, or enabling it fails and says why. An init script ends up here too:
+		// systemctl, which can enable it, prints a notice before its state.
+		return true, nil
+	}
+	// Each of these can have something to enable or nothing, so its file and its
+	// drop-ins decide. An instance that a package's link starts is static, a unit
+	// with an alias made by hand is indirect, and one whose file is linked from
+	// elsewhere is linked until it is enabled, all three also with a target. One
+	// whose only alias is its own name is disabled. By itself cat shows what systemd
+	// has read, not a drop-in, or a file that hides a package's, that came since.
+	// With this variable it looks on disk, as is-enabled does.
+	text, err := s.systemctlEnv(c, []string{"SYSTEMCTL_INSTALL_CLIENT_SIDE=1"}, "cat", s.Name)
+	if err != nil {
+		return false, err
+	}
+	return sectionEnables(c, s.Name, []byte(text))
+}
+
+// othersEnable reports whether something beside the unit file enables the unit, or
+// may: a drop-in or a link, or without unit_file a file of the unit. Of what other
+// resources have there, a plan knows only what a file resource writes. Without
+// unit_file, canEnable went by what is on the host, which only a resource that the
+// service depends on (c.Unsettled) or a removal can change; for a new unit file,
+// the drop-ins and links on the host count too.
+func othersEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
+	paths := slices.Collect(maps.Keys(c.Managed))
+	if s.UnitFile != "" {
+		for path := range linksIn(unitDir) {
+			if strings.HasSuffix(path, "/"+s.Name) {
+				return true, nil
+			}
+		}
+		dirs, err := unitPath(c, s)
+		if err != nil {
+			return false, err
+		}
+		for _, dir := range dirs {
+			dropIns, _ := filepath.Glob(filepath.Join(dir, "*.d", "*.conf")) // fails for a bad pattern alone
+			paths = append(paths, dropIns...)
+		}
+	}
+	names := fileNames(s.Name)
+	for _, path := range paths {
+		name := filepath.Base(path)
+		of, dropIn := strings.CutSuffix(filepath.Base(filepath.Dir(path)), ".d")
+		if dropIn && strings.HasSuffix(name, ".conf") {
+			name = of
+		}
+		if !slices.Contains(names, name) || s.UnitFile != "" && path == s.unitPath() {
+			continue
+		}
+		text, known := c.Files[path]
+		if !known && (s.UnitFile != "" && c.Managed[path] || c.Leaving[path]) {
+			return true, nil
+		} else if !known {
+			text, _ = os.ReadFile(path)
+		}
+		if enables, err := sectionEnables(c, s.Name, text); enables || err != nil {
+			return enables, err
+		}
+	}
+	return false, nil
+}
+
+// fileNames returns the names that a unit's file can have: its own, and that of
+// its template.
+func fileNames(unit string) []string {
+	if prefix, instance, ok := strings.Cut(unit, "@"); ok {
+		return []string{unit, prefix + "@" + filepath.Ext(instance)}
+	}
+	return []string{unit}
 }
 
 func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObserved) (unitData, error) {
@@ -432,13 +543,17 @@ func (ch *unitChange) compareInstall(c *resource.Ctx, unit string, old, new []by
 // sectionLinks returns the links that enabling a unit with this file makes, as
 // linksIn does, or nil when systemctl refuses the file. systemctl makes them,
 // in an empty root: it alone knows the specifiers and names it takes.
+//
+// An alias of the unit's own name does not count, as it starts nothing. systemd 239
+// makes a link for it, for which the file has to be out of the way, where a
+// package's is. Newer ones make none.
 func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string, error) {
 	root, err := os.MkdirTemp("", "tend-unit-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(root)
-	dir := filepath.Join(root, "etc/systemd/system")
+	dir := filepath.Join(root, "usr/lib/systemd/system")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -451,7 +566,20 @@ func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string,
 		c.Logf("cannot tell the links of an [Install] section of %s: %v", unit, err)
 		return nil, nil
 	}
-	return linksIn(dir), nil
+	links := linksIn(filepath.Join(root, "etc/systemd/system"))
+	delete(links, unit)
+	return links, nil
+}
+
+// sectionEnables reports whether enabling the unit makes a link for the [Install]
+// section of this file or drop-in. One that systemctl refuses counts: enabling the
+// unit fails then, and says why.
+func sectionEnables(c *resource.Ctx, unit string, file []byte) (bool, error) {
+	if !bytes.Contains(file, []byte("[Install]")) {
+		return false, nil
+	}
+	links, err := sectionLinks(c, unit, file)
+	return links == nil || len(links) > 0, err
 }
 
 // linksIn returns the links in a directory of units that enable units: each
@@ -595,6 +723,13 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) er
 		change = &unitChange{}
 	}
 	if enabled := startsAtBoot(props); enabled != *s.Enabled || enabled && change.relink {
+		if !enabled {
+			if can, err := canEnable(c, s); err != nil {
+				return err
+			} else if !can {
+				return errNothingToEnable(s)
+			}
+		}
 		if err := change.setEnabled(c, s, enabled); err != nil {
 			return err
 		}
@@ -729,7 +864,8 @@ func forgottenFile(c *resource.Ctx, path string) bool {
 }
 
 // replaceUnitFile changes the file of a stopped unit with edit, and gives the
-// unit that is there then, if any, the state.
+// unit that is there then, if any, the state. One with nothing to enable only
+// runs.
 func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, enabled, running bool) error {
 	if err := edit(); err != nil {
 		return err
@@ -745,6 +881,13 @@ func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, 
 	left.UnitFile, left.Enabled, left.Running = "", &enabled, &running
 	if _, exists, err := (unitImpl{}).Read(c, &left); err != nil || !exists {
 		return err
+	}
+	if enabled {
+		can, err := canEnable(c, &left)
+		if err != nil {
+			return err
+		}
+		enabled = can
 	}
 	return convergeUnit(c, &left, nil)
 }
