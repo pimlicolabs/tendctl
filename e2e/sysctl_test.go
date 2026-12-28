@@ -844,17 +844,29 @@ func TestSysctlFailedUpdate(t *testing.T) {
 	})
 }
 
-// enableUfw enables ufw, or skips the test where ufw is missing or in use. The
-// values that its sysctl file sets come back after the test.
+// enableUfw enables ufw, which it installs for the test where it is missing, or
+// skips the test where ufw is in use. The values that its sysctl file sets come
+// back after the test.
 func enableUfw(h *host) {
 	h.t.Helper()
 	if h.root("command -v ufw").Run() != nil {
-		h.t.Skip("no ufw")
+		if h.family == "rhel" {
+			if h.os.ID != "fedora" {
+				h.install("epel-release")
+			}
+			kmModulesExtra(h)
+			// Its ufw.conf says that it is enabled from the start.
+			h.fixture("dnf install -y -q ufw >/dev/null && ufw --force disable", "dnf remove -y -q ufw >/dev/null; rm -rf /etc/ufw")
+		} else {
+			fwInstall(h)
+		}
 	}
 	if status := sysctlOut(h, "ufw status"); !strings.Contains(status, "Status: inactive") {
 		h.t.Skipf("ufw is not inactive; an active firewall is left alone: %s", status)
 	}
-	h.fixture(`sed -n 's/^\([a-z][^=#]*\)=.*/\1/p' /etc/ufw/sysctl.conf | xargs sysctl -e > /var/tmp/tend-ufw-saved.conf && ufw allow 22/tcp && ufw --force enable`,
+	// The unit of a new ufw does not run. Started once ufw is enabled, it would find
+	// the firewall on and apply nothing.
+	h.fixture(`sed -n 's/^\([a-z][^=#]*\)=.*/\1/p' /etc/ufw/sysctl.conf | xargs sysctl -e > /var/tmp/tend-ufw-saved.conf && systemctl start ufw && ufw allow 22/tcp && ufw --force enable`,
 		"ufw --force disable; ufw --force delete allow 22/tcp; sysctl -e -q -p /var/tmp/tend-ufw-saved.conf; rm -f /var/tmp/tend-ufw-saved.conf")
 }
 
@@ -904,19 +916,16 @@ sysctl "u" {
 }
 
 // A glob in ufw's sysctl file sets each key it matches that the file does not
-// name, where the sysctl that ufw runs is of procps 4: the apply fails, as it does
-// for a line with the key. An older one ignores it, and so does the apply.
+// name, where the sysctl that ufw runs applies globs: the apply fails, as it does
+// for a line with the key. That of Ubuntu 22.04 and of EL8 ignores it, and so does
+// the apply.
 func TestSysctlUfwGlob(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const file, saved = "/etc/ufw/sysctl.conf", "/var/tmp/tend-ufw-sysctl.conf"
 		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv4/conf/all/send_redirects")
 		enableUfw(h)
 		h.fixture("cp -p "+file+" "+saved, "mv "+saved+" "+file)
-		var procps int
-		out := sysctlOut(h, "sysctl --version")
-		if _, err := fmt.Sscanf(out, "sysctl from procps-ng %d", &procps); err != nil {
-			t.Fatalf("sysctl --version: %q", out)
-		}
+		globs := h.os.VersionID != "22.04" && !strings.HasPrefix(h.os.VersionID, "8.")
 		// Without the reset systemd refuses the sixth start in ten seconds.
 		const restart = "systemctl reset-failed ufw; systemctl restart ufw"
 		for _, tc := range []struct {
@@ -930,7 +939,7 @@ func TestSysctlUfwGlob(t *testing.T) {
 				`net.ipv4.conf.al*.send_redirects = "0"`},
 			{"net.ipv4.ip_forward", "net/ipv4/ip_forward", []string{"net/ipv4/conf/*/forwarding=0", "net/ipv4/conf/all/forwarding=1"}, ""},
 		} {
-			if procps < 4 {
+			if !globs {
 				tc.err = ""
 			}
 			for _, line := range tc.lines {

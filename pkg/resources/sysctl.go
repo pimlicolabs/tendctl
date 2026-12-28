@@ -962,7 +962,7 @@ func ufwGuard(c *resource.Ctx, root string, s *SysctlSpec, live sysctlLive) erro
 	}
 	lines, keys := sysctlLines(file, content), append(sysctlChangers(s.Key), s.Key)
 	if slices.ContainsFunc(lines, func(l sysctlLine) bool { return l.glob() && slices.ContainsFunc(keys, l.names) }) {
-		if globs, err := procpsGlobs(c); err != nil {
+		if globs, err := sysctlGlobs(c); err != nil {
 			return err
 		} else if !globs {
 			keys = nil
@@ -975,20 +975,24 @@ func ufwGuard(c *resource.Ctx, root string, s *SysctlSpec, live sysctlLive) erro
 	return nil
 }
 
-// procpsGlobs reports whether the host's sysctl, that of procps, which ufw runs,
-// applies a glob in a file, as it does from version 4 on. To an older one it is
-// the name of a key that is not there.
-func procpsGlobs(c *resource.Ctx) (bool, error) {
-	out, err := c.Exec("sysctl", "--version")
-	if err != nil {
+// sysctlGlobs reports whether the host's sysctl, which ufw runs, applies a glob in
+// a file. Its version does not tell: 3.3.17 applies them on EL9, and not on Ubuntu
+// 22.04. So sysctl is given one for a key that nobody can write. Its error names
+// the key, or the glob where it takes that for the name of a key.
+func sysctlGlobs(c *resource.Ctx) (bool, error) {
+	const key, glob = "kernel.ostype", "kernel/ostyp[e]"
+	out, err := c.Run(resource.Command{Name: "sysctl", Args: []string{"-p", "-"}, Stdin: glob + "=Linux\n"})
+	switch {
+	case resource.CommandMissing(err): // ufw then applies nothing
+		return false, nil
+	case strings.Contains(out, key):
+		return true, nil
+	case strings.Contains(out, glob):
+		return false, nil
+	case err != nil:
 		return false, err
 	}
-	var v int
-	if _, err := fmt.Sscanf(out, "sysctl from procps-ng %d", &v); err != nil {
-		first, _, _ := strings.Cut(out, "\n")
-		return false, fmt.Errorf("sysctl --version printed no version: %q", c.Shown(first))
-	}
-	return v >= 4, nil
+	return false, fmt.Errorf("sysctl -p does not say whether it applies a glob: %q", c.Shown(strings.TrimSpace(out)))
 }
 
 // shellSetting is the value of the last line of a shell variable file

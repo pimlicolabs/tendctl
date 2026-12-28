@@ -509,8 +509,16 @@ func TestSysctlGuardUfw(t *testing.T) {
 		})
 	}
 
-	// The sysctl that ufw runs applies a glob from procps 4 on. It writes the keys
-	// that no line of the file names, in the order of their names.
+	// What sysctl answers to the glob that asks whether it applies them: those that
+	// do write the keys that no line of the file names, in the order of their names.
+	const el9, el10 = `echo 'sysctl: setting key "kernel.ostype"'`, `echo 'sysctl: setting key "kernel.ostype": Operation not permitted'; exit 1`
+	const ubuntu2204 = `echo 'sysctl: cannot stat /proc/sys/kernel/ostyp[e]: No such file or directory'; exit 255`
+	sysctlOf := func(t *testing.T, answer string) {
+		dir := t.TempDir()
+		onPath(t, dir)
+		fakeTool(t, dir, "systemctl", systemctlOf(257))
+		fakeTool(t, dir, "sysctl", `[ "$*" = "-p -" ] && [ "$(cat)" = "kernel/ostyp[e]=Linux" ] || exit 2`+"\nexec >&2\n"+answer+"\n")
+	}
 	const glob = "net/ipv4/conf/*/forwarding=0\n"
 	undone := func(set string) string {
 		return "/etc/ufw/sysctl.conf sets " + set + " and ufw applies it at each start, after tend's drop-in: remove that line there"
@@ -519,7 +527,7 @@ func TestSysctlGuardUfw(t *testing.T) {
 	for _, tc := range []struct {
 		name, lines string
 		key, value  string
-		want        string // with procps 4: an older one passes
+		want        string // where sysctl applies globs: elsewhere it passes
 	}{
 		{"a glob for a key that changes it", glob, "net.ipv4.ip_forward", "1", forwardUndone},
 		{"the same value", glob, "net.ipv4.ip_forward", "0", ""},
@@ -534,14 +542,14 @@ func TestSysctlGuardUfw(t *testing.T) {
 		{"a glob for two keys, the resource's last", "vm/dirty_background_*=5\n", "vm.dirty_background_ratio", "5", ""},
 		{"a glob for two keys, the resource's first", "vm/dirty_background_*=5\n", "vm.dirty_background_bytes", "5", undone(`vm.dirty_background_* = "5" (which makes vm.dirty_background_bytes "0")`)},
 	} {
-		for _, version := range []string{"3.3.17", "4.0.4"} {
-			t.Run(tc.name+", procps "+version, func(t *testing.T) {
-				dir := t.TempDir()
-				onPath(t, dir)
-				fakeTool(t, dir, "systemctl", systemctlOf(257))
-				fakeTool(t, dir, "sysctl", "[ \"$1\" = --version ] && echo 'sysctl from procps-ng "+version+"'\n")
+		for _, sysctl := range []struct {
+			name, answer string
+			globs        bool
+		}{{"EL9", el9, true}, {"EL10", el10, true}, {"Ubuntu 22.04", ubuntu2204, false}} {
+			t.Run(tc.name+", the sysctl of "+sysctl.name, func(t *testing.T) {
+				sysctlOf(t, sysctl.answer)
 				want := tc.want
-				if version == "3.3.17" {
+				if !sysctl.globs {
 					want = ""
 				}
 				root := t.TempDir()
@@ -552,6 +560,24 @@ func TestSysctlGuardUfw(t *testing.T) {
 			})
 		}
 	}
+	globOf := func(t *testing.T) string {
+		root := t.TempDir()
+		sysctlFiles(t, root, with(ubuntu("ENABLED=yes"), map[string]string{"/etc/ufw/sysctl.conf": glob}))
+		return errString(sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "net.ipv4.ip_forward", "1")))
+	}
+	t.Run("a glob, and no sysctl, without which ufw applies nothing", func(t *testing.T) {
+		sysctlOf(t, "")
+		offPath(t, "sysctl")
+		if got := globOf(t); got != "" {
+			t.Fatalf("error %q", got)
+		}
+	})
+	t.Run("a glob, and an answer that names neither", func(t *testing.T) {
+		sysctlOf(t, "echo what?")
+		if got, want := globOf(t), `sysctl -p does not say whether it applies a glob: "what?"`; got != want {
+			t.Fatalf("error %q\nwant  %q", got, want)
+		}
+	})
 
 	// A later drop-in is named first.
 	root := t.TempDir()
