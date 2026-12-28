@@ -168,7 +168,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   that can react in more ways than one implements `NamedTriggers` instead: each action has
   a name, for `triggers`, and an argument, `<participle>_by`. So does a service that can
   only restart, which then reads as the others do. List the actions weakest first, where
-  each does all that those before it do: of those that fire in one apply, only the last
+  each does all that those before it do: of those that fire together, only the last
   runs.
 - A trigger is owed until its action has run, or until the type itself did what the action
   does. `Create` and `Update` say the latter with `Ctx.Started`: set it when what the

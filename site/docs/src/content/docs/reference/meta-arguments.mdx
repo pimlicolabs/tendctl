@@ -105,6 +105,13 @@ Three types name their trigger actions. They take an argument for each in place 
 When both fire in one apply, only the restart runs, since it covers the other. A
 resource that leaves the config fires what it did before.
 
+What you stop listing still fires the action in the edit that changes it, also
+under a new name, or when a resource of another type takes its path. Nothing orders
+the two any more, though. If this resource comes first, the action runs at the end
+of the apply, after all other changes and so after what depends on this resource.
+The plan shows it there. If something else fired the action before, it runs a second
+time.
+
 The action does not run when a listed resource is only adopted, as the config says
 it already, or when tend itself starts this resource after the change. If the apply
 fails before the action ran, the action stays

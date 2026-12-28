@@ -45,7 +45,7 @@ func (k oddSource) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
 
 // odd registers a source that is odd on the host.
 func (h *dueHost) odd() *oddSource {
-	k := &oddSource{dueSource: dueSource{h.kv(), h}, unseen: map[string]bool{}, unreadable: map[string]bool{}}
+	k := &oddSource{dueSource: dueSource{h.kv(), h, "kv"}, unseen: map[string]bool{}, unreadable: map[string]bool{}}
 	h.engine.Registry["kv"] = resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, k)
 	return k
 }
@@ -110,7 +110,7 @@ func (lastDaemon) DeleteLast() {}
 // is owed what changed before that.
 func TestDueToADaemonThatComesBack(t *testing.T) {
 	h := newDueHost(t)
-	h.engine.Registry["svc"] = resource.Define[kvSpec, kvObserved, kvData]("svc", "", false, lastDaemon{dueDaemon{dueSource{h.kv(), h}}})
+	h.engine.Registry["svc"] = resource.Define[kvSpec, kvObserved, kvData]("svc", "", false, lastDaemon{dueDaemon{dueSource{h.kv(), h, "svc"}}})
 	d := daemon(t, "d", "d", "kv.conf restart")
 	h.apply(conf(t, "1"), d)
 	h.fail["delete d"] = "before"
@@ -301,14 +301,14 @@ func TestReplacedGoesBeforeWhatItTriggers(t *testing.T) {
 			`kv.site["a"]:replace svc.d:trigger`, "create web, delete app", "reload d", "mid=1 web=1"},
 		{"no longer listed", []graph.Resource{site("app"), mid("1"), d}, nil, []graph.Resource{site("web"), mid("1"), unlisted},
 			"kv.site:replace svc.d:trigger", "create web, delete app", "reload d", "mid=1 web=1"},
-		// The daemon has had its turn: the old one waits for the new one.
+		// The daemon has had its turn: its action waits until the old one is gone.
 		{"no longer listed, and later in the config", []graph.Resource{site("app"), mid("1"), d}, nil, []graph.Resource{unlisted, mid("1"), site("web")},
-			"kv.site:replace", "create web, delete app", "", "app=1 mid=1"},
+			"kv.site:replace svc.d:trigger", "create web, delete app", "reload d", "mid=1 web=1"},
 	} {
 		for _, claimsPath := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, a path %v", tc.name, claimsPath), func(t *testing.T) {
 				h := newDueHost(t)
-				h.engine.Registry["kv"] = resource.Define[kvSpec, kvObserved, kvData]("kv", "", claimsPath, dueSource{h.kv(), h})
+				h.engine.Registry["kv"] = resource.Define[kvSpec, kvObserved, kvData]("kv", "", claimsPath, dueSource{h.kv(), h, "kv"})
 				h.apply(tc.before...)
 				if tc.failed != nil {
 					h.fail["update mid"] = "before"
@@ -346,7 +346,7 @@ func (firstSource) DeleteBeforeReplace() {}
 // newOrderHost is a dueHost with those types.
 func newOrderHost(t *testing.T) *dueHost {
 	h := newDueHost(t)
-	src := dueSource{h.kv(), h}
+	src := dueSource{h.kv(), h, "kv"}
 	h.engine.Registry["last"] = resource.Define[kvSpec, kvObserved, kvData]("last", "", false, lastSource{src})
 	h.engine.Registry["unused"] = resource.Define[kvSpec, kvObserved, kvData]("unused", "", false, unusedSource{src})
 	h.engine.Registry["first"] = resource.Define[kvSpec, kvObserved, kvData]("first", "", false, firstSource{src})
@@ -421,7 +421,7 @@ func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
 // which would read both, and the old directory after it.
 func TestReplacedFileGoesBeforeItsDirectory(t *testing.T) {
 	h := newOrderHost(t)
-	src := dueSource{h.kv(), h}
+	src := dueSource{h.kv(), h, "kv"}
 	h.engine.Registry["file"] = resource.Define[kvSpec, kvObserved, kvData]("file", "", true, src)
 	h.engine.Registry["dir"] = resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, unusedSource{src})
 	config := func(path string) []graph.Resource {

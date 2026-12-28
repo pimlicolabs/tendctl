@@ -185,6 +185,9 @@ runs once for what changed, and is not lost:
   package started, gets the action if tend changed a file for it in the same
   apply. The plan can only show this for a service that is on the host by then.
   A package that was installed already is built again in the same way.
+- **A file that you stop listing** in the edit that changes it still counts, since
+  the service has read it. If the service comes first in that apply, its action runs
+  at the end, after all other changes.
 - **What tend only adopts,** and finds as the config says, is no change. Taking
   over a host where everything is right restarts nothing.
 

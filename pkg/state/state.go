@@ -63,8 +63,9 @@ type Record struct {
 	// DependsOn is what the resource depended on or was triggered by, as
 	// graph.Resource names it.
 	DependsOn []string `json:"depends_on,omitempty"`
-	// TriggeredBy is what triggered the resource as of the last apply:
-	// removing one of them fires the resource's trigger action.
+	// TriggeredBy is what triggered the resource as of the last apply: a change of
+	// one of them fires the resource's trigger action, also when the config no
+	// longer lists it. An apply that fails keeps what it was to drop.
 	TriggeredBy []string `json:"triggered_by,omitempty"`
 	// TriggerActions is graph.Resource's. One of TriggeredBy that is not in it
 	// was recorded when the type had a single action.
@@ -93,6 +94,10 @@ type Owed struct {
 	Action string `json:"action,omitempty"`
 	// Since is when the source first changed without the action after it.
 	Since time.Time `json:"since"`
+	// Late is set when the source changed after the turn of the resource, so that
+	// the action was to run at the end of that apply. It does so in the next one,
+	// unless the config lists the source by then.
+	Late bool `json:"late,omitempty"`
 }
 
 // State is the full state of one host.

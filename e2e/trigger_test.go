@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -250,6 +251,131 @@ systemd_service "s" {
 			"directory.data:replace git_repo.src:replace git_bare_repo.bare:replace python_venv.env:replace archive.app:replace systemd_service.s:update")
 		writes("new")
 		want(t, "what is there", h.sh("ls "+dir), "app-new\nbare-new\ndata-new\nenv-new\norigin.git\nserve\nsrc-new\n")
+	})
+}
+
+// TestTriggerTheConfigDrops: a service has read the file of a config that no longer
+// says so, in the edit that changes the file, gives its path to a symlink, or gives
+// the file's resource another name. It restarts once, with what the path has then,
+// wherever the config has the service.
+func TestTriggerTheConfigDrops(t *testing.T) {
+	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped")
+		start := "cat " + dir + "/conf >> " + dir + "/reads"
+		svc, service := "systemd_service.s", func(more string) string {
+			return `systemd_service "s" {
+  name      = "tend-dropped"
+  unit_file = <<-EOT
+    [Service]
+    ExecStartPre=/bin/sh -c '` + start + `'
+    ExecStart=/usr/bin/sleep infinity
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+` + more + `}
+`
+		}
+		if h.mac {
+			plist := strings.Replace(jobPlist("dev.tend.e2e.dropped", "-c</string><string>"+start+"; exec /bin/sleep 86061", keepAlive), "/bin/sleep", "/bin/sh", 1)
+			svc, service = "launchd_service.j", func(more string) string { return job("dev.tend.e2e.dropped", plist, more) }
+		}
+		file := func(name, content string) string {
+			return `file "` + name + `" {
+  path    = "` + dir + `/conf"
+  content = "` + content + `\n"
+}
+`
+		}
+		symlink := `symlink "conf" {
+  path   = "` + dir + `/conf"
+  target = "` + dir + `/other"
+}
+`
+		for _, first := range []bool{true, false} {
+			step := func(what, source, listed, plan, read string) {
+				t.Helper()
+				if listed != "" {
+					listed = "  restarted_by = " + listed + "\n"
+				}
+				cfg := source + service(listed)
+				if first {
+					cfg = service(listed) + source
+				}
+				what = fmt.Sprintf("%s, the service first %v", what, first)
+				want(t, "the plan: "+what, summary(h.apply(h.graph(cfg))), strings.ReplaceAll(plan, "S:", svc+":"))
+				// launchd starts a job after it has loaded it.
+				var got string
+				for range 50 {
+					if got = h.sh("cat " + dir + "/reads"); got == read {
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				want(t, "the service read: "+what, got, read)
+				h.sh("rm " + dir + "/reads")
+				h.sh("touch " + dir + "/reads")
+			}
+			h.sh("echo other > " + dir + "/other")
+			if first {
+				step("made", file("conf", "one"), "file.conf", "file.conf:create S:create", "one\n")
+			} else {
+				step("the old name again", file("conf", "one"), "file.conf", "file.conf:update S:trigger", "one\n")
+			}
+			step("dropped and changed", file("conf", "two"), "", "file.conf:update S:trigger", "two\n")
+			step("as it is", file("conf", "two"), "file.conf", "", "")
+			step("another type", symlink, "", "file.conf:delete symlink.conf:create S:trigger", "other\n")
+			step("the first type again", file("conf", "three"), "file.conf", "symlink.conf:delete file.conf:create S:trigger", "three\n")
+			step("another name", file("settings", "four"), "", "file.settings:update S:trigger", "four\n")
+		}
+	})
+}
+
+// TestTriggerTheConfigDropsFails: the apply fails after it changed a file that an
+// exec no longer lists and that comes after it. The next plan has the exec due, and
+// the next apply runs it, after all others.
+func TestTriggerTheConfigDropsFails(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped-fails")
+		cfg := func(content, listed, may string) *graph.Graph {
+			return h.graph(`
+exec "reader" {
+  command = "cat ` + dir + `/conf ` + dir + `/may >> ` + dir + `/read"
+  creates = "` + dir + `/read"
+  undo    = "rm -f ` + dir + `/read"
+` + listed + `
+}
+file "conf" {
+  path    = "` + dir + `/conf"
+  content = "` + content + `\n"
+}
+exec "may" {
+  command    = "` + may + `"
+  creates    = "` + dir + `/may-` + content + `"
+  undo       = "rm -f ` + dir + `/may-` + content + `"
+  depends_on = file.conf
+}`)
+		}
+		h.sh("echo - > " + dir + "/may")
+		may := func(content string) string {
+			return "echo " + content + " > " + dir + "/may && touch " + dir + "/may-" + content
+		}
+		h.apply(cfg("one", "  triggered_by = file.conf", may("one")))
+		want(t, "at first", h.sh("cat "+dir+"/read"), "one\n-\n")
+
+		if _, _, err := h.tryApply(cfg("two", "", "false")); err == nil || !strings.Contains(err.Error(), "exec.may") {
+			t.Fatalf("err = %v", err)
+		}
+		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/read"), "two\none\n-\n")
+
+		p := h.apply(cfg("two", "", may("two")))
+		if got := summary(p); !strings.HasSuffix(got, " exec.reader:trigger") {
+			t.Fatalf("got %s", got)
+		}
+		if c := p.Changes[len(p.Changes)-1]; len(c.Due) != 1 || c.Due["file.conf"].IsZero() {
+			t.Fatalf("due %v", c.Due)
+		}
+		want(t, "at the next apply", h.sh("cat "+dir+"/read"), "one\n-\ntwo\ntwo\n")
 	})
 }
 
