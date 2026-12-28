@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,5 +46,29 @@ func TestSealInRefusesACLs(t *testing.T) {
 	c := &resource.Ctx{Managed: paths(root, "", "etc/conf")}
 	if err := sealIn(c, openTestVenv(t, root), "."); err == nil || !strings.HasPrefix(err.Error(), root+"/etc has an ACL ") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestBuildInGivesBackACL: after a build that fails, the directory has the ACL it
+// had, not one that its user gave it meanwhile, which would let them in for good.
+func TestBuildInGivesBackACL(t *testing.T) {
+	for _, had := range []string{"", "nobody allow list,search"} {
+		dir := t.TempDir()
+		if had != "" {
+			allow(t, dir, had)
+		}
+		before := acls(t, dir)
+		failed := errors.New("ensurepip is not available")
+		a := account{Name: "app", UID: os.Getuid(), GID: os.Getgid()}
+		err := buildIn(&resource.Ctx{}, openTestVenv(t, dir), a, func() error {
+			allow(t, dir, "everyone allow list,add_file,writesecurity,chown,file_inherit")
+			return failed
+		})
+		if !errors.Is(err, failed) || err.Error() != failed.Error() {
+			t.Fatalf("err = %v", err)
+		}
+		if got := acls(t, dir); got != before {
+			t.Errorf("ACL %q, want %q", got, before)
+		}
 	}
 }

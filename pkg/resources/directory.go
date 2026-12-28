@@ -370,7 +370,7 @@ func (e *entry) applyDirMeta(d *os.File, m meta) error {
 	if keep, err := e.keepsACLs(d, uid); err != nil {
 		return err
 	} else if !keep {
-		if err := ownWithoutACLs(d, uid); err != nil {
+		if err := ownWithACL(d, uid, nil); err != nil {
 			return err
 		}
 	}

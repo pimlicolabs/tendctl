@@ -140,11 +140,11 @@ func dropACLs(f *os.File) error {
 	return setACL(f, nil)
 }
 
-// ownWithoutACLs gives the directory f to uid, without an ACL. Both at once: who
-// owned it can set an ACL until it is uid's, and take it back by one that is
+// ownWithACL gives the directory f to uid, with the ACL a, or none. Both at once:
+// who owned it can set an ACL until it is uid's, and take it back by one that is
 // still there after that.
-func ownWithoutACLs(f *os.File, uid int) error {
-	if err := setSecurity(f, uint32(uid), keepMode, nil); err != nil && !unsupported(err) {
+func ownWithACL(f *os.File, uid int, a acl) error {
+	if err := setSecurity(f, uint32(uid), keepMode, a); err != nil && !unsupported(err) {
 		return err
 	}
 	return nil

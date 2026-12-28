@@ -549,6 +549,63 @@ exec python3 "$@"
 	})
 }
 
+// An empty directory that was there keeps its owner, group, mode and ACL when the
+// build in it fails, whatever the environment's user did with it meanwhile.
+func TestPythonVenvFailedBuild(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		h.user("tend-heir")
+		pvPython(h)
+		dir := h.scratch("venv-failed")
+		// Its venv fails once it has written its files and let others in.
+		const late = `#!/bin/sh
+case " $* " in *" venv "*)
+  python3 "$@"
+  for venv; do :; done
+  chmod 777 "$venv"
+  chmod +a 'everyone allow list,add_file,file_inherit' "$venv" 2>/dev/null || setfacl -m u:nobody:rwx,d:u:nobody:rwx "$venv"
+  echo "tend-late fails" >&2
+  exit 1;;
+esac
+exec python3 "$@"
+`
+		h.sh("mkdir " + dir + "/py && printf '%s' " + quote(late) + " > " + dir + "/py/python3 && chmod 755 " + dir + "/py/python3")
+		fails, missing := dir+"/py/python3", "/usr/local/bin/python3.99"
+		const notInstalled = "/usr/local/bin/python3.99 is not installed: install it first, with "
+
+		for i, c := range []struct {
+			user, owner, mode string
+			inherit           bool // an ACL that root refuses, once the directory is root's
+			python, want      string
+		}{
+			{"tend-tester", "root", "750", false, missing, notInstalled},
+			{"tend-tester", "root", "750", false, fails, "tend-late fails"},
+			{"tend-tester", "tend-heir", "700", true, fails, "tend-late fails"},
+			{"root", "tend-heir", "777", false, missing, notInstalled},
+			{"root", "tend-heir", "777", false, fails, "tend-late fails"},
+			{"root", "tend-heir", "775", true, fails, " to what root builds in it: remove it with "},
+		} {
+			venv := fmt.Sprintf("%s/%d", dir, i)
+			h.sh("mkdir -m " + c.mode + " " + venv + " && chown " + c.owner + ":" + h.group(c.owner) + " " + venv)
+			h.allow(venv, c.inherit)
+			look := func() string { return h.sh("stat -c '%U:%G %a' "+venv+" && ls -A "+venv) + h.acl(venv) }
+			before := look()
+			err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = %q
+  python = %q
+}`, venv, c.user, c.python)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%+v: err = %v", c, err)
+			}
+			if after := look(); after != before {
+				t.Errorf("%+v: the directory was\n%sand is\n%s", c, before, after)
+			}
+		}
+	})
+}
+
 // TestPythonVenvMacACL: root does not build where an ACL, which no mode limits on
 // macOS, lets a user swap what root would run. It says how to remove it, and
 // leaves it.
