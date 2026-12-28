@@ -58,7 +58,7 @@ User whose `~/.ssh/authorized_keys` holds the key. The home directory comes from
 
 ### `key`
 
-The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(`"alice.pub"`). The comment is written with the key.
+The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(`"alice.pub"`). The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default.
 
 </Attribute>
 
