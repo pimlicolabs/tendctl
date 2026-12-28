@@ -271,18 +271,24 @@ func TestUvIndexKey(t *testing.T) {
 }
 
 // TestUvIndexOptions: the indexes that uv 0.13.7 looks in when a user's uv.toml and
-// the one for every user are these.
+// the one for every user are these. PyPI, where it looks last without a default, is
+// one of them only when no other comes before it.
 func TestUvIndexOptions(t *testing.T) {
 	for name, tc := range map[string]struct {
 		user, system string
 		want         string // their URLs
 	}{
-		"none":                        {"", "", ""},
+		"none":                        {"", "", "https://pypi.org/simple"},
 		"both files":                  {"[[index]]\nurl = \"a\"\n", "[[index]]\nurl = \"b\"\n", "a b"},
 		"the user's index-url":        {`index-url = "a"`, `index-url = "b"`, "a"},
 		"index-url for every user":    {`extra-index-url = ["a"]`, "index-url = \"b\"\nextra-index-url = [\"c\"]", "a c b"},
-		"find-links":                  {`find-links = ["a"]`, `find-links = ["b"]`, "a b"},
+		"find-links":                  {`find-links = ["a"]`, `find-links = ["b"]`, "https://pypi.org/simple a b"},
+		"extra-index-url":             {`extra-index-url = ["a"]`, "", "a"},
+		"no-index":                    {"no-index = true\nfind-links = [\"a\"]\n[[index]]\nurl = \"b\"\n", "", "a"},
+		"no-index for every user":     {`find-links = ["a"]`, `no-index = true`, "a"},
+		"the user's no-index":         {`no-index = false`, `no-index = true`, "https://pypi.org/simple"},
 		"explicit":                    {"[[index]]\nname = \"a\"\nurl = \"a\"\nexplicit = true\n[[index]]\nurl = \"b\"\n", "", "b"},
+		"only an explicit one":        {"[[index]]\nname = \"a\"\nurl = \"a\"\nexplicit = true\n", "", "https://pypi.org/simple"},
 		"two of one name":             {"[[index]]\nname = \"x\"\nurl = \"a\"\n", "[[index]]\nname = \"x\"\nurl = \"b\"\n", "a"},
 		"two defaults":                {"[[index]]\nurl = \"a\"\ndefault = true\n", "[[index]]\nurl = \"b\"\ndefault = true\n[[index]]\nurl = \"c\"\n", "a c"},
 		"a default before index-url":  {`index-url = "a"`, "[[index]]\nurl = \"b\"\ndefault = true\n", "b"},
@@ -295,7 +301,7 @@ func TestUvIndexOptions(t *testing.T) {
 			}
 		}
 		var got []string
-		for _, x := range user.over(system).used() {
+		for _, x := range user.over(system).withPyPI().used() {
 			got = append(got, x.URL)
 		}
 		if strings.Join(got, " ") != tc.want {
@@ -590,8 +596,12 @@ func TestUvToolKeepsOrigin(t *testing.T) {
 	elsewhere := func(origin string) string {
 		return "pycowsay was installed from " + origin + ", which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first"
 	}
-	const unused = "pycowsay was installed from the index https://pypi.example.org/simple/, which a reinstall by tend would not use: put it in HOME/.config/uv/uv.toml, or uninstall pycowsay first"
+	unused := func(place string) string {
+		return "pycowsay was installed from the " + place + ", where a reinstall by tend would not look first: put it in HOME/.config/uv/uv.toml, before any other, or uninstall pycowsay first"
+	}
+	other := unused("index https://pypi.example.org/simple/")
 	wheel := from(`path = "/srv/cow.whl"`)
+	pypi := from(`specifier = "==0.0.0.2"`) + "[tool.options]\nindex = [{ url = \"https://pypi.org/simple/\", default = true }]\n"
 	for name, tc := range map[string]struct {
 		receipt string
 		list    string // listed when "", else what uv lists without its Python
@@ -611,11 +621,15 @@ func TestUvToolKeepsOrigin(t *testing.T) {
 		"the source it had, with its hash": {receipt: from(`url = "https://example.org/cow.whl"`), was: UvToolSpec{Source: "https://example.org/cow.whl#sha256=4a7a"}},
 		"not the source it had": {receipt: from(`git = "https://github.com/org/cow"`), was: UvToolSpec{Source: "/srv/cow.whl"},
 			want: elsewhere("git+https://github.com/org/cow")},
-		"an index":                {receipt: index, want: unused},
+		"an index":                {receipt: index, want: other},
 		"an index of uv.toml":     {receipt: index, config: "[[index]]\nurl = \"https://bob:s3cret@pypi.example.org/simple\"\n"},
-		"another index in it":     {receipt: index, config: "index-url = \"https://example.org/simple\"\n", want: unused},
-		"an explicit index of it": {receipt: index, config: "[[index]]\nname = \"a\"\nurl = \"https://pypi.example.org/simple\"\nexplicit = true\n", want: unused},
+		"another index in it":     {receipt: index, config: "index-url = \"https://example.org/simple\"\n", want: other},
+		"an explicit index of it": {receipt: index, config: "[[index]]\nname = \"a\"\nurl = \"https://pypi.example.org/simple\"\nexplicit = true\n", want: other},
 		"an index, and a source":  {receipt: index, s: UvToolSpec{Source: "/srv/cow.whl"}},
+		"PyPI, named":             {receipt: pypi},
+		"PyPI, after another of uv.toml": {receipt: pypi, config: "[[index]]\nurl = \"https://pypi.example.org/simple\"\n",
+			want: unused("index https://pypi.org/simple/")},
+		"find-links":              {receipt: from(`extras = []`) + "[tool.options]\nfind-links = [\"file:///srv/wheels\"]\n", want: unused("find-links file:///srv/wheels")},
 		"constraints":             {receipt: "[tool]\nrequirements = [{ name = \"pycowsay\" }]\nconstraints = [{ name = \"six\" }]\noverrides = [{ name = \"attrs\" }]\n", want: "pycowsay was installed with constraints and overrides, which a reinstall by tend would drop: uninstall it first"},
 		"constraints and a wheel": {receipt: wheel + "constraints = [{ name = \"six\" }]\n", want: elsewhere("/srv/cow.whl")},
 	} {
@@ -714,7 +728,7 @@ func TestUvToolMovedIndex(t *testing.T) {
 	}
 	refused := func(what, index string, err error) {
 		t.Helper()
-		if want := "pycowsay was installed from the index https://" + index + ".example.org/simple, which"; err == nil || !strings.HasPrefix(err.Error(), want) {
+		if want := "pycowsay was installed from the index https://" + index + ".example.org/simple, where"; err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Fatalf("%s: err = %v, want %s", what, err, want)
 		}
 	}
@@ -755,6 +769,32 @@ func TestUvToolMovedIndex(t *testing.T) {
 	refused("installed by hand after its removal", "b", update())
 	if left, _ := os.ReadDir(c.DataDir); len(left) > 0 {
 		t.Errorf("left %v", left)
+	}
+}
+
+// TestUvToolLinkedData: what uv keeps for a user can be on another disk, behind a
+// link that leads out of the home. uv follows it, and tend reads the receipt there.
+func TestUvToolLinkedData(t *testing.T) {
+	c, me, home, argsLog, dir := uvToolHost(t)
+	if err := os.MkdirAll(filepath.Join(home, ".local", "share"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	disk := t.TempDir()
+	mustLink(t, disk, filepath.Join(home, ".local", "share", "uv"))
+	mustWrite(t, filepath.Join(dir, "asked"), "[tool]\nrequirements = [{ name = \"pycowsay\" }]\n", 0o644)
+	s := &UvToolSpec{Name: "pycowsay", User: me}
+	_, _, err := UvTool.Create(c, s)
+	if ran, _ := os.ReadFile(argsLog); err != nil || strings.Contains(string(ran), " tool uninstall ") {
+		t.Fatalf("create: %v; ran %s", err, ran)
+	}
+
+	mustWrite(t, filepath.Join(dir, "list"), "pycowsay v0.0.0.2 [CPython 3.13.5]\n- pycowsay\n", 0o644)
+	if err := UvTool.Trigger(c, s, ""); err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	mustWrite(t, filepath.Join(disk, "tools", "pycowsay", uvReceipt), "[tool]\nrequirements = [{ name = \"pycowsay\", path = \"/srv/cow.whl\" }]\n", 0o644)
+	if err := UvTool.Trigger(c, s, ""); err == nil || !strings.HasPrefix(err.Error(), "pycowsay was installed from /srv/cow.whl, which") {
+		t.Fatalf("trigger, installed by hand from a wheel: %v", err)
 	}
 }
 
@@ -851,20 +891,6 @@ python = "3.12"
 	want = []string{"tool install --python 3.12 --reinstall-package pycowsay --with six==1.16.0 pycowsay==0.0.0.1"}
 	if got := ran(); !slices.Equal(got, want) {
 		t.Errorf("update over a person's pin ran %q, want %q", got, want)
-	}
-	// A user's receipt is read inside their home: a link out of it is an
-	// error, and nothing runs.
-	outside := filepath.Join(t.TempDir(), "uv-receipt.toml")
-	mustWrite(t, outside, "[tool]\npython = \"secret\"\n", 0o644)
-	if err := os.Remove(receipt); err != nil {
-		t.Fatal(err)
-	}
-	mustLink(t, outside, receipt)
-	if err := UvTool.Update(c, s, nil, map[string]any{}); err == nil {
-		t.Error("update read a receipt out of the home")
-	}
-	if got := ran(); got != nil {
-		t.Errorf("ran %q", got)
 	}
 	if err := os.Remove(receipt); err != nil {
 		t.Fatal(err)

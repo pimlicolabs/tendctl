@@ -325,7 +325,7 @@ func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok
 	if err != nil {
 		return uvListed{}, false, err
 	}
-	asked, err := readUvReceipt(sc, s.Name)
+	asked, err := readUvReceipt(c, sc, s.Name)
 	if err != nil {
 		return uvListed{}, false, err
 	}
@@ -363,7 +363,7 @@ func keepsUvOrigin(c *resource.Ctx, sc scope, s *UvToolSpec, asked uvAsked) erro
 		}
 		for _, x := range asked.Indexes {
 			if key := uvIndexKey(x.URL, "/"); !slices.Contains(config, key) && !slices.Contains(before, key) {
-				return fmt.Errorf("%s was installed from the %s %s, which a reinstall by tend would not use: put it in %s, or uninstall %s first",
+				return fmt.Errorf("%s was installed from the %s %s, where a reinstall by tend would not look first: put it in %s, before any other, or uninstall %s first",
 					s.Name, x.Kind, withoutLogin(c, x.URL, redactSource), own, s.Name)
 			}
 		}
@@ -443,7 +443,7 @@ func uvConfigIndexes(c *resource.Ctx, sc scope) (indexes []string, own string, e
 			break
 		}
 	}
-	for _, x := range options.used() {
+	for _, x := range options.withPyPI().used() {
 		indexes = append(indexes, x.URL)
 	}
 	return indexes, own, nil
@@ -477,24 +477,38 @@ func readUvConfig(c *resource.Ctx, sc scope, path string) (o uvIndexOptions, exi
 // uvIndexOptions are the options that say where uv finds packages, as a uv.toml
 // and a receipt have them. uv writes those of a uv.toml into the receipt too.
 type uvIndexOptions struct {
-	Index []struct {
-		Name     string `toml:"name"`
-		URL      string `toml:"url"`
-		Default  bool   `toml:"default"`
-		Explicit bool   `toml:"explicit"`
-	} `toml:"index"`
-	IndexURL      string   `toml:"index-url"`
-	ExtraIndexURL []string `toml:"extra-index-url"`
-	FindLinks     []string `toml:"find-links"`
+	Index         []uvIndexOption `toml:"index"`
+	IndexURL      string          `toml:"index-url"`
+	ExtraIndexURL []string        `toml:"extra-index-url"`
+	NoIndex       *bool           `toml:"no-index"`
+	FindLinks     []string        `toml:"find-links"`
+}
+
+type uvIndexOption struct {
+	Name     string `toml:"name"`
+	URL      string `toml:"url"`
+	Default  bool   `toml:"default"`
+	Explicit bool   `toml:"explicit"`
 }
 
 // over is what uv makes of o, a user's options, and those for every user: both
-// lists, and the user's index-url if there is one.
+// lists, and the user's index-url and no-index if they are set.
 func (o uvIndexOptions) over(system uvIndexOptions) uvIndexOptions {
 	o.Index = slices.Concat(o.Index, system.Index)
 	o.IndexURL = cmp.Or(o.IndexURL, system.IndexURL)
 	o.ExtraIndexURL = slices.Concat(o.ExtraIndexURL, system.ExtraIndexURL)
+	o.NoIndex = cmp.Or(o.NoIndex, system.NoIndex)
 	o.FindLinks = slices.Concat(o.FindLinks, system.FindLinks)
+	return o
+}
+
+// withPyPI is o with PyPI, where uv looks when o has no default, if uv looks in no
+// other index of o before: it takes a package that both have from that one.
+func (o uvIndexOptions) withPyPI() uvIndexOptions {
+	other := func(x uvIndexOption) bool { return x.Default || !x.Explicit }
+	if !slices.ContainsFunc(o.Index, other) && len(o.ExtraIndexURL) == 0 {
+		o.IndexURL = cmp.Or(o.IndexURL, "https://pypi.org/simple")
+	}
 	return o
 }
 
@@ -504,8 +518,11 @@ type uvIndex struct{ Kind, URL string }
 
 // used are the places of o where uv looks for a tool. It takes the first index of a
 // name, and the first default, which index-url is too. An explicit one is only for
-// the packages that a project takes from it.
+// the packages that a project takes from it. With no-index it takes none.
 func (o uvIndexOptions) used() []uvIndex {
+	if o.NoIndex != nil && *o.NoIndex {
+		o = uvIndexOptions{FindLinks: o.FindLinks}
+	}
 	var l []uvIndex
 	names, hasDefault := map[string]bool{}, false
 	for _, x := range o.Index {
@@ -566,27 +583,12 @@ type uvAsked struct {
 	Options []string
 }
 
-// readUvReceipt reads uv's receipt of the tool name in sc (parseUvReceipt). A
-// user's is read inside their home, without leaving it. No receipt asks for
+// readUvReceipt reads uv's receipt of the tool name in sc (parseUvReceipt), as sc's
+// owner: a link on the way to it leads where it leads uv. No receipt asks for
 // nothing.
-func readUvReceipt(sc scope, name string) (uvAsked, error) {
+func readUvReceipt(c *resource.Ctx, sc scope, name string) (uvAsked, error) {
 	path := filepath.Join(uvToolEnv(sc, name), uvReceipt)
-	var content []byte
-	var err error
-	if sc.User == "" {
-		content, _, err = readText(path)
-	} else {
-		r, home, herr := openHome(sc.Owner)
-		if herr != nil || !home {
-			return uvAsked{}, herr
-		}
-		defer r.Close()
-		rel, rerr := filepath.Rel(r.Name(), path)
-		if rerr != nil {
-			return uvAsked{}, rerr
-		}
-		content, _, err = readFileIn(r, rel)
-	}
+	content, _, err := sc.readFile(c, path)
 	if err != nil {
 		return uvAsked{}, err
 	}
@@ -872,7 +874,7 @@ func uvSpecInstall(s *UvToolSpec, current uvToolObserved, t uvListed, listed boo
 // now (saveUvIndexes), and checks, when s installs a source and sets version, that
 // the source held that version.
 func uvInstalled(c *resource.Ctx, sc scope, s *UvToolSpec) error {
-	asked, err := readUvReceipt(sc, s.Name)
+	asked, err := readUvReceipt(c, sc, s.Name)
 	if err != nil {
 		return err
 	}
