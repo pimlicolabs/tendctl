@@ -19,7 +19,7 @@ import (
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
 	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed."`
-	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
@@ -485,9 +485,10 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 // unit's state. A running unit whose file changed is restarted, and with
 // links one that is to start at boot gets the links that its files name.
 // When that fails, the file that was there goes back, or none, with the links
-// there were, and the unit runs as cur shows it: a service stays up, and the
-// next apply does not adopt what a failed one left. A socket that starts with the
-// file it had goes down again when what stopped for it does not start beside it.
+// there were and what tend kept of them, and the unit runs as cur shows it: a
+// service stays up, and the next apply does not adopt what a failed one left. A
+// socket that starts with the file it had goes down again when what stopped for
+// it does not start beside it.
 func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, links bool) error {
 	start, err := newSocketStart(c, s)
 	if err != nil {
@@ -506,17 +507,21 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, links b
 		return errors.Join(err, halted, start.again(c, s))
 	}
 	change.file = true
+	putFileBack, err := saveFile(s.unitPath())
+	if err != nil {
+		return err
+	}
+	putRecordBack, err := saveFile(namedLinksPath(c, s))
+	if err != nil {
+		return err
+	}
 	if links && *s.Enabled {
 		if err := beforeNewFile(c, s); err != nil {
 			return err
 		}
 	}
-	putBack, err := saveUnitFile(s.unitPath())
-	if err != nil {
-		return err
-	}
 	if err := writeUnitFile(s); err != nil {
-		return err // nothing changed
+		return errors.Join(err, putRecordBack()) // nothing else changed
 	}
 	if err = daemonReload(c); err == nil {
 		err = convergeUnit(c, s, change, start)
@@ -529,7 +534,8 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, links b
 	}
 	halted := start.halt(c, s)
 	enabled := cur.Enabled != nil && cur.Enabled != false // also with wrong links
-	replaced := replaceUnitFile(c, s, func() error { return errors.Join(change.undo(), putBack()) }, enabled, cur.Running, start)
+	putBack := func() error { return errors.Join(change.undo(), putFileBack(), putRecordBack()) }
+	replaced := replaceUnitFile(c, s, putBack, enabled, cur.Running, start)
 	return errors.Join(err, halted, replaced, start.again(c, s))
 }
 
@@ -549,8 +555,9 @@ type unitChange struct {
 var alsoLines = regexp.MustCompile(`(?m)^[ \t]*Also[ \t]*=(?:.*\\\n)*.*$`)
 
 // sectionLinks returns the links that enabling a unit with this file makes, as
-// linksIn does, or nil when systemctl refuses the file. systemctl makes them,
-// in an empty root: it alone knows the specifiers and names it takes.
+// linksIn does, or why systemctl refuses the file. systemctl makes them, in an
+// empty root: it alone knows the specifiers and names it takes. On the host it
+// would make some of them before it fails, and enable the units of Also=.
 //
 // An alias of the unit's own name does not count, as it starts nothing. systemd 239
 // makes a link for it, for which the file has to be out of the way, where a
@@ -558,31 +565,33 @@ var alsoLines = regexp.MustCompile(`(?m)^[ \t]*Also[ \t]*=(?:.*\\\n)*.*$`)
 //
 // The name of the unit can be from a user's service manager, which the user can
 // replace, while root writes a file by it here.
-func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string, error) {
+func sectionLinks(c *resource.Ctx, unit string, file []byte) (links map[string]string, refused, err error) {
 	if filepath.Base(unit) != unit || strings.HasPrefix(unit, "-") {
-		return nil, fmt.Errorf("%q is not the name of a unit", unit)
+		return nil, nil, fmt.Errorf("%q is not the name of a unit", unit)
 	}
 	root, err := os.MkdirTemp("", "tend-unit-")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer os.RemoveAll(root)
 	dir := filepath.Join(root, "usr/lib/systemd/system")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, unit), alsoLines.ReplaceAll(file, nil), 0o644); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, err := c.Exec("systemctl", "--root="+root, "enable", unit); resource.Interrupted(err) {
-		return nil, err
+	// quiet leaves the links in the root out of the error.
+	if _, err := c.Exec("systemctl", "--root="+root, "--quiet", "enable", unit); resource.Interrupted(err) {
+		return nil, nil, err
 	} else if err != nil {
-		c.Logf("cannot tell the links of an [Install] section of %s: %v", unit, err)
-		return nil, nil
+		refused = fmt.Errorf("systemctl refuses the [Install] section of %s: %w", unit, err)
+		c.Logf("%v", refused) // a plan has the reason nowhere else
+		return nil, refused, nil
 	}
-	links := linksIn(filepath.Join(root, "etc/systemd/system"))
+	links = linksIn(filepath.Join(root, "etc/systemd/system"))
 	delete(links, unit)
-	return links, nil
+	return links, nil, nil
 }
 
 // sectionEnables reports whether enabling the unit makes a link for the [Install]
@@ -592,8 +601,8 @@ func sectionEnables(c *resource.Ctx, unit string, file []byte) (bool, error) {
 	if !bytes.Contains(file, []byte("[Install]")) {
 		return false, nil
 	}
-	links, err := sectionLinks(c, unit, file)
-	return links == nil || len(links) > 0, err
+	links, refused, err := sectionLinks(c, unit, file)
+	return refused != nil || len(links) > 0, err
 }
 
 // linksIn returns the links in a directory of units that enable units: each
@@ -612,12 +621,17 @@ func linksIn(dir string) map[string]string {
 }
 
 // setEnabled enables or disables the unit, and records how to undo what that
-// does to the links. One that is enabled gets the links that its files name, and only
-// then do those go that are left of an earlier section, so that it starts at boot also
-// when tend is killed in between. Without links, the links there are stay.
+// does to the links. When it fails it undoes that itself, as tend would later take the
+// links that it made for some made by hand. One that is enabled gets the links that its
+// files name, and only then do those go that are left of an earlier section, so that it
+// starts at boot also when tend is killed in between. Without links, the links there are
+// stay.
 func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was bool, links *unitLinks) error {
-	before := linksIn(unitDir)
-	var err error
+	dirs, err := linkDirs(s)
+	if err != nil {
+		return err
+	}
+	before := linksIn(dirs[0])
 	switch {
 	case !*s.Enabled:
 		_, err = s.systemctl(c, "disable", s.Name)
@@ -629,12 +643,12 @@ func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was boo
 	if err == nil && links != nil {
 		err = links.removeLeft(c, s)
 	}
-	after := linksIn(unitDir)
-	ch.undo = func() error {
+	after := linksIn(dirs[0])
+	undo := func() error {
 		var errs []error
 		for path, target := range after {
 			if before[path] != target {
-				errs = append(errs, removeUnitLink(c, path))
+				errs = append(errs, removeLink(c, s, path))
 			}
 		}
 		for path, target := range before {
@@ -644,7 +658,11 @@ func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was boo
 		}
 		return errors.Join(errs...)
 	}
-	return err
+	if err != nil {
+		return errors.Join(err, undo())
+	}
+	ch.undo = undo
+	return nil
 }
 
 // removeUnitLink removes a link in unitDir, and its directory when that is
@@ -663,9 +681,9 @@ func removeUnitLink(c *resource.Ctx, path string) error {
 	return nil
 }
 
-// saveUnitFile reads what is at path, a file, a link or nothing, and returns
+// saveFile reads what is at path, a file, a link or nothing, and returns
 // what puts it back once tend wrote another file there.
-func saveUnitFile(path string) (putBack func() error, err error) {
+func saveFile(path string) (putBack func() error, err error) {
 	fi, err := lstat(path)
 	switch {
 	case err != nil:
@@ -734,6 +752,9 @@ func convergeEnabled(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange,
 		}
 	}
 	if enabled != *s.Enabled || links != nil && len(links.problems()) > 0 {
+		if links != nil && links.refused != nil {
+			return links.refused
+		}
 		if !enabled {
 			if can, err := canEnable(c, s); err != nil {
 				return err

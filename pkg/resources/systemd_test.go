@@ -97,7 +97,7 @@ func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
 	const props = "show x.service -p Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
-	const section = "is-enabled x.service, cat x.service, --root=/ enable x.service"
+	const section = "is-enabled x.service, cat x.service, --root=/ --quiet enable x.service"
 	for _, k := range []struct {
 		name      string
 		s         SystemdServiceSpec
@@ -456,9 +456,9 @@ func TestDropInNames(t *testing.T) {
 	}
 }
 
-// TestSaveUnitFile: what was at a unit's path goes back over the file tend
+// TestSaveFile: what was at a unit's path goes back over the file tend
 // wrote there: a file with its mode and tend's mark, a link, or nothing.
-func TestSaveUnitFile(t *testing.T) {
+func TestSaveFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.service")
 	needXattr(t, filepath.Dir(path), "x")
 	overwritten := func(before func()) {
@@ -467,7 +467,7 @@ func TestSaveUnitFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		before()
-		putBack, err := saveUnitFile(path)
+		putBack, err := saveFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}

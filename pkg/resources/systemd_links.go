@@ -32,9 +32,11 @@ type unitLinks struct {
 	// missing are links that the sections name and that are not there, and left those
 	// that only an earlier section named.
 	missing, left []string
-	// also says that the sections name other units to enable than before, and refused
-	// that systemctl refuses them now, and says why when it is to enable the unit.
-	also, refused bool
+	// also says that the sections name other units to enable than before.
+	also bool
+	// refused is why systemctl refuses the sections. The unit cannot be enabled then, and
+	// its links are left alone.
+	refused error
 }
 
 // namedLinks is what tend keeps, in its data directory, of the links that the
@@ -72,15 +74,11 @@ func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) 
 	if l.was != nil && l.was.Files == l.now.Files {
 		*l.now = *l.was
 	} else {
-		named, err := sectionLinks(c, l.unit, text)
-		switch {
-		case err != nil:
+		named, refused, err := sectionLinks(c, l.unit, text)
+		if err != nil {
 			return nil, err
-		case named == nil && l.was != nil:
-			l.now.Links, l.now.Also, l.refused = l.was.Links, l.was.Also, true
-			return l, nil
-		case len(named) == 0:
-			l.now = nil
+		} else if len(named) == 0 {
+			l.now, l.refused = nil, refused
 			return l, nil
 		}
 		l.now.Links = slices.Sorted(maps.Keys(named))
@@ -103,7 +101,7 @@ func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) 
 	if l.was != nil {
 		for _, path := range l.was.Links {
 			full := filepath.Join(dirs[0], path)
-			if _, own := findLink(l.unit, dirs[:1], path); own && !slices.Contains(l.now.Links, path) && !staying(c, full) && !forgottenFile(c, full) {
+			if _, own := findLink(l.unit, dirs[:1], path); own && !slices.Contains(l.now.Links, path) && !namesService(c, s, path) && !staying(c, full) && !forgottenFile(c, full) {
 				l.left = append(l.left, path)
 			}
 		}
@@ -124,7 +122,7 @@ func (l *unitLinks) problems() []string {
 	if l.also {
 		out = append(out, "Also= changed since the unit was enabled")
 	}
-	if l.refused {
+	if l.refused != nil && l.was != nil { // otherwise tend has not seen to its links yet
 		out = append(out, "systemctl refuses the [Install] section")
 	}
 	return out
@@ -133,28 +131,29 @@ func (l *unitLinks) problems() []string {
 // makeMissing makes the links that are missing, and no other: systemctl enable would
 // also enable the units that Also= names, which someone can have disabled since, and take
 // an alias back that another unit has by now. So systemctl does it only when Also=
-// changed, or to say why it refuses the section.
+// changed.
 func (l *unitLinks) makeMissing(c *resource.Ctx, s *SystemdServiceSpec) error {
 	for _, path := range l.missing {
 		if err := makeLink(c, s, path, l.file); err != nil {
 			return err
 		}
 	}
-	if l.also || l.refused {
+	if l.also {
 		dirs, err := linkDirs(s)
 		if err != nil {
 			return err
 		}
 		before := linksIn(dirs[0])
-		_, err = s.systemctl(c, "enable", "--force", l.unit)
+		if _, err := s.systemctl(c, "enable", "--force", l.unit); err != nil {
+			return err
+		}
 		after := linksIn(dirs[0])
 		for path, target := range before {
 			if after[path] != target {
-				err = errors.Join(err, makeLink(c, s, path, target))
+				if err := makeLink(c, s, path, target); err != nil {
+					return err
+				}
 			}
-		}
-		if err != nil {
-			return err
 		}
 	}
 	_, err := s.systemctl(c, "daemon-reload") // enable alone does it by itself
@@ -224,6 +223,14 @@ func linkDirs(s *SystemdServiceSpec) ([]string, error) {
 		return nil, err
 	}
 	return []string{filepath.Join(u.HomeDir, ".config/systemd/user"), "/etc/systemd/user"}, nil
+}
+
+// namesService reports whether the config has a service by the name of this link, an
+// alias, as it can have sshd for ssh on Debian. Without the link there is no unit of that
+// name, so it stays when the section names it no more.
+func namesService(c *resource.Ctx, s *SystemdServiceSpec, path string) bool {
+	other := &SystemdServiceSpec{Name: path, User: s.User}
+	return slices.Contains(fileNames(s.Name), path) || declared(c, "systemd_service", unitImpl{}.ID(other))
 }
 
 // findLink looks for a link in the directories. own says that it is one to the unit:

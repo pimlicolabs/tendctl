@@ -390,9 +390,14 @@ systemd_service "s" {
 			}
 		}
 
+		kept := func() string { return h.sh("ls /var/lib/tend/data 2>/dev/null | grep ^systemd_service- || true") }
+		before := kept()
 		fail("tend-fails")
 		if got := h.sh("ls -A /etc/systemd/system /etc/systemd/system/multi-user.target.wants | grep tend-fails || true; systemctl show -p LoadState --value tend-fails"); got != "not-found\n" {
 			t.Fatalf("left: %s", got)
+		}
+		if got := kept(); got != before {
+			t.Errorf("left in the data directory: %q, before %q", got, before)
 		}
 		if got := summary(h.apply(sleepService(h, "tend-fails", "10001"))); got != "systemd_service.s:create" {
 			t.Fatalf("got %s", got)
@@ -780,6 +785,14 @@ systemd_service "mine" {
 		h.apply(cfg("default.target"))
 		links("default.target.wants/tend-user.service tend-linger\ntimers.target.wants/tend-user.service tend-linger\n")
 
+		// A new alias is another unit's file: the link made before it goes again.
+		h.as("tend-linger", "touch ~/.config/systemd/user/tend-user-file.service")
+		if err := mountApplyErr(h, cfg("sockets.target\\nAlias=tend-user-file.service")); err == nil || !strings.Contains(err.Error(), "tend-user-file.service") {
+			t.Errorf("an alias that is a file: %v", err)
+		}
+		links("default.target.wants/tend-user.service tend-linger\ntimers.target.wants/tend-user.service tend-linger\n")
+		h.apply(cfg("default.target"))
+
 		// Enabled for every user, it needs no link in the home.
 		h.fixture("mkdir -p /etc/systemd/user/default.target.wants && ln -s /home/tend-linger/.config/systemd/user/tend-user.service /etc/systemd/user/default.target.wants/", "rm -f /etc/systemd/user/default.target.wants/tend-user.service; rmdir --ignore-fail-on-non-empty /etc/systemd/user/default.target.wants")
 		h.as("tend-linger", "rm -r ~/.config/systemd/user/default.target.wants")
@@ -1136,19 +1149,23 @@ directory "x" {
 		installStep(h, cfg("10001", "rescue.target"), "symlink.x:forget "+update, dropIn+" "+byHand+" "+managed, "enabled active 10001")
 		h.sh("systemctl add-wants graphical.target tend-install 2>/dev/null")
 		links := dropIn + " " + graphicalLink + " " + byHand + " " + managed
-		if err := mountApplyErr(h, cfg("nonsense", "multi-user.target\\n[Service]\\nType=oneshot")); err == nil {
+		if err := mountApplyErr(h, cfg("nonsense", "multi-user.target graphical.target\\n[Service]\\nType=oneshot")); err == nil {
 			t.Fatal("applied")
 		}
 		if got := installLinks(h) + " " + serviceState(h, "tend-install"); got != links+" enabled active 10001" {
 			t.Errorf("after a failed start: %q", got)
 		}
-		// Enabling it fails, once the old links are gone.
+		// The config goes back too. The link that the failed file named is still one that
+		// someone made.
+		installStep(h, cfg("10001", "rescue.target"), "", links, "enabled active 10001")
+		// systemctl refuses the section.
 		if err := mountApplyErr(h, cfg("10001", "multi-user.target a/b.target")); err == nil {
 			t.Fatal("applied")
 		}
 		if got := installLinks(h) + " " + serviceState(h, "tend-install"); got != links+" enabled active 10001" {
 			t.Errorf("after a failed enable: %q", got)
 		}
+		installStep(h, cfg("10001", "rescue.target"), "", links, "enabled active 10001")
 		h.apply(h.graph(""))
 	})
 }
@@ -1771,6 +1788,18 @@ func TestSystemdServiceInstallLeavesOthers(t *testing.T) {
 
 		h.sh("ln -sfn /etc/systemd/system/tend-other.service " + alias + "; sed -i s/multi-user/graphical/ " + unit + "; systemctl daemon-reload")
 		check("another target", graphicalLink, "tend-other")
+
+		// Nor does a section that systemctl refuses, of which it would do a part. (With an
+		// alias to make, systemd 255 and older end without an error for such a target.)
+		h.sh("sed -i '/^Alias=/d; s,^WantedBy=.*,WantedBy=rescue.target a/b.target,' " + unit + "; systemctl daemon-reload")
+		if err := mountApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "systemctl refuses the [Install] section of tend-install.service") {
+			t.Errorf("a refused section: %v", err)
+		}
+		if got := installLinks(h) + " " + strings.TrimSpace(h.sh("systemctl is-enabled tend-install-also || true")); got != graphicalLink+" disabled" {
+			t.Errorf("after a refused section: %q", got)
+		}
+		h.sh("sed -i 's,^WantedBy=.*,WantedBy=multi-user.target,' " + unit + "; systemctl daemon-reload")
+		check("a section put right", multiUserLink, "tend-other")
 		h.apply(h.graph(""))
 	})
 }
@@ -1788,7 +1817,8 @@ func TestSystemdServiceInstallChangedByHand(t *testing.T) {
 
 // So does a unit whose file is a package's, or is linked from elsewhere, when something
 // changes it of which tend does not know what it does. The config can have an alias of
-// it that enabling it makes, as sshd is one of ssh on Debian.
+// it that enabling it makes, as sshd is one of ssh on Debian. That one stays when the
+// section names it no more, as there would be no service of the name.
 func TestSystemdServiceInstallOfAPackage(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		linkedUnits(h)
@@ -1805,11 +1835,11 @@ func TestSystemdServiceInstallOfAPackage(t *testing.T) {
 				h.sh("rm " + dir + "tend-install.service; systemctl daemon-reload; systemctl link " + k.path + " 2>/dev/null")
 			}
 			h.sh("systemctl daemon-reload; systemctl enable --now tend-install 2>/dev/null")
-			cfg := func(target string) *graph.Graph {
+			cfg := func(edit, done string) *graph.Graph {
 				return h.graph(`
 exec "package" {
-  command      = "sed -i s/^WantedBy=.*/WantedBy=` + target + `/ ` + k.path + `"
-  unless       = "grep -qx WantedBy=` + target + ` ` + k.path + `"
+  command      = "sed -i '` + edit + `' ` + k.path + `"
+  unless       = "` + done + ` ` + k.path + `"
   irreversible = true
 }
 
@@ -1819,13 +1849,21 @@ systemd_service "s" {
 }`)
 			}
 			for _, target := range []string{"multi-user", "graphical"} {
-				h.apply(cfg(target + ".target"))
+				h.apply(cfg("s/^WantedBy=.*/WantedBy="+target+".target/", "grep -qx WantedBy="+target+".target"))
 				if got := installLinks(h); got != target+".target.wants/tend-install.service tend-install-alias.service"+k.linked {
 					t.Errorf("%s, by the name %s: links %q", k.path, k.name, got)
 				}
 			}
+			alias := ""
+			if k.name == "tend-install-alias" {
+				alias = " tend-install-alias.service"
+			}
+			h.apply(cfg("/^Alias=/d", "! grep -q ^Alias="))
+			if got := installLinks(h) + " " + serviceState(h, "tend-install"); got != graphicalLink+alias+k.linked+" enabled active 10001" {
+				t.Errorf("%s, by the name %s, without its alias: %q", k.path, k.name, got)
+			}
 			h.apply(h.graph(""))
-			h.sh("systemctl disable --now tend-install 2>/dev/null; systemctl daemon-reload")
+			h.sh("systemctl disable --now tend-install 2>/dev/null; rm -f /etc/systemd/system/tend-install-alias.service; systemctl daemon-reload")
 		}
 	})
 }
