@@ -289,8 +289,8 @@ type Setting[S any] interface {
 // Deleter is implemented by types whose spec does not say whether Delete deletes
 // what the ID names: a Setting that deletes it when tend made it, as file_line
 // does a line that it added, or a type that leaves it when it was there before,
-// as archive does its directory. Without it, the removal of a Setting does not,
-// and any other does.
+// as archive and git_repo do their directory. Without it, the removal of a Setting
+// does not, and any other does.
 //
 // Deletes reports whether Delete would delete it now, and changes nothing. A
 // removal that deletes is planned as one, also of a Setting, and prevent_destroy

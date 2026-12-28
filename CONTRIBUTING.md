@@ -60,7 +60,7 @@ one of three kinds, which can depend on the spec:
   `Matcher` has no ID on the host until tend marks it (`cron_job`).
 - When the spec does not say whether `Delete` deletes the thing, the type is a `Deleter`,
   which mostly answers from D: `file_line` deletes a line that it added, and `archive`
-  leaves a directory that was there. The plan then says what happens, and
+  and `git_repo` leave a directory that was there. The plan then says what happens, and
   `prevent_destroy` refuses it.
 - `Delete` works from state alone, also for what tend adopted, and can run again after a
   failure: what is gone already is no error.

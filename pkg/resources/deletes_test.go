@@ -135,6 +135,33 @@ func TestArchivesDirectoryStaysOrIsPurged(t *testing.T) {
 	})
 }
 
+// TestCheckoutsDirectoryStaysOrIsPurged: the same for a checkout that was cloned
+// into an empty directory. One that git_repo made goes with it.
+func TestCheckoutsDirectoryStaysOrIsPurged(t *testing.T) {
+	r := newGitRemote(t)
+	for _, tc := range []struct {
+		name, there, removal string
+	}{
+		{"cloned into an empty directory", "apps/site/", "git_repo.r:delete directory.d:update"},
+		{"git_repo's own", "apps/", "git_repo.r:delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAbsentHost(t)
+			h.engine.Registry["git_repo"] = GitRepo
+			mkTree(t, h.dir, tc.there)
+			d := h.directory("d", "apps", `,"purge_unmanaged":true`)
+			repo := h.res("git_repo", "r", fmt.Sprintf(`{"url":%q,"path":"$/apps/site","user":%q}`, "file://"+r.dir, myMeta(t, "").Owner), after("directory.d"))
+			h.apply("directory.d:create git_repo.r:create", d, repo)
+			h.converged(d, repo)
+			if p := h.apply(tc.removal, d); p.HasDrift() {
+				t.Errorf("drift: %+v", p.Drift)
+			}
+			h.converged(d)
+			h.has("apps/")
+		})
+	}
+}
+
 // TestArchiveInAnArchiveLeaves: the archive that has another one in one of its
 // directories puts back an entry that the other one's removal deletes, also when
 // nothing but that tells it: they have the same.
