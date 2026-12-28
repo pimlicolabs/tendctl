@@ -466,7 +466,10 @@ func (gemImpl) Read(c *resource.Ctx, s *GemPackageSpec) (gemObserved, bool, erro
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if gemMissing(err) {
-		c.Unseen = true // the same apply may install Ruby
+		c.Unseen, c.Unmet.Now = true, "ruby is not installed" // the same apply may install it
+		if errors.Is(err, errNoRubyGems) {
+			c.Unmet.Now = errNoRubyGems.Error()
+		}
 		return gemObserved{}, false, nil
 	}
 	if err != nil || !st.has(s.Version) {

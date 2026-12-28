@@ -113,12 +113,13 @@ type Ctx struct {
 	// Unseen is set by a Read that reports the resource absent because it
 	// cannot look, as when the server that has it does not run: an earlier
 	// resource of the same apply can start that. What Create then finds was
-	// there before tend, which adopts it.
+	// there before tend, which adopts it. Unmet.Now says what keeps it from
+	// looking.
 	Unseen bool
 	// Unmet is set by a Read that reports the resource absent when no thing is
-	// missing, as when the check of an exec fails: what tend then says of it. The
-	// engine adds the end of what the check printed, or hides that, so it does
-	// not go through Shown.
+	// missing, as when the check of an exec fails, or with Unseen: what tend then
+	// says of it. The engine adds the end of what the check printed, or hides
+	// that, so it does not go through Shown.
 	Unmet Unmet
 	// Started is set by an Update, or by a Create that finds the resource
 	// there, that began the resource anew after all it depends on: it started
@@ -153,7 +154,8 @@ type Ctx struct {
 // Unmet says in what way a resource is absent, for messages: "exec.x: <text>".
 type Unmet struct {
 	// Now is said of one that was there at the last apply, in place of "was
-	// deleted".
+	// deleted". With Ctx.Unseen it follows "could not be read: ", such as
+	// "crontab is not installed".
 	Now string
 	// Still is said when Create has just made it, in place of "does not exist
 	// after apply".

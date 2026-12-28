@@ -579,6 +579,20 @@ func (h *host) absent(pkgs ...string) {
 	}
 }
 
+// hide takes a program that root has on the PATH away from there, as a fixture,
+// and returns what puts it back.
+func (h *host) hide(program string) (show func()) {
+	h.t.Helper()
+	path := strings.TrimSpace(h.sh("command -v " + program))
+	hidden := path + ".tend-hidden"
+	back := "if [ -L " + hidden + " ] || [ -e " + hidden + " ]; then mv " + hidden + " " + path + "; fi"
+	h.fixture("mv "+path+" "+hidden+" && ! command -v "+program, back)
+	return func() {
+		h.t.Helper()
+		h.sh(back)
+	}
+}
+
 // reboot reboots the droplet and waits until it is back: ssh answers with
 // a new boot ID, cloud-init has finished, and the facts are read again.
 // Containers do not boot: on one, reboot skips the test. The Mac is never
@@ -771,6 +785,22 @@ func (h *host) undecided(g *graph.Graph, addrs ...string) *engine.Plan {
 		h.t.Fatalf("applied a plan that needs decisions: %v", err)
 	}
 	return p
+}
+
+// unread checks that the plan of g says of the resources at addrs that they could
+// not be read, for why, and not that they were deleted, and that it creates them.
+func (h *host) unread(g *graph.Graph, why string, addrs ...string) {
+	h.t.Helper()
+	p := h.plan(g)
+	for _, addr := range addrs {
+		drift := slices.DeleteFunc(slices.Clone(p.Drift), func(d engine.Drift) bool { return d.Address != addr })
+		if len(drift) != 1 || drift[0].Gone || drift[0].Reason != "could not be read: "+why {
+			h.t.Errorf("%s: drift %+v, want that %s", addr, drift, why)
+		}
+		if !strings.Contains(" "+summary(p)+" ", " "+addr+":create ") {
+			h.t.Errorf("%s: planned %s", addr, summary(p))
+		}
+	}
 }
 
 // stays reports whether the plan says that the value of the resource at addr

@@ -99,7 +99,7 @@ func (flatpakRemoteImpl) Read(c *resource.Ctx, s *FlatpakRemoteSpec) (flatpakRem
 	defer in.Close()
 	o, ok, err := in.readRemote(c, s.Name)
 	if resource.CommandMissing(err) {
-		c.Unseen = true
+		c.Unseen, c.Unmet.Now = true, "flatpak is not installed"
 		return flatpakRemoteObserved{}, false, nil
 	}
 	return o, ok, err

@@ -168,6 +168,18 @@ Changed outside tend since the last apply:
 A check that cannot tell, because a service that it asks is down, fails too, and its
 last lines then say so.
 
+Some resources can only be read through a server or a tool, such as a role through
+PostgreSQL. While that is stopped or not installed, the plan does not know whether the
+resource is still there, and says why:
+
+```text
+Changed outside tend since the last apply:
+  ~ postgres_role.app (app): could not be read: no PostgreSQL server answers on the local socket
+```
+
+The plan lists it as one to create, since the same apply may start the server. The apply
+then goes on with what is there.
+
 ## Triggers
 
 A service has to reload or restart when a file that it reads changes, and an

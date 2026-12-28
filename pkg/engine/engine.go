@@ -868,7 +868,10 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 // absent although it was applied.
 func (e *Engine) absentAfter(c *resource.Ctx, it *item) error {
 	text := c.Unmet.Still
-	if !c.Started {
+	switch {
+	case c.Unseen:
+		text = unread(c.Unmet)
+	case !c.Started:
 		text = c.Unmet.Now // it was there, so nothing made it
 	}
 	if text == "" {

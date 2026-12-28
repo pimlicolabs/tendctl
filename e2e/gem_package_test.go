@@ -1226,6 +1226,9 @@ gem_package "gist" {
 		if got := h.sh("stat -c %U /home/tend-dev/.local/bin/gist") + h.as("tend-dev", "~/.local/bin/gist --version"); got != "tend-dev\ngist v5.1.0\n" {
 			t.Fatalf("got %q", got)
 		}
+		show := h.hide("ruby")
+		h.unread(g, "ruby is not installed", "gem_package.gist")
+		show()
 		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "gem_package.gist:delete") {
 			t.Fatalf("got %s", got)
 		}
