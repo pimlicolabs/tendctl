@@ -550,7 +550,8 @@ exec python3 "$@"
 }
 
 // pvFails makes a Python in the directory dir and returns its path. Its venv fails
-// once it has written its files and let others in.
+// once it has written its files and let others in. A user other than root goes on
+// writing there, until they no longer can.
 func pvFails(h *host, dir string) string {
 	h.t.Helper()
 	const late = `#!/bin/sh
@@ -559,6 +560,10 @@ case " $* " in *" venv "*)
   for venv; do :; done
   chmod 777 "$venv"
   chmod +a 'everyone allow list,add_file,file_inherit' "$venv" 2>/dev/null || setfacl -m u:nobody:rwx,d:u:nobody:rwx "$venv"
+  if [ "$(id -u)" != 0 ]; then
+    { i=0; while [ $i -lt 100000 ] && echo > "$venv/late$i"; do i=$((i+1)); done; } >/dev/null 2>&1 &
+    sleep 0.2
+  fi
   echo "tend-late fails" >&2
   exit 1;;
 esac
@@ -570,7 +575,8 @@ exec python3 "$@"
 }
 
 // An empty directory that was there keeps its owner, group, mode and ACL when the
-// build in it fails, whatever the environment's user did with it meanwhile.
+// build in it fails, whatever the environment's user did with it meanwhile, and
+// nothing that they still write while tend empties it stays there.
 func TestPythonVenvFailedBuild(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.user("tend-tester")
