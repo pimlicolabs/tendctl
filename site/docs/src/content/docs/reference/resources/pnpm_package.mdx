@@ -22,7 +22,8 @@ Works on Linux and macOS.
 
 ```hcl
 npm_package "pnpm" {
-  name = "pnpm"
+  name          = "pnpm"
+  build_scripts = true
 }
 
 pnpm_package "biome" {

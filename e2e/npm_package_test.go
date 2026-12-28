@@ -1127,3 +1127,334 @@ npm_package "p" {
 		}
 	})
 }
+
+// Node.js 24's release for Linux on x86-64, which brings npm 11.21.3. npm 12 needs
+// a newer Node.js than most distributions have.
+const (
+	nodeRelease       = "node-v24.24.0-linux-x64"
+	nodeReleaseSHA256 = "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
+)
+
+// nodeInLocal puts Node.js 24 and its npm 11 in /usr/local, as a fixture, where
+// npm_package finds npm and upgrades it in place. On the Mac it is Homebrew's.
+func nodeInLocal(h *host) {
+	h.t.Helper()
+	if h.mac {
+		npmTool(h)
+		return
+	}
+	if h.family == "debian" {
+		h.install("ca-certificates", "curl")
+	}
+	const tgz = "/var/tmp/tend-node.tgz"
+	h.fixture("curl -fsSL -o "+tgz+" https://nodejs.org/dist/v24.24.0/"+nodeRelease+".tar.gz"+
+		" && echo '"+nodeReleaseSHA256+"  "+tgz+"' | sha256sum -c --quiet"+
+		" && tar -xzf "+tgz+" -C /usr/local --no-same-owner --strip-components=1 "+nodeRelease+"/bin/node "+nodeRelease+"/bin/npm "+nodeRelease+"/lib/node_modules/npm"+
+		" && rm "+tgz,
+		"rm -rf "+tgz+" /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx /usr/local/lib/node_modules/npm")
+}
+
+// npm12 is the npm_package that upgrades nodeInLocal's npm.
+const npm12 = `
+npm_package "npm" {
+  name    = "npm"
+  version = "12.2.3"
+}`
+
+// npmScripts packs tend-npm-post 1.0.0 and 2.0.0, whose postinstall script makes
+// the file ran in the package, and tend-npm-esbuild 1.0.0, which depends on
+// esbuild, whose script puts its program in place of bin/esbuild.
+func npmScripts(h *host) {
+	h.t.Helper()
+	const post = `,"scripts":{"postinstall":"echo ran > ran"}`
+	npmTarballs(h)
+	h.sh(npmPack("tend-npm-post", "1.0.0", `{"tend-npm-post":"bin/cmd.js"}`, "1.0.0", post) +
+		" && " + npmPack("tend-npm-post", "2.0.0", `{"tend-npm-post":"bin/cmd.js"}`, "2.0.0", post) +
+		" && " + npmPack("tend-npm-esbuild", "1.0.0", `{"tend-npm-esbuild":"bin/cmd.js"}`, "1.0.0", `,"dependencies":{"esbuild":"0.24.0"}`))
+}
+
+// npmRefuses applies g, and fails the test unless npm 12 refuses the install
+// scripts of pkg, a name and version.
+func npmRefuses(h *host, g *graph.Graph, pkg string) {
+	h.t.Helper()
+	err := npmApplyErr(h, g)
+	if err == nil || !strings.Contains(err.Error(), " "+pkg+" (") || !strings.Contains(err.Error(), "set build_scripts = true to run those of the package and its dependencies") {
+		h.t.Fatalf("err = %v, want one about %s", err, pkg)
+	}
+}
+
+// npm runs install scripts up to 11, with and without build_scripts. From 12 on it
+// leaves them out unless they are allowed, and succeeds: tend fails then, also when
+// the same apply has upgraded npm, and leaves what was there.
+func TestNpmPackageBuildScripts(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		nodeInLocal(h)
+		npmScripts(h)
+		for _, s := range bothScopes(h) {
+			nm := s.prefix + "/lib/node_modules"
+			dir := nm + "/tend-npm-post"
+			cfg := func(name, version, more string) string {
+				return `
+npm_package "p" {
+  name    = "` + name + `"
+  version = "` + version + `"
+  source  = "` + npmFiles + `/` + name + `-` + version + `.tgz"
+  ` + more + s.attr() + `
+}`
+			}
+			installed := func(what, version string) {
+				t.Helper()
+				if got := s.run(s.bin + "/tend-npm-post; cat " + dir + "/ran"); got != version+"\nran\n" || npmVersion(s, dir) != version {
+					t.Fatalf("%s: %q", what, got)
+				}
+			}
+
+			h.apply(h.graph(cfg("tend-npm-post", "1.0.0", "")))
+			installed("npm 11", "1.0.0")
+			if h.mac {
+				h.apply(h.graph(cfg("tend-npm-post", "2.0.0", "build_scripts = true")))
+				installed("npm 11 with build_scripts", "2.0.0")
+				h.apply(h.graph(""))
+				continue
+			}
+
+			// npm 12, which this apply brings.
+			npmRefuses(h, h.graph(npm12+cfg("tend-npm-post", "2.0.0", "depends_on = [npm_package.npm]")), "tend-npm-post@2.0.0")
+			if v := strings.TrimSpace(s.run("/usr/local/bin/npm --version")); v != "12.2.3" {
+				t.Fatalf("npm is %s", v)
+			}
+			installed("refused", "1.0.0")
+			if got := summary(h.apply(h.graph(npm12 + cfg("tend-npm-post", "2.0.0", "build_scripts = true")))); got != "npm_package.p:update" {
+				t.Fatalf("got %s", got)
+			}
+			installed("npm 12 with build_scripts", "2.0.0")
+			h.apply(h.graph(npm12))
+
+			// The script of a dependency. The refused create leaves nothing.
+			refused := h.graph(npm12 + cfg("tend-npm-esbuild", "1.0.0", ""))
+			npmRefuses(h, refused, "esbuild@0.24.0")
+			if npmPresent(h, nm+"/tend-npm-esbuild") || npmPresent(h, s.bin+"/tend-npm-esbuild") {
+				t.Fatal(s.run("ls -l " + s.bin + " " + nm))
+			}
+			if got := summary(h.plan(refused)); got != "npm_package.p:create" {
+				t.Fatalf("next plan: %s", got)
+			}
+			h.apply(h.graph(npm12 + cfg("tend-npm-esbuild", "1.0.0", "build_scripts = true")))
+			if got := s.run(nm + "/tend-npm-esbuild/node_modules/esbuild/bin/esbuild --version; head -c 4 " + nm + "/tend-npm-esbuild/node_modules/esbuild/bin/esbuild | od -An -c | tr -d ' \\n'"); got != "0.24.0\n177ELF" {
+				t.Fatalf("esbuild: %q", got)
+			}
+			h.apply(h.graph(npm12))
+
+			// Back to npm 11 for the next scope.
+			h.apply(h.graph(removed("npm_package.npm", "forget")))
+			h.sh("cd / && export HOME=/root && npm install --global --prefix /usr/local npm@11.21.3 >/dev/null 2>&1")
+		}
+	})
+}
+
+// With npm 12: a user without a ~/.local, a tarball with commands in a directory,
+// which npm links when it builds the package again, a package of a source that
+// has another version, which a trigger builds again: there npm looks at the
+// scripts of every package in node_modules; a binding.gyp, which npm sees only
+// once it has unpacked the tarball; and a bundled package, whose script npm leaves
+// out and does not tell, also when it builds the package that bundles it again.
+func TestNpmPackageNpm12(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		nodeInLocal(h)
+		npmScripts(h)
+		h.apply(h.graph(npm12))
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		if h.exists(s.prefix) {
+			t.Fatalf("%s is there before the test", s.prefix)
+		}
+		nm := s.prefix + "/lib/node_modules"
+
+		// kept is version 1.0.0 of name, whose version is ignored, beside a package
+		// whose scripts build_scripts has allowed.
+		kept := func(name, more, build string) *graph.Graph {
+			return h.graph(npm12 + `
+npm_package "beside" {
+  name          = "tend-npm-esbuild"
+  source        = "` + npmFiles + `/tend-npm-esbuild-1.0.0.tgz"
+  build_scripts = true` + s.attr() + `
+}
+file "build" {
+  path    = "` + npmFiles + `/build-id"
+  content = "` + build + `"
+}
+npm_package "p" {
+  name         = "` + name + `"
+  version      = "1.0.0"
+  source       = "` + npmFiles + `/` + name + `-1.0.0.tgz"
+  triggered_by = [file.build]
+  ` + more + `
+  lifecycle {
+    ignore_changes = ["version"]
+  }` + s.attr() + `
+}`)
+		}
+		const trigger = "file.build:update npm_package.p:trigger"
+		byHand := func(name string) {
+			t.Helper()
+			s.run(npmBy(s, "install --dangerously-allow-all-scripts "+npmFiles+"/"+name+"-2.0.0.tgz"))
+		}
+
+		// tend-npm-test has no script, and those of the other one are not its.
+		h.apply(kept("tend-npm-test", "", "1"))
+		byHand("tend-npm-test")
+		if got := summary(h.apply(kept("tend-npm-test", "", "2"))); got != trigger {
+			t.Fatalf("got %s", got)
+		}
+		if got := s.run(s.bin + "/tnt"); got != "2.0.0\n" {
+			t.Fatalf("tnt: %q", got)
+		}
+
+		// tend-npm-post has one.
+		post := nm + "/tend-npm-post"
+		h.apply(kept("tend-npm-post", "build_scripts = true", "2"))
+		byHand("tend-npm-post")
+		s.run("rm " + post + "/ran")
+		npmRefuses(h, kept("tend-npm-post", "", "3"), "tend-npm-post@2.0.0")
+		h.apply(kept("tend-npm-post", "build_scripts = true", "3"))
+		if got := s.run(s.bin + "/tend-npm-post; cat " + post + "/ran"); got != "2.0.0\nran\n" {
+			t.Fatalf("built again: %q", got)
+		}
+
+		// Removed, beside packages whose scripts are not allowed any more.
+		if got := summary(h.apply(h.graph(npm12))); strings.Contains(got, "create") {
+			t.Fatalf("got %s", got)
+		}
+		if npmPresent(h, post) || npmPresent(h, s.bin+"/tend-npm-post") || npmPresent(h, nm+"/tend-npm-esbuild") {
+			t.Fatal(s.run("ls -l " + s.bin + " " + nm))
+		}
+
+		// tend-npm-gyp has a binding.gyp from 2.0.0 on, which makes npm build it, and
+		// no script in its package.json. tend-npm-native depends on it.
+		// tend-npm-bundle has tend-npm-post in its tarball. What npm did not build is
+		// not left there, also not by an update.
+		native := func(name, version, more string) *graph.Graph {
+			return h.graph(npm12 + `
+npm_package "p" {
+  name    = "` + name + `"
+  version = "` + version + `"
+  source  = "` + npmFiles + `/` + name + `-` + version + `.tgz"
+  ` + more + s.attr() + `
+}`)
+		}
+		const bundle = npmFiles + "/src/tend-npm-bundle-1.0.0/package/node_modules"
+		const bundles = `,"dependencies":{"tend-npm-post":"1.0.0"},"bundleDependencies":["tend-npm-post"]`
+		h.sh("mkdir -p " + bundle + " && cp -R " + npmFiles + "/src/tend-npm-post-1.0.0/package " + bundle + "/tend-npm-post" +
+			" && " + npmPack("tend-npm-bundle", "1.0.0", `{"tend-npm-bundle":"bin/cmd.js"}`, "1.0.0", bundles))
+		h.sh(npmPack("tend-npm-gyp", "1.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "1.0.0", "") +
+			" && mkdir -p " + npmFiles + "/src/tend-npm-gyp-2.0.0/package && echo '{\"targets\":[]}' > " + npmFiles + "/src/tend-npm-gyp-2.0.0/package/binding.gyp" +
+			" && " + npmPack("tend-npm-gyp", "2.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "2.0.0", "") +
+			" && " + npmPack("tend-npm-native", "1.0.0", `{"tend-npm-native":"bin/cmd.js"}`, "1.0.0", `,"dependencies":{"tend-npm-gyp":"file:`+npmFiles+`/tend-npm-gyp-2.0.0.tgz"}`))
+		h.apply(native("tend-npm-gyp", "1.0.0", ""))
+		for _, p := range [][3]string{
+			{"tend-npm-gyp", "2.0.0", "tend-npm-gyp@2.0.0"},
+			{"tend-npm-native", "1.0.0", "tend-npm-gyp@2.0.0"},
+			{"tend-npm-bundle", "1.0.0", "tend-npm-post@1.0.0"},
+		} {
+			name, version := p[0], p[1]
+			refused := native(name, version, "")
+			npmRefuses(h, refused, p[2])
+			if npmPresent(h, nm+"/"+name) || npmPresent(h, s.bin+"/"+name) {
+				t.Fatal(s.run("ls -l " + s.bin + " " + nm))
+			}
+			if got := summary(h.plan(refused)); got != "npm_package.p:create" {
+				t.Fatalf("%s, next plan: %s", name, got)
+			}
+			h.apply(h.graph(npm12))
+		}
+		h.apply(native("tend-npm-bundle", "1.0.0", "build_scripts = true"))
+		if got := s.run("cat " + nm + "/tend-npm-bundle/node_modules/tend-npm-post/ran"); got != "ran\n" {
+			t.Fatalf("bundled: %q", got)
+		}
+		h.apply(h.graph(npm12))
+
+		// A trigger builds again what the package itself bundles, and not what a
+		// dependency of it does: tend-npm-outer depends on tend-npm-bundle.
+		more := `,"dependencies":{"tend-npm-bundle":"file:` + npmFiles + `/tend-npm-bundle-1.0.0.tgz"}`
+		h.sh(npmPack("tend-npm-outer", "1.0.0", `{"tend-npm-outer":"bin/cmd.js"}`, "1.0.0", more) +
+			" && " + npmPack("tend-npm-outer", "2.0.0", `{"tend-npm-outer":"bin/cmd.js"}`, "2.0.0", more) +
+			" && cp -R " + npmFiles + "/src/tend-npm-bundle-1.0.0 " + npmFiles + "/src/tend-npm-bundle-2.0.0" +
+			" && " + npmPack("tend-npm-bundle", "2.0.0", `{"tend-npm-bundle":"bin/cmd.js"}`, "2.0.0", bundles))
+		ran := nm + "/tend-npm-outer/node_modules/tend-npm-bundle/node_modules/tend-npm-post/ran"
+		h.apply(kept("tend-npm-outer", "build_scripts = true", "1"))
+		byHand("tend-npm-outer")
+		s.run("rm " + ran)
+		if got := summary(h.apply(kept("tend-npm-outer", "", "2"))); got != trigger {
+			t.Fatalf("got %s", got)
+		}
+		if npmPresent(h, ran) {
+			t.Fatal("npm rebuild ran the script of what a dependency bundles")
+		}
+		h.apply(kept("tend-npm-bundle", "build_scripts = true", "2"))
+		byHand("tend-npm-bundle")
+		npmRefuses(h, kept("tend-npm-bundle", "", "3"), "tend-npm-post@1.0.0")
+	})
+}
+
+// A source that is a git repository or a tarball's URL, which npm 12 fetches only
+// when told. A git dependency of the package needs .npmrc then.
+func TestNpmPackageSourceURL(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		nodeInLocal(h)
+		h.installGit()
+		s := mainScope(h)
+		upgraded := ""
+		if !h.mac {
+			upgraded = npm12
+			h.apply(h.graph(npm12))
+		}
+		nm := s.prefix + "/lib/node_modules"
+		cfg := func(name, version, source string) *graph.Graph {
+			return h.graph(upgraded + `
+npm_package "p" {
+  name    = "` + name + `"
+  version = "` + version + `"
+  source  = "` + source + `"` + s.attr() + `
+}`)
+		}
+		for _, source := range []string{
+			"git+https://github.com/jonschlinkert/is-number.git#7.0.0",
+			"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+		} {
+			if got := summary(h.apply(cfg("is-number", "7.0.0", source))); got != "npm_package.p:create" {
+				t.Fatalf("%s: got %s", source, got)
+			}
+			if v := npmVersion(s, nm+"/is-number"); v != "7.0.0" {
+				t.Fatalf("%s: version %s", source, v)
+			}
+			h.apply(h.graph(upgraded))
+		}
+
+		// tend-npm-needs depends on the repository of tend-npm-git.
+		const repos = npmFiles + "/repos"
+		repo := func(name, more string) string {
+			dir := repos + "/" + name
+			return " && mkdir " + dir + " && printf '%s' " + quote(`{"name":"`+name+`","version":"1.0.0"`+more+`}`) + " > " + dir + "/package.json" +
+				" && git -C " + dir + " init -q && git -C " + dir + " add package.json" +
+				" && git -C " + dir + " -c user.name=tend -c user.email=tend@example.com commit -q -m one && git -C " + dir + " tag v1"
+		}
+		h.fixture("mkdir -p "+repos+" && chown "+strings.Fields(s.owner)[0]+" "+repos, "rm -rf "+npmFiles)
+		s.run("true" + repo("tend-npm-git", "") + repo("tend-npm-needs", `,"dependencies":{"tend-npm-git":"git+file://`+repos+`/tend-npm-git#v1"}`))
+		h.apply(cfg("tend-npm-git", "1.0.0", "git+file://"+repos+"/tend-npm-git#v1"))
+		needs := cfg("tend-npm-needs", "1.0.0", "git+file://"+repos+"/tend-npm-needs#v1")
+		if !h.mac {
+			h.apply(h.graph(upgraded))
+			if err := npmApplyErr(h, needs); err == nil || !strings.Contains(err.Error(), "EALLOWGIT") || !strings.Contains(err.Error(), "tend-npm-git@git+file://") {
+				t.Fatalf("err = %v", err)
+			}
+			if npmPresent(h, nm+"/tend-npm-needs") {
+				t.Fatal("tend-npm-needs is left")
+			}
+			s.fixture("echo allow-git=all > ~/.npmrc", "rm -f ~/.npmrc")
+		}
+		h.apply(needs)
+		if v := npmVersion(s, nm+"/tend-npm-needs/node_modules/tend-npm-git"); v != "1.0.0" {
+			t.Fatalf("the dependency: version %s", v)
+		}
+	})
+}
