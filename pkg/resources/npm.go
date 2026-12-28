@@ -212,11 +212,17 @@ const keptPrefix = ".tend-kept-"
 func setAside(b *os.Root, bin, name string) error {
 	aside := keptPrefix + name
 	if _, err := b.Lstat(aside); err == nil {
-		return fmt.Errorf("%s was at %s before an interrupted run, and another program is there now: move one of them elsewhere first", filepath.Join(bin, aside), filepath.Join(bin, name))
+		return keptTwice(bin, name)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return b.Rename(name, aside)
+}
+
+// keptTwice is the error for a program name in bin that has to wait aside
+// where one that a killed run left still waits.
+func keptTwice(bin, name string) error {
+	return fmt.Errorf("%s was at %s before an interrupted run, and another program is there now: move one of them elsewhere first", filepath.Join(bin, keptPrefix+name), filepath.Join(bin, name))
 }
 
 // putBackKept gives the programs that wait aside in b (keptPrefix) their
