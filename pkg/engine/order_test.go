@@ -479,16 +479,17 @@ func (goneFile) OwnedFiles(c *resource.Ctx, s *lineSpec) ([]string, error) {
 // is the turn of the resource that keeps that off the host. Until then it stays,
 // as what that resource depends on can fail.
 func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
-	gone := func(deps ...string) graph.Resource {
-		r, err := graph.New("gone", "f", lineSpec{Key: "/f", Absent: true})
+	goneAt := func(name, path string, deps ...string) graph.Resource {
+		r, err := graph.New("gone", name, lineSpec{Key: path, Absent: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		r.DependsOn = deps
 		return r
 	}
-	listed, listsUser := typed(t, "kv.svc", "svc"), typed(t, "kv.svc", "svc")
-	listed.TriggeredBy, listsUser.TriggeredBy = []string{"part.p"}, []string{"kv.user"}
+	gone := func(deps ...string) graph.Resource { return goneAt("f", "/f", deps...) }
+	listed, listsUser, listsPart := typed(t, "kv.svc", "svc"), typed(t, "kv.svc", "svc"), typed(t, "kv.svc", "svc")
+	listed.TriggeredBy, listsUser.TriggeredBy, listsPart.TriggeredBy = []string{"part.p"}, []string{"kv.user"}, []string{"part.q"}
 	first, svc, part := typed(t, "kv.first", "first"), typed(t, "kv.svc", "svc"), typed(t, "part.p", "/f")
 	for _, tc := range []struct {
 		name                  string
@@ -542,6 +543,12 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 			"what it depends on leaves, and what the file waits for lists that",
 			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user"), listsUser}, []graph.Resource{svc, gone("kv.svc")},
 			"part.p:delete kv.user:delete gone.f:create kv.svc:trigger", "delete /f, delete user, create /f", "svc",
+		},
+		{
+			// The other file takes the other part along at its turn.
+			"it depends on a part of another file, which goes sooner",
+			[]graph.Resource{typed(t, "part.q", "/q"), typed(t, "part.p", "/f", "part.q"), listsPart}, []graph.Resource{svc, goneAt("q", "/q"), typed(t, "kv.first", "first", "gone.q"), gone("kv.first")},
+			"gone.q:create kv.first:create part.p:delete part.q:delete gone.f:create", "create /q, create first, delete /f, delete /q, create /f", "",
 		},
 		{
 			"replaced, and what it depends on leaves",

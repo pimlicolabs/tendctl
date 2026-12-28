@@ -1008,18 +1008,18 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 			return max(repaired(rec), slices.Index(items, clearedBy[rec])+1)
 		}
-		// clearing gives the place of the item that rec has to wait for as a part of a
-		// file (clearedBy), or as what is removed after one, or -1.
-		places := map[*state.Record]int{}
-		var clearing func(rec *state.Record) int
-		clearing = func(rec *state.Record) int {
-			if _, ok := places[rec]; !ok {
-				places[rec] = slices.Index(items, clearedBy[rec]) // a cycle ends here
+		// untilFile gives the place of the last absent file whose turn rec waits for,
+		// as a part of it (clearedBy) or as what is removed after one, or -1.
+		until := map[*state.Record]int{}
+		var untilFile func(rec *state.Record) int
+		untilFile = func(rec *state.Record) int {
+			if _, ok := until[rec]; !ok {
+				until[rec] = slices.Index(items, clearedBy[rec]) // a cycle ends here
 				for _, other := range before()[rec] {
-					places[rec] = max(places[rec], clearing(other))
+					until[rec] = max(until[rec], untilFile(other))
 				}
 			}
-			return places[rec]
+			return until[rec]
 		}
 		for _, rec := range allRecords(st) {
 			if taken[rec] {
@@ -1059,13 +1059,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 					rm.at = 0
 				}
 				if len(triggers) > 0 {
-					rm.by = min(rm.by, max(triggers[0], clearing(rec)))
+					rm.by = min(rm.by, max(triggers[0], untilFile(rec)))
 				}
 			} else {
 				rm.triggers = triggers
 			}
-			if i := slices.Index(items, clearedBy[rec]); i >= 0 && (orphan[rec] || rm.ready <= last) {
-				rm.by = i
+			if clearedBy[rec] != nil && (orphan[rec] || rm.ready <= last) {
+				rm.by = untilFile(rec)
 			}
 			leave[rec] = rm
 		}
@@ -1190,7 +1190,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	remove := func(step int) {
 		for _, rec := range steps[step] {
-			if deletes(rec) {
+			// An absent file that had its turn took its parts along.
+			if it := clearedBy[rec]; (it == nil || it.at >= step) && deletes(rec) {
 				changed.add(changing{rec.Address, step, madeAt(rec, step)})
 			}
 		}
