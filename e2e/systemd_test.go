@@ -1941,6 +1941,78 @@ systemd_service "s" {
 	})
 }
 
+// That unit can come only after tend has seen to the links: by a resource that comes after
+// the service with the alias in the same apply, or with a later version of a package.
+func TestSystemdServiceInstallAliasReplacedLater(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const both = multiUserLink + " tend-install-alias.service"
+		const own = `
+file "own" {
+  path    = "/usr/lib/systemd/system/tend-install-alias.service"
+  content = "[Service]\nExecStart=/usr/bin/sleep 10002\n[Install]\nWantedBy=multi-user.target\n"
+}
+`
+		h.fixture("true", "systemctl stop tend-install-alias 2>/dev/null; find /etc/systemd/system -lname '*tend-install*' -delete; systemctl daemon-reload")
+		cfg := func(alias, extra string) *graph.Graph {
+			return h.graph(`
+systemd_service "x" {
+  name      = "tend-install"
+  unit_file = "[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\nWantedBy=multi-user.target` + alias + `\n"
+}
+` + extra)
+		}
+		service := func(depends string) string {
+			return `
+systemd_service "y" {
+  name       = "tend-install-alias"
+  depends_on = [` + depends + `]
+}`
+		}
+		const alias = "\\nAlias=tend-install-alias.service"
+		// check looks at the links, and at which unit has the name and what it sleeps for.
+		check := func(what, links, unit string) {
+			t.Helper()
+			if got := installLinks(h); got != links {
+				t.Errorf("%s: links %q, want %q", what, got, links)
+			}
+			if got := strings.TrimSpace(h.sh("systemctl show -p Id --value tend-install-alias")) + " " + sleeping(h, "tend-install-alias"); got != unit {
+				t.Errorf("%s: the unit of the name is %q, want %q", what, got, unit)
+			}
+		}
+		const aliased, replaced = "tend-install.service 10001", "multi-user.target.wants/tend-install-alias.service " + multiUserLink
+
+		h.apply(cfg(alias, ""))
+		check("the alias", both, aliased)
+		h.apply(cfg("", own+service("file.own")))
+		check("a unit of the name in the same apply", replaced, "tend-install-alias.service 10002")
+		h.sh("systemctl disable --now tend-install-alias 2>/dev/null")
+		h.apply(h.graph(""))
+
+		h.apply(cfg(alias, service("systemd_service.x")))
+		h.apply(cfg("", service("systemd_service.x")))
+		check("no unit of the name", both, aliased)
+		split := cfg("", own+service("systemd_service.x"))
+		if err := mountApplyErr(h, split); err != nil {
+			t.Fatal(err)
+		}
+		if got := summary(h.apply(split)); got != "systemd_service.x:update systemd_service.y:update" {
+			t.Errorf("the plan after a unit of the name came: %s", got)
+		}
+		check("a unit of the name later", replaced, "tend-install-alias.service 10002")
+		h.sh("systemctl disable --now tend-install-alias 2>/dev/null")
+		h.apply(h.graph(""))
+
+		// Nothing needs the alias when the service of the name leaves the config.
+		h.apply(cfg(alias, service("systemd_service.x")))
+		h.apply(cfg("", service("systemd_service.x")))
+		h.apply(cfg("", ""))
+		if got := installLinks(h); got != multiUserLink {
+			t.Errorf("no service of the name: links %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // A service moved to the target the host boots to starts at boot.
 func TestSystemdServiceInstallChangedBoot(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {

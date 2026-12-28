@@ -48,6 +48,9 @@ type namedLinks struct {
 	// units. One that enabling the unit does not make is not among them, so that it is
 	// not missed at every plan.
 	Links []string `json:"links"`
+	// Aliases are those that only an earlier section named, and that stay as long as the
+	// config needs them (namesService).
+	Aliases []string `json:"aliases,omitempty"`
 	// Also holds the Also= lines.
 	Also string `json:"also,omitempty"`
 }
@@ -62,7 +65,12 @@ func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) 
 	} else if err != nil {
 		return l, nil // it has no file
 	}
-	if l.was, err = readNamedLinks(c, s); err != nil {
+	l.was, err = readNamedLinks(c, s)
+	if err == nil && l.was == nil && l.unit != s.Name {
+		// The config can have the unit by its own name too, and know its links by that.
+		l.was, err = readNamedLinks(c, &SystemdServiceSpec{Name: l.unit, User: s.User})
+	}
+	if err != nil {
 		return nil, err
 	}
 	dirs, err := linkDirs(s)
@@ -72,7 +80,7 @@ func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) 
 
 	l.now = &namedLinks{Files: sha256Hex(text)}
 	if l.was != nil && l.was.Files == l.now.Files {
-		*l.now = *l.was
+		l.now.Links, l.now.Also = l.was.Links, l.was.Also
 	} else {
 		named, refused, err := sectionLinks(c, l.unit, text)
 		if err != nil {
@@ -99,14 +107,16 @@ func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) 
 		}
 	}
 	if l.was != nil {
-		for _, path := range l.was.Links {
+		for _, path := range slices.Concat(l.was.Links, l.was.Aliases) {
 			full := filepath.Join(dirs[0], path)
 			if _, own := findLink(l.unit, dirs[:1], path); !own || slices.Contains(l.now.Links, path) || staying(c, full) || forgottenFile(c, full) {
 				continue
 			}
 			if needed, err := namesService(c, s, path, full); err != nil {
 				return nil, err
-			} else if !needed {
+			} else if needed {
+				l.now.Aliases = append(l.now.Aliases, path)
+			} else {
 				l.left = append(l.left, path)
 			}
 		}
@@ -207,13 +217,13 @@ func beforeNewFile(c *resource.Ctx, s *SystemdServiceSpec) error {
 		return err
 	}
 	if l.was != nil {
-		for _, path := range l.was.Links {
+		for _, path := range slices.Concat(l.was.Links, l.was.Aliases) {
 			if !slices.Contains(l.now.Links, path) {
 				l.now.Links = append(l.now.Links, path)
 			}
 		}
 	}
-	l.now.Files = ""
+	l.now.Files, l.now.Aliases = "", nil
 	return l.keep(c, s)
 }
 

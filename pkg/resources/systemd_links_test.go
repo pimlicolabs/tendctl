@@ -394,6 +394,67 @@ func TestUnitLinksHidesUnit(t *testing.T) {
 	}
 }
 
+// TestUnitLinksHidesUnitLater: an alias that stayed for lack of another unit of its name is
+// still known for one that a section named. It goes when such a unit comes later, also in
+// the same apply, where the service of the name is the next to be seen to, or when the
+// config has no service by the name any more.
+func TestUnitLinksHidesUnitLater(t *testing.T) {
+	const inA, inC = "a.target.wants/x.service", "c.target.wants/x.service"
+	start := func(t *testing.T) (*linkedUnit, *SystemdServiceSpec) {
+		u := newLinkedUnit(t)
+		yes := true
+		own := &SystemdServiceSpec{Name: "y.service", Enabled: &yes, Running: &yes}
+		u.write("x.service", "[Install]\nWantedBy=a.target\nAlias=y.service\n")
+		_, err := unitImpl{}.Create(u.c, u.s, nil)
+		u.must(err)
+		u.c.Declared = map[string]any{"systemd_service x.service": u.s, "systemd_service y.service": own}
+		u.write("x.service", "[Install]\nWantedBy=a.target\n")
+		for range 2 {
+			u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+			u.want("no unit of the name", true, inA+" y.service")
+		}
+		return u, own
+	}
+
+	t.Run("a unit", func(t *testing.T) {
+		u, _ := start(t)
+		u.ownUnit()
+		u.want("a unit of the name", aliasLeft, inA+" y.service")
+		u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+		u.want("after the trigger", true, inA)
+	})
+	t.Run("a unit and a new unit_file", func(t *testing.T) {
+		u, _ := start(t)
+		u.ownUnit()
+		u.must(beforeNewFile(u.c, u.s)) // and tend is killed
+		u.write("x.service", "[Install]\nWantedBy=c.target\n")
+		u.want("a new file", "the link "+inC+" is missing; the link "+inA+" is left of an earlier [Install] section; "+aliasLeft, inA+" y.service")
+		u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+		u.want("after the trigger", true, inC)
+	})
+	t.Run("a unit and its service", func(t *testing.T) {
+		u, own := start(t)
+		u.ownUnit()
+		u.s = own
+		u.want("read by the alias", aliasLeft, inA+" y.service")
+		existing, _, err := unitImpl{}.Read(u.c, own)
+		u.must(err)
+		_, err = unitImpl{}.Create(u.c, own, &existing)
+		u.must(err)
+		u.want("created", true, inA+" "+ownLink)
+		if got := u.running(); got != "y.service" {
+			t.Errorf("%s runs", got)
+		}
+	})
+	t.Run("no service of the name", func(t *testing.T) {
+		u, _ := start(t)
+		delete(u.c.Declared, "systemd_service y.service")
+		u.want("no service of the name", aliasLeft, inA+" y.service")
+		u.must(unitImpl{}.Update(u.c, u.s, unitObserved{Enabled: []string{aliasLeft}}, unitData{}))
+		u.want("after the update", true, inA)
+	})
+}
+
 // TestUnitLinksSpecifiers: a section can name the machine and its distribution, which
 // systemctl reads from files of the host.
 func TestUnitLinksSpecifiers(t *testing.T) {
