@@ -515,10 +515,10 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 			`kv.first:create part.p["x"]:delete gone.f:create kv.svc:trigger`, "create first, delete /f, create /f", "svc",
 		},
 		{
-			// It goes too late for that one.
+			// That one has had its turn by then, so its action runs at the end.
 			"the file waits for what lists it",
 			[]graph.Resource{part, listed}, []graph.Resource{svc, gone("kv.svc")},
-			"part.p:delete gone.f:create", "delete /f, create /f", "",
+			"part.p:delete gone.f:create kv.svc:trigger", "delete /f, create /f", "svc",
 		},
 		{
 			"what it depends on leaves",
