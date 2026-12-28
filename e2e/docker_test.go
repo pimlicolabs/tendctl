@@ -484,7 +484,7 @@ docker logout localhost:5000`)
 		image := func(v, attrs string) string {
 			return "docker_image \"app\" {\n  name = \"localhost:5000/app:" + v + "\"\n  depends_on = [docker_login.r]\n" + attrs + "}\n"
 		}
-		const run = "docker_container \"app\" {\n  name = \"app\"\n  image = docker_image.app.name\n}\n"
+		const run = "docker_container \"app\" {\n  name = \"app\"\n  image = docker_image.app.name\n  triggered_by = docker_image.app\n}\n"
 		// Its password is a secret, so what docker prints is only shown when asked for.
 		h.fails(h.graph(dockerProvider+login("wrong")), "docker_login.r: docker: exit status 1 (output hidden)\nThe output is hidden")
 		h.target.(*target.Remote).Reveal = true
@@ -496,7 +496,8 @@ docker logout localhost:5000`)
 			t.Errorf("the plan has the password: %s", raw)
 		}
 
-		// Another version: the old image goes once the container has moved on.
+		// Another version: the old image goes once the container has moved on,
+		// though it triggers the container.
 		want(t, "another version", summary(h.apply(h.graph(dockerProvider+login("right")+image("2", "")+run))), "docker_image.app:replace docker_container.app:update")
 		want(t, "images", h.sh("docker image ls --format '{{.Tag}}' localhost:5000/app"), "2\n")
 
@@ -736,8 +737,10 @@ docker_container "c" {
 		h.apply(h.graph(cfg))
 		want(t, "containers", h.sh("docker ps --format '{{.Names}}' | sort"), "app-web-1\ncc\n")
 
-		// While Docker is down, nothing can be removed.
+		// While Docker is down, nothing is known to be gone, and nothing can be
+		// removed.
 		h.sh(stopDocker)
+		h.unread(h.graph(cfg), "Docker does not answer on this host", "docker_compose.app", "docker_container.c", "docker_network.n")
 		p := h.undecided(h.graph(dockerProvider), "docker_compose.app", "docker_container.c", "docker_network.n")
 		if !strings.Contains(p.Problems[0].Message, "Docker has to run") {
 			t.Errorf("got %s", p.Problems[0].Message)

@@ -20,11 +20,12 @@ import (
 
 // What keeps tend from reading a user's crontab. Read reports the resource
 // absent on each: the same apply can create the user, install crontab or
-// allow the user in /etc/cron.allow.
+// allow the user in /etc/cron.allow. readCrontab names the user before what
+// errNoUser and errDenied say.
 var (
-	errNoUser    = errors.New("the user does not exist")
+	errNoUser    = errors.New("does not exist")
 	errNoCrontab = errors.New("crontab is not installed")
-	errDenied    = errors.New("the user may not use crontab")
+	errDenied    = errors.New("may not use crontab")
 )
 
 // readCrontab returns the lines of user's crontab, without their line
@@ -34,21 +35,21 @@ func readCrontab(c *resource.Ctx, user string) ([]string, error) {
 	if _, ok, err := getentEntry(c, "passwd", user, 7); err != nil {
 		return nil, err
 	} else if !ok {
-		return nil, errNoUser
+		return nil, fmt.Errorf("user %s %w", user, errNoUser)
 	}
 	// Standard output alone: crontab says on stderr what it does on the
 	// way, such as creating /var/spool/cron on Fedora's first -l.
 	out, err := c.Output(resource.Command{Name: "crontab", Args: []string{"-l", "-u", user}})
-	if err := crontabListError(err); err != nil {
+	if err := crontabListError(user, err); err != nil {
 		return nil, err
 	}
 	return splitCrontab(out), nil
 }
 
-// crontabListError is what an error of crontab -l says: nil when it ran,
-// and when the user has no crontab; errNoCrontab, errDenied, or err itself.
+// crontabListError is what an error of crontab -l for user says: nil when it
+// ran, and when the user has no crontab; errNoCrontab, errDenied, or err itself.
 // The agent's LC_ALL=C keeps crontab's messages untranslated.
-func crontabListError(err error) error {
+func crontabListError(user string, err error) error {
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
@@ -61,7 +62,7 @@ func crontabListError(err error) error {
 		return nil
 	case strings.Contains(resource.Printed(err), "cannot use this program"):
 		// Debian's cron: /etc/cron.allow or /etc/cron.deny binds root's -u.
-		return errDenied
+		return fmt.Errorf("%s %w", user, errDenied)
 	}
 	return err
 }
@@ -115,18 +116,17 @@ func blankLines(lines []string) bool {
 func crontabToChange(c *resource.Ctx, user string) ([]string, error) {
 	lines, err := readCrontab(c, user)
 	switch {
-	case errors.Is(err, errNoUser):
-		return nil, fmt.Errorf("user %s does not exist", user)
 	case errors.Is(err, errNoCrontab):
-		return nil, errors.New(`crontab is not installed: install it first, with apt_package "cron" (Debian family) or dnf_package "cronie" (RHEL family) in depends_on`)
+		return nil, fmt.Errorf(`%w: install it first, with apt_package "cron" (Debian family) or dnf_package "cronie" (RHEL family) in depends_on`, err)
 	case errors.Is(err, errDenied):
-		return nil, deniedError(user)
+		return nil, deniedError(err)
 	}
 	return lines, err
 }
 
-func deniedError(user string) error {
-	return fmt.Errorf("%s may not use crontab: list it in /etc/cron.allow, or remove it from /etc/cron.deny", user)
+// deniedError is err, an errDenied, with what to do about it.
+func deniedError(err error) error {
+	return fmt.Errorf("%w: list it in /etc/cron.allow, or remove it from /etc/cron.deny", err)
 }
 
 // crontabToDeleteFrom reads user's crontab for Delete; what is the resource,
@@ -151,7 +151,7 @@ func crontabToDeleteFrom(c *resource.Ctx, user, what string) (lines []string, ok
 		}
 		return nil, false, fmt.Errorf(`crontab is needed to remove %s: remove it before the cron or cronie package (depends_on), or forget it with a removed block (on_remove = "forget")`, what)
 	case errors.Is(err, errDenied):
-		return nil, false, deniedError(user)
+		return nil, false, deniedError(err)
 	case err != nil:
 		return nil, false, err
 	}

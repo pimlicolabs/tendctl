@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -458,17 +457,8 @@ directory "d" {
 	})
 }
 
-// applyLate applies g, whose exec gives the host something that another
-// resource ignores and the plan did not know of. It does not plan again, as
-// h.apply does: that plan has a new desired value for it.
-func applyLate(h *host, g *graph.Graph) {
-	h.t.Helper()
-	if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
-		h.t.Fatal(err)
-	}
-}
-
-// lateExec is an exec whose command makes the file creates.
+// lateExec is an exec whose command makes the file creates, and gives the host
+// something that another resource ignores and the plan did not know of.
 func lateExec(command, creates string) string {
 	return fmt.Sprintf(`
 exec "late" {

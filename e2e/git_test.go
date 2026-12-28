@@ -271,7 +271,7 @@ cd app && git reset -q --hard origin/main
 cd ~/work && git commit -q --allow-empty -m late && git push -q ~/third.git main:next && git reset -q --hard HEAD~1`)
 		late := cfg("third.git", "commit", lateExec("cd "+home+"/third.git/refs/heads && cp next main && touch /var/tmp/tend-git-late", "/var/tmp/tend-git-late"), "exec.late")
 		h.fixture("true", "rm -f /var/tmp/tend-git-late")
-		applyLate(h, late)
+		h.apply(late)
 		check("third.git", "two")
 		h.apply(cfg("mirror.git", "commit"))
 
@@ -286,6 +286,65 @@ cd ~/work && git commit -q --allow-empty -m three && git push -q origin main`)
 		}
 		check("mirror.git", "three")
 		h.apply(h.graph(""))
+	})
+}
+
+// TestGitRepoIgnoredCommit: an ignored commit stays where the checkout is when its
+// branch or tag moves on, or that of a new url is elsewhere, until the config names
+// another branch, tag or commit.
+func TestGitRepoIgnoredCommit(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
+		one, two, _ := gitOrigin(h)
+		cfg := func(repo, at, ignore string) *graph.Graph {
+			return h.graph(`
+git_repo "app" {
+  url  = "file://` + home + `/` + repo + `"
+  path = "` + home + `/app"
+  user = "tend-git"
+  ` + at + `
+  lifecycle {
+    ignore_changes = [` + ignore + `]
+  }
+}`)
+		}
+		// push makes a commit, moves refs to it in the repository, and returns its ID.
+		push := func(repo string, refs ...string) string {
+			t.Helper()
+			out := h.as("tend-git", "cd work && git commit -q --allow-empty -m more && git push -q -f ~/"+repo+" HEAD:"+strings.Join(refs, " HEAD:")+" && git rev-parse HEAD")
+			return strings.TrimSpace(out)
+		}
+		// step applies g, which must change what want says and leave the checkout at commit.
+		step := func(what string, g *graph.Graph, want, commit string) {
+			t.Helper()
+			var diff string
+			if p := h.apply(g); !p.Empty() {
+				diff = akDiff(p.Changes[0].Diff)
+			}
+			if got := strings.TrimSpace(h.as("tend-git", "git -C app rev-parse HEAD")); got != commit || !strings.HasPrefix(diff, want) || want == "" && diff != "" {
+				t.Fatalf("%s: at %s, want %s; the diff is %q", what, got, commit, diff)
+			}
+		}
+		const ignore = `"commit"`
+		url := func(repo string) string { return "file://" + home + "/" + repo }
+
+		h.apply(cfg("origin.git", "", ignore))
+		h.as("tend-git", "git -C app reset -q --hard HEAD~1")
+		step("rolled back by hand", cfg("origin.git", "", ignore), "", one)
+		push("origin.git", "refs/heads/main")
+		step("the branch moved on", cfg("origin.git", "", ignore), "", one)
+		h.as("tend-git", "cp -r origin.git mirror.git")
+		latest := push("mirror.git", "refs/heads/main", "refs/heads/next")
+		step("a url whose branch is elsewhere", cfg("mirror.git", "", ignore), "url: "+url("origin.git")+" -> "+url("mirror.git"), one)
+		step("another branch", cfg("mirror.git", `branch = "next"`, ignore), "commit: "+one+" -> "+latest, latest)
+		step("a tag", cfg("mirror.git", `tag = "tip"`, ignore), "commit: "+latest+" (on branch next) -> "+two, two)
+		latest = push("mirror.git", "refs/heads/main", "refs/tags/tip")
+		step("the tag was moved", cfg("mirror.git", `tag = "tip"`, ignore), "", two)
+		step("a commit", cfg("mirror.git", `commit = "`+one+`"`, ignore), "commit: "+two+" -> "+one, one)
+		step("the branch again", cfg("mirror.git", "", ignore), "commit: "+one+" (detached) -> "+latest, latest)
+		latest = push("mirror.git", "refs/heads/main")
+		step("no longer ignored", cfg("mirror.git", "", ""), "commit: ", latest)
 	})
 }
 
@@ -698,5 +757,137 @@ git_repo "app" {
 		if _, err := h.target.Plan(context.Background(), h.graph(user+directory("purge_unmanaged = true")+repo(after))); err == nil || !strings.Contains(err.Error(), "purge_unmanaged, which would delete the checkout") {
 			t.Fatalf("err = %v", err)
 		}
+	})
+}
+
+// TestGitRepoLocalCommits: commits that nothing but the checkout holds stop the
+// plan, and stay until someone pushes them, puts them on another branch or
+// drops them. What the remote had, and what the lifecycle ignores, stops nothing.
+func TestGitRepoLocalCommits(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
+		one, two, hidden := gitOrigin(h)
+		app := home + "/app"
+		cfg := func(at string) *graph.Graph {
+			return h.graph(`
+git_repo "app" {
+  url  = "file://` + home + `/origin.git"
+  path = "` + app + `"
+  user = "tend-git"
+  ` + at + `
+}`)
+		}
+		git := func(cmd string) string {
+			t.Helper()
+			return strings.TrimSpace(h.as("tend-git", "cd app && "+cmd))
+		}
+		// commit makes a commit called name in the checkout, and push one on
+		// the branch main of the repository, after from.
+		commit := func(name string) string {
+			t.Helper()
+			return git("echo " + name + " > f && git commit -q -a -m " + name + " && git rev-parse HEAD")
+		}
+		push := func(name, from string) string {
+			t.Helper()
+			return strings.TrimSpace(h.as("tend-git", "cd work && git reset -q --hard "+from+" && echo "+name+" > f && git commit -q -a -m "+name+" && git push -q -f origin main && git rev-parse HEAD"))
+		}
+		at := func(want string) {
+			t.Helper()
+			if got := git("git rev-parse HEAD"); got != want {
+				t.Fatalf("the checkout is at %s, want %s", got, want)
+			}
+		}
+		// refused fails the test unless the plan for each fails and names the
+		// commit called name, and no other. Where the plan goes through, so
+		// does the apply, to show what that does.
+		refused := func(id, name string, specs ...string) {
+			t.Helper()
+			for _, spec := range specs {
+				_, err := h.target.Plan(context.Background(), cfg(spec))
+				if want := app + " has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: " + id[:7]; err == nil {
+					err := akApplyErr(h, cfg(spec))
+					t.Errorf("%q: the plan goes through; after the apply (%v) %s is on: %q", spec, err, name, git("git branch -a --contains "+id))
+					git("git reset -q --hard " + id)
+				} else if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), ` "`+name+`"; push them`) {
+					t.Errorf("%q: error %v, want %q in it", spec, err, want)
+				}
+				at(id)
+			}
+		}
+		const v1 = `tag = "v1"`
+		pin := func(id string) string { return `commit = "` + id + `"` }
+
+		// On the branch: alone, and while the repository has a newer commit.
+		h.apply(cfg(""))
+		at(two)
+		git("touch HEAD") // which git could take HEAD for
+		mine := commit("mine")
+		refused(mine, "mine", "")
+		three := push("three", two)
+		refused(mine, "mine", "")
+		// A tag leaves the branch as it is, and going back does not.
+		h.apply(cfg(v1))
+		if _, err := h.target.Plan(context.Background(), cfg("")); err == nil || !strings.Contains(err.Error(), mine[:7]+` "mine"`) {
+			t.Errorf("back to the branch: error %v", err)
+		}
+		at(one)
+		git("git branch keep main")
+		h.apply(cfg(""))
+		at(three)
+		if got := git("git rev-parse keep"); got != mine {
+			t.Fatalf("the other branch is at %s, want %s", got, mine)
+		}
+
+		// Detached, at a tag and at a commit that no branch or tag holds.
+		h.apply(cfg(v1))
+		mine = commit("detached")
+		refused(mine, "detached", v1, `tag = "tip"`, pin(two), "")
+		git("git push -q origin HEAD:refs/heads/topic")
+		h.apply(cfg(v1))
+		at(one)
+		h.apply(cfg(pin(hidden)))
+		mine = commit("on-hidden")
+		refused(mine, "on-hidden", pin(hidden), v1, "")
+		// Pinned, which the checkout alone can do, it is still only there.
+		h.apply(cfg(pin(mine)))
+		refused(mine, "on-hidden", pin(hidden), v1, "")
+		git("git reset -q --hard " + hidden)
+		h.apply(cfg(""))
+		at(three)
+
+		// The history of the repository is written anew: what it had is not
+		// taken for local, also when someone has fetched since, or an apply
+		// that then failed.
+		four := push("four", one)
+		h.apply(cfg(""))
+		at(four)
+		push("five", one)
+		git("git fetch -q && echo mine > f")
+		if err := akApplyErr(h, cfg("")); err == nil || !strings.Contains(err.Error(), "Your local changes to the following files would be overwritten") {
+			t.Fatalf("err = %v", err)
+		}
+		six := push("six", one)
+		if err := akApplyErr(h, cfg("")); err == nil || !strings.Contains(err.Error(), "Your local changes to the following files would be overwritten") {
+			t.Fatalf("err = %v", err)
+		}
+		git("git checkout -q f")
+		h.apply(cfg(""))
+		at(six)
+
+		// Ignored, the commit stays where it is, and so do those made there.
+		const ignore = `lifecycle {
+    ignore_changes = ["commit"]
+  }`
+		h.apply(cfg(ignore))
+		mine = commit("ignored")
+		if p := h.plan(cfg(ignore)); !p.Empty() {
+			t.Fatalf("got %s", summary(p))
+		}
+		git("git remote set-url origin " + home + "/work")
+		if got := summary(h.apply(cfg(ignore))); got != "git_repo.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		at(mine)
 	})
 }

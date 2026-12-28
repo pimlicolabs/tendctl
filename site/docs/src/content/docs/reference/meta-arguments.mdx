@@ -102,8 +102,17 @@ Three types name their trigger actions. They take an argument for each in place 
 - [`supervisor_program`](/docs/reference/resources/supervisor_program/#trigger-actions)
   sends the program a signal for `signaled_by` and restarts it for `restarted_by`.
 
-When both fire in one apply, only the restart runs, since it covers the other. A
-resource that leaves the config fires what it did before.
+When both fire together, only the restart runs, since it covers the other. An apply
+runs both only when the second comes at its end, as described below. A resource that
+leaves the config fires what it did before.
+
+What you stop listing still fires the action in the edit that changes it, also
+under a new name, or when a resource of another type takes its path. Nothing orders
+the two any more, though. If this resource comes first, the action runs at the end
+of the apply, after all other changes and so after what depends on this resource.
+The plan shows it there. If something else fired the action before, it runs a second
+time. A check that depends on this resource and needs the action fails in that apply.
+The next one runs the action first.
 
 The action does not run when a listed resource is only adopted, as the config says
 it already, or when tend itself starts this resource after the change. If the apply
@@ -154,8 +163,9 @@ none: set it in the module's resources.
 ### `prevent_destroy`
 
 If true, a plan that would delete the resource fails, also when it is replaced.
-Forgetting it, or leaving a setting's value, is not a delete. A resource with
-`absent` deletes what it finds, so the plan fails when it has both. Default false.
+Forgetting it, or leaving a setting's value, is not a delete; deleting a line that a
+`file_line` added is one. A resource with `absent` deletes what it finds, so the plan
+fails when it has both. Default false.
 
 ### `on_remove`
 
@@ -166,13 +176,28 @@ By default, tend deletes what it created and fails the plan for what it
 [adopted](/docs/how-it-works/#ownership), or for a Docker volume or PostgreSQL
 database that holds data. Apply an `on_remove` before you remove the resource, or
 decide afterwards in a
-[`removed`](/docs/reference/config-language/#removed) block. Removing a setting
-always leaves its value, and removing one with `absent` changes nothing.
+[`removed`](/docs/reference/config-language/#removed) block.
+
+Removing a [setting](/docs/how-it-works/#ownership) leaves its value, unless tend
+made it: a line that a `file_line` added is deleted, and so is a service whose
+`unit_file` you took out earlier. The plan says which it is. Removing a resource
+with `absent` changes nothing.
 
 ### `ignore_changes`
 
 A list of attributes to leave alone when someone changes them on the host, or
 `["all"]`. A change in the config is still applied.
+
+Some values can change while the config stays the same: the `commit` of a
+[`git_repo`](/docs/reference/resources/git_repo/) when its branch gets a new one, or the
+`python` of a [`python_venv`](/docs/reference/resources/python_venv/) or
+[`pipx_package`](/docs/reference/resources/pipx_package/) when the host's Python is
+upgraded. In `ignore_changes`, such an attribute is left alone then too. An ignored
+`commit` stays until the config changes `branch`, `tag` or `commit`, and a new `url`
+alone does not move the checkout. An ignored `python` stays until the config changes
+`python`. If an upgrade removes the Python that an environment runs on, a `python_venv`
+then stays broken, while a `pipx_package` is installed again on the Python that the config
+names, unless `problems` is ignored too.
 
 :::caution
 These are the attributes tend observes on the host, which are not always the

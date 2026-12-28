@@ -165,6 +165,11 @@ func (i hostsEntryImpl) hides(c *resource.Ctx, s *HostsEntrySpec) (bool, error) 
 	return slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }), err
 }
 
+// Follows: cloud-init's config says whether the entry is in the template too.
+func (hostsEntryImpl) Follows() map[string][]string {
+	return map[string][]string{"template_lines": {"address", "names"}}
+}
+
 func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserved, error) {
 	want := []string{s.rule().Want}
 	o := hostsEntryObserved{Lines: want}
@@ -198,7 +203,7 @@ func (i hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Pr
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return resource.Preview{TextDiff: p.TextDiff + tp.TextDiff, Sensitive: p.Sensitive || tp.Sensitive}, nil
+	return resource.Preview{TextDiff: p.TextDiff + tp.TextDiff, Edits: p.Edits || tp.Edits, Sensitive: p.Sensitive || tp.Sensitive}, nil
 }
 
 // namesPreview is the Preview of converging the file at path, whose lines are
@@ -207,11 +212,11 @@ func namesPreview(c *resource.Ctx, path, attr string, r nameRule, hide bool) (re
 	if ignored(c, attr) {
 		return resource.Preview{}, nil
 	}
-	current, _, err := readText(path)
+	current, exists, err := readText(path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(path, current, convergeNames(current, r), hide), nil
+	return edits(textPreview(path, current, convergeNames(current, r), hide), exists), nil
 }
 
 func (hostsEntryImpl) Create(c *resource.Ctx, s *HostsEntrySpec, _ *hostsEntryObserved) (hostsEntryData, error) {

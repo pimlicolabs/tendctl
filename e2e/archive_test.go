@@ -921,6 +921,43 @@ func TestArchiveNestedRemoveInner(t *testing.T) {
 	})
 }
 
+// TestArchiveInAPurgedDirectory removes an archive that was extracted into a
+// directory which a package made, as Tomcat's webapps/ROOT is: what the package
+// left there is purged by the directory above in the same apply. An exec stands in
+// for the package.
+func TestArchiveInAPurgedDirectory(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("purged")
+		root := dir + "/webapps/ROOT"
+		src, sum := putArchive(h, "purged.tar", tarOf(t, []archiveEntry{{name: "index.html", mode: 0o644, body: "app's page"}}))
+		cfg := `
+exec "package" {
+  command = "mkdir -p ` + root + ` && echo page > ` + root + `/index.html && echo logo > ` + root + `/logo && touch ` + dir + `/installed"
+  creates = "` + dir + `/installed"
+
+  irreversible = true
+}
+
+directory "webapps" {
+  path            = "` + dir + `/webapps"
+  purge_unmanaged = true
+  depends_on      = [exec.package]
+}`
+		if got := summary(h.apply(h.graph(cfg + archiveBlock("root", root, src, sum, 0, "depends_on = [directory.webapps]")))); got != "exec.package:create directory.webapps:create archive.root:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + root + "/index.html " + root + "/logo"); got != "app's pagelogo\n" {
+			t.Fatalf("got %q", got)
+		}
+		if p := h.apply(h.graph(cfg)); summary(p) != "archive.root:delete directory.webapps:update" || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
+		}
+		if h.exists(root) {
+			t.Fatalf("left:\n%s", h.sh("find "+root))
+		}
+	})
+}
+
 // TestArchiveRemovesALinkInsideWithIt removes, in one apply, an archive and
 // a symlink in its directory written with a literal path, with no
 // depends_on between them: the link goes first, as a path goes before the

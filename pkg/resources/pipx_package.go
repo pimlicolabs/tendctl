@@ -24,7 +24,7 @@ import (
 type PipxPackageSpec struct {
 	Name        string   `hcl:"name" json:"name" doc:"Package name on the index, which pipx names the application by, such as \"black\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
 	User        string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in pipx's home, under ~/.local or on a Mac ~/Library/Application Support/pipx, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user: in /opt/pipx, with its commands in /usr/local/bin."`
-	Version     string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip writes it, such as \"24.4.2\"; as with ==, \"24.4\" is also 24.4.0. Omit it to accept any version: pipx upgrade is not drift, and a reinstall keeps the version installed."`
+	Version     string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip writes it, such as \"24.4.2\"; as with ==, \"24.4\" is also 24.4.0. Omit it to accept any version: pipx upgrade is not drift, and a reinstall keeps the version installed. A reinstall does not keep a pin made with pipx pin, or packages given to pipx with --preinstall: to hold the application at one version, set it here."`
 	Source      string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: a URL with a host, such as \"git+https://github.com/psf/black@24.4.2\", or the absolute path of a wheel, sdist or project directory. A changed source reinstalls; set version too when the file at a path can change. Omit it to install from the index; a reinstall keeps the source pipx recorded."`
 	Python      string   `hcl:"python,optional" json:"python,omitempty" doc:"Python to run it on: a command in PATH, such as \"python3.12\", or an absolute path. Omit it for pipx's default, the Python pipx itself runs on. On a Mac that is Homebrew's, and for any user but the one who installed Homebrew pipx injects nothing on it: set python to one of the user's own, such as a uv_python's, to use inject. A reinstall keeps the Python it runs on."`
 	IncludeDeps bool     `hcl:"include_deps,optional" json:"include_deps,omitempty" doc:"Also link the commands of its dependencies, as \"ansible\" needs: its commands come from ansible-core."`
@@ -135,7 +135,7 @@ type pipxImpl struct{}
 
 // PipxPackage manages a Python application pipx installs.
 var PipxPackage = resource.Define[PipxPackageSpec, pipxObserved, struct{}]("pipx_package",
-	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails. Removing it uninstalls the application, with the packages injected into it.",
+	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall drops some of what pipx recorded, such as a pin and packages given with --preinstall. Otherwise it changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails. Removing it uninstalls the application, with the packages injected into it.",
 	false, pipxImpl{})
 
 func (pipxImpl) Systems() []string { return linuxAndMacOS }
@@ -639,6 +639,11 @@ func (pipxImpl) Read(c *resource.Ctx, s *PipxPackageSpec) (pipxObserved, bool, e
 	return observePipx(s, e), true, nil
 }
 
+// Follows: as for a python_venv.
+func (pipxImpl) Follows() map[string][]string {
+	return map[string][]string{"python": {"python"}}
+}
+
 func (pipxImpl) Desired(c *resource.Ctx, s *PipxPackageSpec) (pipxObserved, error) {
 	o := pipxObserved{Version: s.Version, Source: s.Source, IncludeDeps: s.IncludeDeps, Inject: s.Inject}
 	if s.Python == "" {
@@ -689,23 +694,26 @@ func parseInstalledPackage(out string) string {
 
 var pipxTool = languageTool{Name: "pipx", Linux: anyLinuxPackage, Formula: "pipx"}
 
-// findPipx finds pipx on the PATH of sc's owner and, when s sets python,
-// checks that it is installed.
-func findPipx(c *resource.Ctx, sc scope, s *PipxPackageSpec) (string, error) {
+// findPipx finds pipx on the PATH of sc's owner.
+func findPipx(sc scope) (string, error) {
 	pipx, ok := sc.lookTool("pipx")
 	if !ok {
 		return "", pipxTool.missing(sc.Owner.Name)
 	}
-	if s.Python != "" {
-		_, err := probePython(c, s.Python, sc.Owner.Name)
-		if resource.CommandMissing(err) {
-			return "", pythonMissing(s.Python, sc.Owner.Name)
-		}
-		if err != nil {
-			return "", err
-		}
-	}
 	return pipx, nil
+}
+
+// pipxNeedsPython checks that python, which pipx is to install on, runs as sc's
+// owner. "" is pipx's default.
+func pipxNeedsPython(c *resource.Ctx, sc scope, python string) error {
+	if python == "" {
+		return nil
+	}
+	_, err := probePython(c, python, sc.Owner.Name)
+	if resource.CommandMissing(err) {
+		return pythonMissing(python, sc.Owner.Name)
+	}
+	return err
 }
 
 // pipxPut runs pipx install with args, whose last is the target, for the
@@ -915,8 +923,11 @@ func (impl pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxO
 	if err != nil {
 		return struct{}{}, err
 	}
-	pipx, err := findPipx(c, sc, s)
+	pipx, err := findPipx(sc)
 	if err != nil {
+		return struct{}{}, err
+	}
+	if err := pipxNeedsPython(c, sc, s.Python); err != nil {
 		return struct{}{}, err
 	}
 	if err := pipxInstall(c, sc, pipx, s, pipxInstallRecord(s, nil), s.Python, nil); err != nil {
@@ -951,7 +962,7 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 	if err != nil {
 		return err
 	}
-	pipx, err := findPipx(c, sc, s)
+	pipx, err := findPipx(sc)
 	if err != nil {
 		return err
 	}
@@ -979,6 +990,11 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 	}
 	// The spec's Python when an ignored one no longer runs.
 	rec, python := pipxInstallRecord(keep, now), cmp.Or(keep.Python, e.Interpreter, s.Python)
+	if python != e.Interpreter { // which ran when the environment was read
+		if err := pipxNeedsPython(c, sc, python); err != nil {
+			return err
+		}
+	}
 	return pipxReplace(c, sc, s.Name, now, func() error { return pipxInstall(c, sc, pipx, keep, rec, python, ignored) })
 }
 

@@ -99,6 +99,10 @@ func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
 
 func (dirImpl) DeletesTree() {}
 
+// DeleteUnused: Delete refuses a directory in which a filesystem is mounted, and
+// a service that writes in it can make it again.
+func (dirImpl) DeleteUnused() {}
+
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
 	if s.Attributes != nil {
 		if err := attributesWork(); err != nil {

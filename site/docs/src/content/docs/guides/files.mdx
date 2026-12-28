@@ -39,6 +39,10 @@ file_block "ssh_hardening" {
 }
 ```
 
+When the file is there, the plan prints the lines that such a resource adds or changes,
+also when the resource is new. [Secrets](/docs/guides/secrets-and-data/#secrets) that
+are marked stay hidden.
+
 Manage each path one way. The plan fails when two resources write the same whole
 file, such as a `file`, a `symlink` or a `download` on a path that one of these
 types writes:
