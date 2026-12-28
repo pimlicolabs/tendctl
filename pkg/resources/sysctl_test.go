@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -145,10 +146,10 @@ func TestSysctlSecretForm(t *testing.T) {
 	// A file applied after the drop-in agrees in any form.
 	root := t.TempDir()
 	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/zz-x.conf": stable + " = 2001:db8::1\n"})
-	if err := sysctlGuard(root, sysctlSpec(t, stable, "2001:db8::1")); err != nil {
+	if err := sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, stable, "2001:db8::1")); err != nil {
 		t.Error(err)
 	}
-	if err := sysctlGuard(root, sysctlSpec(t, stable, "2001:db8::2")); err == nil {
+	if err := sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, stable, "2001:db8::2")); err == nil {
 		t.Error("another address passed")
 	}
 }
@@ -193,9 +194,25 @@ func TestSysctlOrder(t *testing.T) {
 	if name := dropIn("net.ipv4.ip_forward"); name <= "99-sysctl.conf" {
 		t.Errorf("%s is applied before 99-sysctl.conf", name)
 	}
+	// Of two names of one variable, and of two keys of which only one can be
+	// set, neither has to come first.
+	for _, key := range []string{"vm.dirty_bytes", "net.nf_conntrack_max", "net.netfilter.nf_conntrack_max"} {
+		if name := dropIn(key); name != "tend-"+key+".conf" {
+			t.Errorf("the drop-in of %s is %s", key, name)
+		}
+	}
 }
 
-func TestSysctlSetting(t *testing.T) {
+func TestSysctlLines(t *testing.T) {
+	// setting is what the last line that sets key gives it.
+	setting := func(content, key string) (value string, ok bool) {
+		for _, l := range sysctlWrites(sysctlLines("x", []byte(content)), nil) {
+			if l.key == key {
+				value, ok = l.value, true
+			}
+		}
+		return value, ok
+	}
 	for _, tc := range []struct {
 		content, value string
 		ok             bool
@@ -236,14 +253,14 @@ func TestSysctlSetting(t *testing.T) {
 		{"../vm/swappiness = 10\n", "", false},
 		{"vm/swappiness/x = 10\n", "", false},
 	} {
-		value, ok := sysctlSetting([]byte(tc.content), "vm.swappiness")
+		value, ok := setting(tc.content, "vm.swappiness")
 		if value != tc.value || ok != tc.ok {
 			t.Errorf("%q: %q, %v; want %q, %v", tc.content, value, ok, tc.value, tc.ok)
 		}
 	}
 	// A name with a dot, in either form.
 	for _, content := range []string{"net.ipv4.conf.eth0/100.forwarding = 1", "net/ipv4/conf/eth0.100/forwarding = 1"} {
-		if value, ok := sysctlSetting([]byte(content), "net.ipv4.conf.eth0/100.forwarding"); value != "1" || !ok {
+		if value, ok := setting(content, "net.ipv4.conf.eth0/100.forwarding"); value != "1" || !ok {
 			t.Errorf("%q: %q, %v", content, value, ok)
 		}
 	}
@@ -359,7 +376,9 @@ func TestSysctlGuard(t *testing.T) {
 			root := t.TempDir()
 			sysctlFiles(t, root, tc.files)
 			var err error
-			within(t, func() { err = sysctlGuard(root, sysctlSpec(t, "vm.swappiness", "17")) })
+			within(t, func() {
+				err = sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "vm.swappiness", "17"))
+			})
 			if got := errString(err); got != tc.want {
 				t.Fatalf("error %q\nwant  %q", got, tc.want)
 			}
@@ -369,10 +388,10 @@ func TestSysctlGuard(t *testing.T) {
 	// Fields compared, in a multi-value key's file.
 	root := t.TempDir()
 	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/zz-x.conf": "net.ipv4.ip_local_port_range = 20000\t40000\n"})
-	if err := sysctlGuard(root, sysctlSpec(t, "net/ipv4/ip_local_port_range", "20000 40000")); err != nil {
+	if err := sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "net/ipv4/ip_local_port_range", "20000 40000")); err != nil {
 		t.Fatal(err)
 	}
-	if err := sysctlGuard(root, sysctlSpec(t, "net.ipv4.ip_local_port_range", "20000 40001")); err == nil {
+	if err := sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "net.ipv4.ip_local_port_range", "20000 40001")); err == nil {
 		t.Fatal("another range passed")
 	}
 }
@@ -467,8 +486,11 @@ func TestSysctlGuardUfw(t *testing.T) {
 		}), "net.ipv4.ip_forward", "0", `/etc/tend-ufw.conf sets net.ipv4.ip_forward = "1" and ufw applies it at each start, after tend's drop-in: remove that line there`},
 		{"IPT_SYSCTL elsewhere, not ufw's file", with(ubuntu("ENABLED=yes"), map[string]string{
 			"/etc/default/ufw":   "IPT_SYSCTL=/etc/tend-ufw.conf\n",
-			"/etc/tend-ufw.conf": "net/ipv4/ip_forward=1\n",
+			"/etc/tend-ufw.conf": "net/ipv4/tcp_sack=1\n",
 		}), redirects, "1", ""},
+		{"a key that changes the resource's", with(ubuntu("ENABLED=yes"), map[string]string{
+			"/etc/ufw/sysctl.conf": "net/ipv4/ip_forward=1\nnet/ipv6/conf/all/forwarding=1\n",
+		}), "net.ipv6.conf.eth0.forwarding", "0", `/etc/ufw/sysctl.conf sets net.ipv6.conf.all.forwarding = "1" (which makes net.ipv6.conf.eth0.forwarding "1") and ufw applies it at each start, after tend's drop-in: remove that line there`},
 		{"no IPT_SYSCTL line", with(ubuntu("ENABLED=yes"), map[string]string{"/etc/default/ufw": "IPV6=yes\n#IPT_SYSCTL=/etc/tend-ufw.conf\n"}), redirects, "1", refused},
 		{"no /etc/default/ufw", with(ubuntu("ENABLED=yes"), map[string]string{"/etc/default/ufw": "-"}), redirects, "1", refused},
 		{"IPT_SYSCTL empty", with(ubuntu("ENABLED=yes"), map[string]string{"/etc/default/ufw": "IPT_SYSCTL=\n"}), redirects, "1", ""},
@@ -480,18 +502,88 @@ func TestSysctlGuardUfw(t *testing.T) {
 			root := t.TempDir()
 			sysctlFiles(t, root, tc.files)
 			var err error
-			within(t, func() { err = sysctlGuard(root, sysctlSpec(t, tc.key, tc.value)) })
+			within(t, func() { err = sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, tc.key, tc.value)) })
 			if got := errString(err); got != tc.want {
 				t.Fatalf("error %q\nwant  %q", got, tc.want)
 			}
 		})
 	}
 
+	// What sysctl answers to the glob that asks whether it applies them: those that
+	// do write the keys that no line of the file names, in the order of their names.
+	const el9, el10 = `echo 'sysctl: setting key "kernel.ostype"'`, `echo 'sysctl: setting key "kernel.ostype": Operation not permitted'; exit 1`
+	const ubuntu2204 = `echo 'sysctl: cannot stat /proc/sys/kernel/ostyp[e]: No such file or directory'; exit 255`
+	sysctlOf := func(t *testing.T, answer string) {
+		dir := t.TempDir()
+		onPath(t, dir)
+		fakeTool(t, dir, "systemctl", systemctlOf(257))
+		fakeTool(t, dir, "sysctl", `[ "$*" = "-p -" ] && [ "$(cat)" = "kernel/ostyp[e]=Linux" ] || exit 2`+"\nexec >&2\n"+answer+"\n")
+	}
+	const glob = "net/ipv4/conf/*/forwarding=0\n"
+	undone := func(set string) string {
+		return "/etc/ufw/sysctl.conf sets " + set + " and ufw applies it at each start, after tend's drop-in: remove that line there"
+	}
+	forwardUndone := undone(`net.ipv4.conf.*.forwarding = "0" (which makes net.ipv4.ip_forward "0")`)
+	for _, tc := range []struct {
+		name, lines string
+		key, value  string
+		want        string // where sysctl applies globs: elsewhere it passes
+	}{
+		{"a glob for a key that changes it", glob, "net.ipv4.ip_forward", "1", forwardUndone},
+		{"the same value", glob, "net.ipv4.ip_forward", "0", ""},
+		{"a glob for the key", "net/ipv4/conf/*/accept_redirects=0\n", redirects, "1", undone(`net.ipv4.conf.*.accept_redirects = "0"`)},
+		{"a glob that matches neither", "net/ipv4/conf/e*/forwarding=0\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line for the key it matches", "net/ipv4/conf/all/forwarding=1\n" + glob, "net.ipv4.ip_forward", "1", ""},
+		{"a line for the key it matches, after it", glob + "net/ipv4/conf/all/forwarding=1\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line that keeps globs from the key", glob + "-net/ipv4/conf/all/forwarding\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line for the resource's key, after it", glob + "net/ipv4/ip_forward=1\n", "net.ipv4.ip_forward", "1", ""},
+		{"a line for the resource's key, before it", "net/ipv4/ip_forward=1\n" + glob, "net.ipv4.ip_forward", "1", forwardUndone},
+		{"the last of two globs", glob + "net/ipv4/conf/*/forwarding=1\n", "net.ipv4.ip_forward", "1", ""},
+		{"a glob for two keys, the resource's last", "vm/dirty_background_*=5\n", "vm.dirty_background_ratio", "5", ""},
+		{"a glob for two keys, the resource's first", "vm/dirty_background_*=5\n", "vm.dirty_background_bytes", "5", undone(`vm.dirty_background_* = "5" (which makes vm.dirty_background_bytes "0")`)},
+	} {
+		for _, sysctl := range []struct {
+			name, answer string
+			globs        bool
+		}{{"EL9", el9, true}, {"EL10", el10, true}, {"Ubuntu 22.04", ubuntu2204, false}} {
+			t.Run(tc.name+", the sysctl of "+sysctl.name, func(t *testing.T) {
+				sysctlOf(t, sysctl.answer)
+				want := tc.want
+				if !sysctl.globs {
+					want = ""
+				}
+				root := t.TempDir()
+				sysctlFiles(t, root, with(ubuntu("ENABLED=yes"), map[string]string{"/etc/ufw/sysctl.conf": tc.lines}))
+				if got := errString(sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, tc.key, tc.value))); got != want {
+					t.Fatalf("error %q\nwant  %q", got, want)
+				}
+			})
+		}
+	}
+	globOf := func(t *testing.T) string {
+		root := t.TempDir()
+		sysctlFiles(t, root, with(ubuntu("ENABLED=yes"), map[string]string{"/etc/ufw/sysctl.conf": glob}))
+		return errString(sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "net.ipv4.ip_forward", "1")))
+	}
+	t.Run("a glob, and no sysctl, without which ufw applies nothing", func(t *testing.T) {
+		sysctlOf(t, "")
+		offPath(t, "sysctl")
+		if got := globOf(t); got != "" {
+			t.Fatalf("error %q", got)
+		}
+	})
+	t.Run("a glob, and an answer that names neither", func(t *testing.T) {
+		sysctlOf(t, "echo what?")
+		if got, want := globOf(t), `sysctl -p does not say whether it applies a glob: "what?"`; got != want {
+			t.Fatalf("error %q\nwant  %q", got, want)
+		}
+	})
+
 	// A later drop-in is named first.
 	root := t.TempDir()
 	sysctlFiles(t, root, ubuntu("ENABLED=yes"))
 	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/zz-x.conf": redirects + " = 2\n"})
-	if err := sysctlGuard(root, sysctlSpec(t, redirects, "1")); err == nil || !strings.HasPrefix(err.Error(), "/etc/sysctl.d/zz-x.conf sets") {
+	if err := sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, redirects, "1")); err == nil || !strings.HasPrefix(err.Error(), "/etc/sysctl.d/zz-x.conf sets") {
 		t.Fatalf("error %v", err)
 	}
 }
@@ -526,6 +618,7 @@ func TestSysctlGuardTuned(t *testing.T) {
 		{"reapply_sysctl = 0", tuned("reapply_sysctl = 0\n", "vm.swappiness = 33\n"), ""},
 		{"reapply_sysctl=false", tuned("reapply_sysctl=false\n", "vm.swappiness = 33\n"), ""},
 		{"reapply_sysctl = Off # comment", tuned("reapply_sysctl = Off # comment\n", "vm.swappiness = 33\n"), ""},
+		{"a key that does not change it", tuned(shipped, "net.ipv4.ip_forward = 1\n"), ""},
 		{"the last reapply_sysctl wins", tuned("reapply_sysctl = 0\nreapply_sysctl = yes\n", "vm.swappiness = 33\n"), refused},
 		{"commented reapply_sysctl", tuned("# reapply_sysctl = 0\n; reapply_sysctl = 0\n", "vm.swappiness = 33\n"), refused},
 	} {
@@ -536,10 +629,201 @@ func TestSysctlGuardTuned(t *testing.T) {
 				delete(files, "/etc/sysctl.conf")
 			}
 			sysctlFiles(t, root, files)
-			if got := errString(sysctlGuard(root, sysctlSpec(t, "vm.swappiness", "17"))); got != tc.want {
+			if got := errString(sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "vm.swappiness", "17"))); got != tc.want {
 				t.Fatalf("error %q\nwant  %q", got, tc.want)
 			}
 		})
+	}
+
+	// A key that changes the resource's.
+	root := t.TempDir()
+	sysctlFiles(t, root, tuned(shipped, "vm.dirty_ratio = 15\n"))
+	const want = `/etc/sysctl.conf sets vm.dirty_ratio = "15" (which makes vm.dirty_bytes "0") and tuned applies it at each start, after tend's drop-in: remove that line there`
+	if got := errString(sysctlGuard(&resource.Ctx{Context: t.Context()}, root, sysctlSpec(t, "vm.dirty_bytes", "268435456"))); got != want {
+		t.Fatalf("error %q\nwant  %q", got, want)
+	}
+}
+
+// A sysctl of the config is undone at boot by a file that sets a key which
+// changes it, after the drop-in or after an earlier line that systemd-sysctl
+// takes for it.
+func TestSysctlGuardRelatedKeys(t *testing.T) {
+	const (
+		// Files that sort before tend's drop-ins and after them.
+		early, early2, late = "/etc/sysctl.d/50-a.conf", "/etc/sysctl.d/60-b.conf", "/etc/sysctl.d/zz-c.conf"
+
+		forward, noForward       = "net.ipv4.ip_forward = 1", "net.ipv4.ip_forward = 0"
+		allForward, noAllForward = "net.ipv4.conf.all.forwarding = 1", "net.ipv4.conf.all.forwarding = 0"
+		loForward, loNoForward   = "net.ipv4.conf.lo.forwarding = 1", "net.ipv4.conf.lo.forwarding = 0"
+		redirects, noRedirects   = "net.ipv4.conf.all.accept_redirects = 1", "net.ipv4.conf.all.accept_redirects = 0"
+
+		off6, loOff6, loOn6    = "net.ipv6.conf.all.disable_ipv6 = 1", "net.ipv6.conf.lo.disable_ipv6 = 1", "net.ipv6.conf.lo.disable_ipv6 = 0"
+		forward6, loNoForward6 = "net.ipv6.conf.all.forwarding = 1", "net.ipv6.conf.lo.forwarding = 0"
+		loForced6              = "net.ipv6.conf.lo.force_forwarding = 1"
+		loEUI64                = "net.ipv6.conf.lo.addr_gen_mode = 0"
+		glob                   = "net.ipv4.conf.*.forwarding = 0"
+		secret                 = "2001:0db8:0000:0000:0000:0000:0000:0001"
+	)
+	quoted := func(line string) string {
+		key, value, _ := strings.Cut(line, " = ")
+		return fmt.Sprintf("%s = %q", key, value)
+	}
+	mask := func(file string) string {
+		return " with a symlink to /dev/null at /etc/sysctl.d/" + filepath.Base(file)
+	}
+	// after: the line of file, after the drop-in, makes the key what made says.
+	after := func(file, line, made string) string {
+		return fmt.Sprintf("%s sets %s (which makes %s) and is applied after tend's drop-in at boot: remove that line, or mask the file%s", file, quoted(line), made, mask(file))
+	}
+	// itself: the line of file, after the drop-in, is for the key.
+	itself := func(file, line string) string {
+		return fmt.Sprintf("%s sets %s and is applied after tend's drop-in at boot: remove that line, or mask the file%s", file, quoted(line), mask(file))
+	}
+	// dropped: the line of file, after the drop-in, is the key's without a value.
+	dropped := func(file, key string) string {
+		return fmt.Sprintf("%s has the line -%s, which takes tend's drop-in out of what is applied at boot: remove that line, or mask the file%s", file, key, mask(file))
+	}
+	// before: the line of file counts, not the drop-in, and that of by follows.
+	before := func(file, line, by, byLine, made string) string {
+		return fmt.Sprintf("%s sets %s as tend's drop-in does, so at boot the key is set there alone, before %s sets %s (which makes %s): remove that line from %s, or mask the file%s", file, quoted(line), by, quoted(byLine), made, file, mask(file))
+	}
+	loUndone := func(file string) string {
+		return before(file, loOn6, "/etc/sysctl.d/tend-00-net.ipv6.conf.all.disable_ipv6.conf", off6, `net.ipv6.conf.lo.disable_ipv6 "1"`)
+	}
+	forwardUndone := after(late, noAllForward, `net.ipv4.ip_forward "0"`)
+	// rewritten: systemd before 250 also writes a value that is there already,
+	// after which the kernel changes the others.
+	rewritten := func(want string) map[int]string { return map[int]string{239: want, 249: want} }
+	ufw := func(line string) map[string]string {
+		return map[string]string{"/usr/lib/ufw/ufw-init-functions": "", "/etc/ufw/ufw.conf": "ENABLED=yes\n", "/etc/ufw/sysctl.conf": line}
+	}
+	tuned := func(line string) map[string]string {
+		return map[string]string{"/usr/sbin/tuned": "", "/etc/sysctl.conf": line}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		keys  []string // of the config's sysctls; the first one is applied
+		files map[string]string
+		want  string         // the error; "" passes
+		but   map[int]string // that of older versions of systemd, where it differs
+	}{
+		{"no file", []string{loOn6, off6}, nil, "", nil},
+		{"an earlier line", []string{loOn6, off6}, map[string]string{early: loOn6}, loUndone(early), nil},
+		{"an earlier line, on the sysctl that undoes the other", []string{off6, loOn6}, map[string]string{early: loOn6}, loUndone(early), nil},
+		{"in /run", []string{loOn6, off6}, map[string]string{"/run/sysctl.d/50-a.conf": loOn6}, loUndone("/run/sysctl.d/50-a.conf"), nil},
+		{"in /usr/lib", []string{loOn6, off6}, map[string]string{"/usr/lib/sysctl.d/50-a.conf": loOn6}, loUndone("/usr/lib/sysctl.d/50-a.conf"), nil},
+		{"masked", []string{loOn6, off6}, map[string]string{early: "@/dev/null", "/usr/lib/sysctl.d/50-a.conf": loOn6}, "", nil},
+		{"with a dash and slashes", []string{loOn6, off6}, map[string]string{early: "-net/ipv6/conf/lo/disable_ipv6=0"}, loUndone(early), nil},
+		{"in two files", []string{loOn6, off6}, map[string]string{early: loOn6, early2: loOn6}, loUndone(early), nil},
+		{"another value", []string{loOn6, off6}, map[string]string{early: "net.ipv6.conf.lo.disable_ipv6 = 1"}, "", nil},
+		{"nothing that undoes it", []string{loOn6}, map[string]string{early: loOn6}, "", nil},
+		{"a later line with the same value", []string{loOn6, off6}, map[string]string{late: loOn6}, "", nil},
+		{"both lines earlier", []string{loOn6, off6}, map[string]string{early: off6 + "\n" + loOn6}, "", nil},
+		{"a later line for the key itself", []string{loOn6, off6}, map[string]string{late: loOff6}, itself(late, loOff6), nil},
+		{"a later line for the key itself, IPv4 forwarding", []string{loNoForward, forward}, map[string]string{late: loForward}, itself(late, loForward), nil},
+		{"a later line for the key itself, redirects", []string{redirects, forward}, map[string]string{late: noRedirects}, itself(late, noRedirects), nil},
+		{"a later line for the key itself, after an earlier related one", []string{loOn6}, map[string]string{early: off6, late: loOff6}, itself(late, loOff6), nil},
+		{"both lines earlier, in the wrong order", []string{loOn6, off6}, map[string]string{early: loOn6 + "\n" + off6}, before(early, loOn6, early, off6, `net.ipv6.conf.lo.disable_ipv6 "1"`), nil},
+		{"IPv4 forwarding", []string{loNoForward, forward}, map[string]string{early: loNoForward}, before(early, loNoForward, "/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf", forward, `net.ipv4.conf.lo.forwarding "1"`), nil},
+		{"redirects", []string{redirects, forward}, map[string]string{early: redirects}, before(early, redirects, "/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf", forward, `net.ipv4.conf.all.accept_redirects "0"`), nil},
+		{"no redirects, which forwarding turns off too", []string{noRedirects, forward}, map[string]string{early: noRedirects}, "", nil},
+		{"no redirects and no forwarding, as at the start", []string{noRedirects, noForward}, map[string]string{early: noRedirects}, "", nil},
+		{"undone by a file between", []string{forward}, map[string]string{early: forward, early2: noAllForward}, before(early, forward, early2, noAllForward, `net.ipv4.ip_forward "0"`), nil},
+		{"undone by a file before both", []string{forward}, map[string]string{early: noAllForward, early2: forward}, "", nil},
+
+		{"the other name of the key", []string{forward}, map[string]string{late: noAllForward}, forwardUndone, nil},
+		{"the other name of the key, earlier", []string{forward}, map[string]string{early: noAllForward}, "", nil},
+		{"the other name, with the same value", []string{forward}, map[string]string{late: allForward}, "", nil},
+		{"the last line counts", []string{forward}, map[string]string{late: noAllForward + "\n" + allForward}, "", nil},
+		{"a line for one interface", []string{forward}, map[string]string{late: loNoForward}, "", nil},
+		{"a line for all interfaces", []string{loNoForward}, map[string]string{late: forward}, after(late, forward, `net.ipv4.conf.lo.forwarding "1"`), nil},
+		{"no forwarding, as at the start", []string{"net.ipv4.conf.lo.forwarding = 1"}, map[string]string{late: noForward}, "", nil},
+		{"IPv6 off", []string{loOn6}, map[string]string{late: off6}, after(late, off6, `net.ipv6.conf.lo.disable_ipv6 "1"`), nil},
+		{"IPv6 on, as at the start", []string{"net.ipv6.conf.lo.disable_ipv6 = 1"}, map[string]string{late: "net.ipv6.conf.all.disable_ipv6 = 0"}, "", rewritten(after(late, "net.ipv6.conf.all.disable_ipv6 = 0", `net.ipv6.conf.lo.disable_ipv6 "0"`))},
+		{"a line that the config has too", []string{loNoForward6, forward6}, map[string]string{late: forward6}, "", nil},
+		{"followed by the key itself, which counts in the drop-in's place", []string{loNoForward6}, map[string]string{late: forward6 + "\n" + loNoForward6}, after(late, forward6, `net.ipv6.conf.lo.forwarding "1"`), nil},
+		{"forced forwarding, reset", []string{loForced6}, map[string]string{late: "net.ipv6.conf.all.forwarding = 0"}, "", rewritten(after(late, "net.ipv6.conf.all.forwarding = 0", `net.ipv6.conf.lo.force_forwarding "0"`))},
+		{"forced forwarding, left", []string{loForced6}, map[string]string{late: forward6}, "", nil},
+		{"a congestion control", []string{"net.ipv4.tcp_allowed_congestion_control = reno"}, map[string]string{late: "net.ipv4.tcp_congestion_control = cubic"}, "", rewritten(after(late, "net.ipv4.tcp_congestion_control = cubic", `net.ipv4.tcp_allowed_congestion_control "reno cubic"`))},
+		{"a congestion control in the list", []string{"net.ipv4.tcp_allowed_congestion_control = reno cubic"}, map[string]string{late: "net.ipv4.tcp_congestion_control = cubic"}, "", nil},
+		{"one of two", []string{"vm.dirty_bytes = 268435456"}, map[string]string{late: "vm.dirty_ratio = 15"}, after(late, "vm.dirty_ratio = 15", `vm.dirty_bytes "0"`), nil},
+		{"one of two, earlier", []string{"vm.dirty_bytes = 268435456"}, map[string]string{early: "vm.dirty_ratio = 15"}, "", nil},
+		{"one of two, 0 already", []string{"vm.dirty_bytes = 268435456"}, map[string]string{late: "vm.dirty_ratio = 0"}, "", nil},
+		{"one of two, which 0 resets", []string{"vm.dirty_background_bytes = 134217728"}, map[string]string{late: "vm.dirty_background_ratio = 0"}, "", rewritten(after(late, "vm.dirty_background_ratio = 0", `vm.dirty_background_bytes "0"`))},
+		{"one of two, which refuses 0", []string{"vm.dirty_background_ratio = 7"}, map[string]string{late: "vm.dirty_background_bytes = 0"}, "", nil},
+		{"two names of one variable", []string{"net.netfilter.nf_conntrack_max = 1000000"}, map[string]string{late: "net.nf_conntrack_max = 65536"}, after(late, "net.nf_conntrack_max = 65536", `net.netfilter.nf_conntrack_max "65536"`), nil},
+		{"two names of one variable, the other way", []string{"net.nf_conntrack_max = 1000000"}, map[string]string{late: "net.netfilter.nf_conntrack_max = 65536"}, after(late, "net.netfilter.nf_conntrack_max = 65536", `net.nf_conntrack_max "65536"`), nil},
+		{"two names of one variable, earlier", []string{"net.netfilter.nf_conntrack_max = 1000000"}, map[string]string{early: "net.nf_conntrack_max = 65536"}, "", nil},
+		{"two names of a limit of inotify", []string{"fs.inotify.max_user_watches = 1000000"}, map[string]string{late: "user.max_inotify_watches = 65536"}, after(late, "user.max_inotify_watches = 65536", `fs.inotify.max_user_watches "65536"`), nil},
+		{"overcommit", []string{"vm.overcommit_kbytes = 100000"}, map[string]string{late: "vm.overcommit_ratio = 40"}, after(late, "vm.overcommit_ratio = 40", `vm.overcommit_kbytes "0"`), nil},
+		// A secret shows as its digest.
+		{"a stable_secret", []string{loEUI64}, map[string]string{late: "net.ipv6.conf.lo.stable_secret = " + secret}, after(late, "net.ipv6.conf.lo.stable_secret = sha256:"+sha256Hex([]byte(secret)), `net.ipv6.conf.lo.addr_gen_mode "2"`), nil},
+		{"the stable_secret of all", []string{loEUI64}, map[string]string{late: "net.ipv6.conf.default.stable_secret = " + secret}, after(late, "net.ipv6.conf.default.stable_secret = sha256:"+sha256Hex([]byte(secret)), `net.ipv6.conf.lo.addr_gen_mode "2"`), nil},
+		{"the stable_secret of another", []string{loEUI64}, map[string]string{late: "net.ipv6.conf.eth0.stable_secret = " + secret}, "", nil},
+
+		// What undoes another sysctl is its own to report, unless it is this one.
+		{"a later line for another sysctl", []string{forward, redirects}, map[string]string{late: noRedirects}, "", nil},
+		{"another sysctl, by ufw", []string{forward, redirects}, ufw("net/ipv4/conf/all/accept_redirects=0\n"), "", nil},
+		{"another sysctl, by tuned", []string{forward, redirects}, tuned(noRedirects + "\n"), "", nil},
+
+		// tend's own drop-ins count as the apply leaves them.
+		{"two sysctls that cannot both hold", []string{noAllForward, forward}, nil, "", nil},
+		{"the drop-in of a sysctl that nothing removes", []string{allForward}, map[string]string{"/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf": noForward}, after("/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf", noForward, `net.ipv4.conf.all.forwarding "0"`), nil},
+		{"a drop-in that is still to change", []string{loNoForward6, "net.ipv6.conf.all.forwarding = 0"}, map[string]string{early: loNoForward6, "/etc/sysctl.d/tend-00-net.ipv6.conf.all.forwarding.conf": forward6}, "", nil},
+		{"a name that tend does not give", []string{allForward}, map[string]string{"/etc/sysctl.d/tend-net.ipv4.ip_forward.conf": noForward}, after("/etc/sysctl.d/tend-net.ipv4.ip_forward.conf", noForward, `net.ipv4.conf.all.forwarding "0"`), nil},
+
+		// Globs, and lines that keep them from a key.
+		{"a glob", []string{forward}, map[string]string{late: glob}, after(late, glob, `net.ipv4.ip_forward "0"`), map[int]string{239: ""}},
+		{"a glob with classes", []string{forward}, map[string]string{late: "net.ipv4.conf.[!d]??.forwarding = 0"}, after(late, "net.ipv4.conf.[!d]??.forwarding = 0", `net.ipv4.ip_forward "0"`), map[int]string{239: ""}},
+		{"a glob that does not match", []string{forward}, map[string]string{late: "net.ipv4.conf.e*.forwarding = 0"}, "", nil},
+		{"an earlier glob", []string{forward}, map[string]string{early: glob}, "", nil},
+		{"a glob, with a line for the other name", []string{forward}, map[string]string{early: allForward, late: glob}, "", nil},
+		{"a glob that is kept from the other name", []string{forward}, map[string]string{early: "-net.ipv4.conf.all.forwarding", late: glob}, "", nil},
+		{"an earlier glob for the key", []string{loOn6, off6}, map[string]string{early: "net.ipv6.conf.l*.disable_ipv6 = 0"}, "", nil},
+		{"an earlier line, taken back", []string{loOn6, off6}, map[string]string{early: loOn6, early2: "-net.ipv6.conf.lo.disable_ipv6"}, "", map[int]string{239: loUndone(early)}},
+		{"a line that takes the drop-in back", []string{forward}, map[string]string{late: "-net.ipv4.ip_forward"}, dropped(late, "net.ipv4.ip_forward"), map[int]string{239: ""}},
+		{"that of a key that nothing changes", []string{"vm.swappiness = 17"}, map[string]string{late: "-vm/swappiness"}, dropped(late, "vm.swappiness"), map[int]string{239: ""}},
+		{"that and the other name", []string{forward}, map[string]string{late: "-net.ipv4.ip_forward\n" + noAllForward}, dropped(late, "net.ipv4.ip_forward"), map[int]string{239: forwardUndone}},
+		{"that and the other name, with the same value", []string{forward}, map[string]string{late: "-net.ipv4.ip_forward\n" + allForward}, "", nil},
+		{"that of another sysctl, which this one then changes", []string{off6, loOn6}, map[string]string{late: "-net.ipv6.conf.lo.disable_ipv6"}, dropped(late, "net.ipv6.conf.lo.disable_ipv6"), map[int]string{239: ""}},
+		{"an earlier one", []string{forward}, map[string]string{early: "-net.ipv4.ip_forward"}, "", nil},
+	} {
+		for _, version := range []int{239, 249, 257} {
+			t.Run(fmt.Sprintf("%s, systemd %d", tc.name, version), func(t *testing.T) {
+				dir := t.TempDir()
+				onPath(t, dir)
+				fakeTool(t, dir, "systemctl", systemctlOf(version))
+				c := &resource.Ctx{Context: t.Context(), Declared: map[string]any{"kernel_module dummy": &KernelModuleSpec{Name: "dummy"}}}
+				var first *SysctlSpec
+				for _, line := range tc.keys {
+					key, value, _ := strings.Cut(line, " = ")
+					s := sysctlSpec(t, key, value)
+					c.Declared["sysctl "+s.Key] = s
+					if first == nil {
+						first = s
+					}
+				}
+				want := tc.want
+				if but, ok := tc.but[version]; ok {
+					want = but
+				}
+				root := t.TempDir()
+				sysctlFiles(t, root, tc.files)
+				if got := errString(sysctlGuard(c, root, first)); got != want {
+					t.Fatalf("error %q\nwant  %q", got, want)
+				}
+			})
+		}
+	}
+
+	// The drop-in of a sysctl that leaves the config can go after this one is
+	// applied. That of one that is forgotten stays, as the case above has it.
+	root := t.TempDir()
+	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf": noForward})
+	c := &resource.Ctx{Context: t.Context(), Removing: map[string]any{"sysctl net.ipv4.ip_forward": sysctlSpec(t, "net.ipv4.ip_forward", "0")}}
+	if err := sysctlGuard(c, root, sysctlSpec(t, "net.ipv4.conf.all.forwarding", "1")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -581,7 +865,7 @@ func TestSysctlSecret(t *testing.T) {
 
 	// A later file's value, in the guard's message.
 	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/zz-x.conf": "net.ipv4.tcp_fastopen_key = " + hostKey + "\n"})
-	err = sysctlGuard(root, s)
+	err = sysctlGuard(&resource.Ctx{Context: t.Context()}, root, s)
 	if err == nil || strings.Contains(err.Error(), hostKey) || !strings.Contains(err.Error(), digest(hostKey)) {
 		t.Fatalf("error %v", err)
 	}

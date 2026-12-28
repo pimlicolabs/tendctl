@@ -586,6 +586,238 @@ func TestSysctlLaterFileWins(t *testing.T) {
 	})
 }
 
+// sysctlConfigOf is a config with a sysctl for each "key = value".
+func sysctlConfigOf(h *host, lines ...string) *graph.Graph {
+	h.t.Helper()
+	var src strings.Builder
+	for i, line := range lines {
+		key, value, _ := strings.Cut(line, " = ")
+		fmt.Fprintf(&src, "sysctl \"k%d\" {\n  key   = %q\n  value = %q\n}\n", i, key, value)
+	}
+	return h.graph(src.String())
+}
+
+// bootSysctls gives the keys of the start, each "path = value", what the kernel
+// starts with, and does what boot does.
+func bootSysctls(h *host, start ...string) {
+	h.t.Helper()
+	for _, line := range start {
+		path, value, _ := strings.Cut(line, " = ")
+		h.sh("echo " + quote(value) + " > /proc/sys/" + path)
+	}
+	// Without the reset systemd refuses the sixth start in ten seconds.
+	h.sh("systemctl reset-failed systemd-sysctl; systemctl restart systemd-sysctl")
+}
+
+// systemd-sysctl writes a key that two files give one value in the place of
+// the first. One of someone else then comes before tend's drop-in for a key
+// that changes this one, or before another file that does, and tend's drop-in
+// does not count: the apply fails, naming the line, until it is gone.
+func TestSysctlEarlierLineAtBoot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const early, between = "/etc/sysctl.d/60-tend-fixture.conf", "/etc/sysctl.d/70-tend-fixture.conf"
+		h.fixture("true", "rm -f "+early+" "+between)
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv4/conf/lo/forwarding", "net/ipv6/conf/all/disable_ipv6", "net/ipv6/conf/lo/disable_ipv6")
+		start := []string{"net/ipv4/ip_forward = 1", "net/ipv4/ip_forward = 0", "net/ipv6/conf/all/disable_ipv6 = 0"}
+		for _, tc := range []struct {
+			name            string
+			config          []string
+			early, between  string
+			key, want, boot string // the path that a boot gives another value than the config
+			by              string // what does so
+		}{
+			{"IPv6 off but on the loopback interface",
+				[]string{"net.ipv6.conf.all.disable_ipv6 = 1", "net.ipv6.conf.lo.disable_ipv6 = 0"},
+				"net.ipv6.conf.lo.disable_ipv6 = 0", "",
+				"net/ipv6/conf/lo/disable_ipv6", "0", "1",
+				`/etc/sysctl.d/tend-00-net.ipv6.conf.all.disable_ipv6.conf sets net.ipv6.conf.all.disable_ipv6 = "1"`},
+			{"forwarding but on the loopback interface",
+				[]string{"net.ipv4.conf.lo.forwarding = 0", "net.ipv4.ip_forward = 1"},
+				"-net/ipv4/conf/lo/forwarding=0", "",
+				"net/ipv4/conf/lo/forwarding", "0", "1",
+				`/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf sets net.ipv4.ip_forward = "1"`},
+			{"a file between that turns forwarding off",
+				[]string{"net.ipv4.ip_forward = 1"},
+				"net.ipv4.ip_forward = 1", "net.ipv4.conf.all.forwarding = 0",
+				"net/ipv4/ip_forward", "1", "0",
+				between + ` sets net.ipv4.conf.all.forwarding = "0"`},
+		} {
+			g := sysctlConfigOf(h, tc.config...)
+			files := func() {
+				h.sh("echo '" + tc.early + "' > " + early)
+				if tc.between != "" {
+					h.sh("echo '" + tc.between + "' > " + between)
+				}
+			}
+			// That a boot does it.
+			h.apply(g)
+			files()
+			bootSysctls(h, start...)
+			if got := live(h, tc.key); got != tc.boot {
+				t.Fatalf("%s: a boot makes %s %q, want %q", tc.name, tc.key, got, tc.boot)
+			}
+			h.sh("rm -f " + early + " " + between)
+			h.apply(h.graph(""))
+
+			files()
+			key := strings.ReplaceAll(tc.key, "/", ".")
+			want := fmt.Sprintf(`%s sets %s = %q as tend's drop-in does, so at boot the key is set there alone, before %s (which makes %s %q): remove that line from %s, or mask the file with a symlink to /dev/null at %s`,
+				early, key, tc.want, tc.by, key, tc.boot, early, early)
+			if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: error %v, want %q", tc.name, err, want)
+			}
+			if got := sysctlOut(h, "ls /etc/sysctl.d | grep '^tend-' || true"); got != "" {
+				t.Fatalf("%s: drop-ins were written: %s", tc.name, got)
+			}
+			if len(tc.config) == 2 {
+				// Alone the key keeps its value. The sysctl that undoes it at
+				// boot then fails, though this one has nothing to change.
+				h.apply(sysctlConfigOf(h, key+" = "+tc.want))
+				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s, the second sysctl added: error %v, want %q", tc.name, err, want)
+				}
+			}
+
+			h.sh("rm " + early)
+			h.apply(g)
+			bootSysctls(h, start...)
+			if got := live(h, tc.key); got != tc.want {
+				t.Fatalf("%s: without the line a boot makes %s %q, want %q", tc.name, tc.key, got, tc.want)
+			}
+			sysctlNoChange(t, h.plan(g))
+			h.sh("rm -f " + between)
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// A drop-in sorting after tend's that sets a key which changes the resource's,
+// by its name or a glob, or that takes tend's line back, wins at boot too: the
+// apply fails. So it does for the key itself where another sysctl of the config
+// changes it.
+func TestSysctlLaterRelatedKey(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const later = "/etc/sysctl.d/zz-tend-fixture.conf"
+		h.fixture("true", "rm -f "+later)
+		h.sh("modprobe nf_conntrack")
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv6/conf/all/disable_ipv6", "net/ipv6/conf/lo/disable_ipv6", "net/netfilter/nf_conntrack_max")
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		keepLive(h, "vm/dirty_ratio")
+		var version int
+		if out := sysctlOut(h, "systemctl --version"); !strings.HasPrefix(out, "systemd ") {
+			t.Fatalf("systemctl --version: %q", out)
+		} else if _, err := fmt.Sscanf(out, "systemd %d", &version); err != nil {
+			t.Fatal(err)
+		}
+		start := []string{"net/ipv4/ip_forward = 0", "vm/dirty_ratio = 20", "net/ipv6/conf/all/disable_ipv6 = 0", "net/netfilter/nf_conntrack_max = 65536"}
+		const after = " and is applied after tend's drop-in at boot"
+		for _, tc := range []struct {
+			config         []string
+			line           string
+			key, want, got string // the path that a boot gives another value; "" when it does not
+			err            string // what the line does, as the error says it
+		}{
+			{[]string{"net.ipv4.ip_forward = 1"}, "net.ipv4.conf.all.forwarding = 0", "net/ipv4/ip_forward", "1", "0",
+				`sets net.ipv4.conf.all.forwarding = "0" (which makes net.ipv4.ip_forward "0")` + after},
+			{[]string{"net.ipv4.ip_forward = 1"}, "net.ipv4.conf.*.forwarding = 0", "net/ipv4/ip_forward", "1", "0",
+				`sets net.ipv4.conf.*.forwarding = "0" (which makes net.ipv4.ip_forward "0")` + after},
+			{[]string{"net.ipv4.ip_forward = 1"}, "net.ipv4.conf.all.forwarding = 1", "net/ipv4/ip_forward", "1", "", ""},
+			{[]string{"net.ipv4.ip_forward = 1"}, "-net.ipv4.ip_forward", "net/ipv4/ip_forward", "1", "0",
+				"has the line -net.ipv4.ip_forward, which takes tend's drop-in out of what is applied at boot"},
+			{[]string{"vm.dirty_bytes = 268435456"}, "vm.dirty_ratio = 15", "vm/dirty_bytes", "268435456", "0",
+				`sets vm.dirty_ratio = "15" (which makes vm.dirty_bytes "0")` + after},
+			{[]string{"vm.dirty_bytes = 268435456"}, "vm.dirty_ratio = 0", "vm/dirty_bytes", "268435456", "", ""},
+			{[]string{"net.netfilter.nf_conntrack_max = 100000"}, "net.nf_conntrack_max = 70000", "net/netfilter/nf_conntrack_max", "100000", "70000",
+				`sets net.nf_conntrack_max = "70000" (which makes net.netfilter.nf_conntrack_max "70000")` + after},
+			{[]string{"net.ipv6.conf.lo.disable_ipv6 = 0", "net.ipv6.conf.all.disable_ipv6 = 1"}, "net.ipv6.conf.lo.disable_ipv6 = 1", "net/ipv6/conf/lo/disable_ipv6", "0", "1",
+				`sets net.ipv6.conf.lo.disable_ipv6 = "1"` + after},
+		} {
+			if version < 245 {
+				if strings.HasPrefix(tc.line, "-") {
+					continue // it leaves the line out, and then fails
+				}
+				if strings.Contains(tc.line, "*") {
+					tc.got = "" // it reads no globs
+				}
+			}
+			g := sysctlConfigOf(h, tc.config...)
+			h.apply(g)
+			h.sh("echo '" + tc.line + "' > " + later)
+			bootSysctls(h, start...)
+			atBoot := tc.want
+			if tc.got != "" {
+				atBoot = tc.got
+			}
+			if got := live(h, tc.key); got != atBoot {
+				t.Fatalf("%s with %s: a boot makes it %q, want %q", tc.config, tc.line, got, atBoot)
+			}
+			h.apply(h.graph(""))
+
+			if tc.got == "" {
+				h.apply(g)
+				wantLive(h, tc.key, tc.want)
+			} else {
+				bootSysctls(h, start...) // as the file alone leaves it
+				before := live(h, tc.key)
+				want := later + " " + tc.err + ": remove that line, or mask the file with a symlink to /dev/null at " + later
+				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s with %s: error %v, want %q", tc.config, tc.line, err, want)
+				}
+				wantLive(h, tc.key, before)
+				if got := sysctlOut(h, "ls /etc/sysctl.d | grep '^tend-' || true"); got != "" {
+					t.Fatalf("%s with %s: a drop-in was written: %s", tc.config, tc.line, got)
+				}
+			}
+			h.sh("rm " + later)
+			h.apply(g)
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// The drop-in of a sysctl that is replaced is still there when the new one is
+// applied, and does not count. That of one that was forgotten stays on the host:
+// it undoes another at boot as any file does.
+func TestSysctlDropInOfAnother(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const forgotten = "/etc/sysctl.d/tend-vm.dirty_ratio.conf"
+		h.fixture("true", "rm -f "+forgotten)
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects")
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		keepLive(h, "vm/dirty_ratio")
+
+		h.apply(sysctlConfigOf(h, "net.ipv4.ip_forward = 0"))
+		g := sysctlConfigOf(h, "net.ipv4.conf.all.forwarding = 1")
+		if got := summary(h.apply(g)); got != "sysctl.k0:replace" {
+			t.Fatalf("plan: %s", got)
+		}
+		bootSysctls(h, "net/ipv4/ip_forward = 0")
+		wantLive(h, "net/ipv4/ip_forward", "1")
+		h.apply(h.graph(""))
+
+		h.apply(sysctlConfigOf(h, "vm.dirty_ratio = 15"))
+		h.apply(h.graph(`
+removed {
+  from      = sysctl.k0
+  on_remove = "forget"
+}`))
+		g = sysctlConfigOf(h, "vm.dirty_bytes = 268435456")
+		const want = forgotten + ` sets vm.dirty_ratio = "15" (which makes vm.dirty_bytes "0") and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at ` + forgotten
+		if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %v, want %q", err, want)
+		}
+		wantLive(h, "vm/dirty_bytes", "0")
+		h.sh("rm " + forgotten)
+		h.apply(g)
+		bootSysctls(h, "vm/dirty_ratio = 20")
+		wantLive(h, "vm/dirty_bytes", "268435456")
+	})
+}
+
 // A drop-in that cannot be written fails the update, with the live value
 // set: the next plan shows both, and the next apply converges.
 func TestSysctlFailedUpdate(t *testing.T) {
@@ -612,22 +844,40 @@ func TestSysctlFailedUpdate(t *testing.T) {
 	})
 }
 
+// enableUfw enables ufw, which it installs for the test where it is missing, or
+// skips the test where ufw is in use. The values that its sysctl file sets come
+// back after the test.
+func enableUfw(h *host) {
+	h.t.Helper()
+	if h.root("command -v ufw").Run() != nil {
+		if h.family == "rhel" {
+			if h.os.ID != "fedora" {
+				h.install("epel-release")
+			}
+			kmModulesExtra(h)
+			// Its ufw.conf says that it is enabled from the start.
+			h.fixture("dnf install -y -q ufw >/dev/null && ufw --force disable", "dnf remove -y -q ufw >/dev/null; rm -rf /etc/ufw")
+		} else {
+			fwInstall(h)
+		}
+	}
+	if status := sysctlOut(h, "ufw status"); !strings.Contains(status, "Status: inactive") {
+		h.t.Skipf("ufw is not inactive; an active firewall is left alone: %s", status)
+	}
+	// The unit of a new ufw does not run. Started once ufw is enabled, it would find
+	// the firewall on and apply nothing.
+	h.fixture(`sed -n 's/^\([a-z][^=#]*\)=.*/\1/p' /etc/ufw/sysctl.conf | xargs sysctl -e > /var/tmp/tend-ufw-saved.conf && systemctl start ufw && ufw allow 22/tcp && ufw --force enable`,
+		"ufw --force disable; ufw --force delete allow 22/tcp; sysctl -e -q -p /var/tmp/tend-ufw-saved.conf; rm -f /var/tmp/tend-ufw-saved.conf")
+}
+
 // ufw applies its sysctl file at each start while it is enabled, after
 // tend's drop-in at boot.
 func TestSysctlUfw(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.root("command -v ufw").Run() != nil {
-			t.Skip("no ufw")
-		}
-		if status := sysctlOut(h, "ufw status"); !strings.Contains(status, "Status: inactive") {
-			t.Skipf("ufw is not inactive; an active firewall is left alone: %s", status)
-		}
 		const key = "net.ipv4.icmp_ignore_bogus_error_responses"
 		const path = "net/ipv4/icmp_ignore_bogus_error_responses"
 		const dropIn = "/etc/sysctl.d/tend-" + key + ".conf"
-		// The values ufw's file sets come back afterwards.
-		h.fixture(`sed -n 's/^\([a-z][^=#]*\)=.*/\1/p' /etc/ufw/sysctl.conf | xargs sysctl -e > /var/tmp/tend-ufw-saved.conf && ufw allow 22/tcp && ufw --force enable`,
-			"ufw --force disable; ufw --force delete allow 22/tcp; sysctl -e -q -p /var/tmp/tend-ufw-saved.conf; rm -f /var/tmp/tend-ufw-saved.conf")
+		enableUfw(h)
 		cfg := func(value string) *graph.Graph {
 			return h.graph(`
 sysctl "u" {
@@ -661,6 +911,63 @@ sysctl "u" {
 		h.apply(h.graph(""))
 		if h.exists(dropIn) {
 			t.Fatal("the drop-in is left")
+		}
+	})
+}
+
+// A glob in ufw's sysctl file sets each key it matches that the file does not
+// name, where the sysctl that ufw runs applies globs: the apply fails, as it does
+// for a line with the key. That of Ubuntu 22.04 and of EL8 ignores it, and so does
+// the apply.
+func TestSysctlUfwGlob(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const file, saved = "/etc/ufw/sysctl.conf", "/var/tmp/tend-ufw-sysctl.conf"
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "net/ipv4/conf/all/send_redirects")
+		enableUfw(h)
+		h.fixture("cp -p "+file+" "+saved, "mv "+saved+" "+file)
+		globs := h.os.VersionID != "22.04" && !strings.HasPrefix(h.os.VersionID, "8.")
+		// Without the reset systemd refuses the sixth start in ten seconds.
+		const restart = "systemctl reset-failed ufw; systemctl restart ufw"
+		for _, tc := range []struct {
+			key, path string
+			lines     []string
+			err       string // what the glob does, as the error says it; "" for nothing
+		}{
+			{"net.ipv4.ip_forward", "net/ipv4/ip_forward", []string{"net/ipv4/conf/*/forwarding=0"},
+				`net.ipv4.conf.*.forwarding = "0" (which makes net.ipv4.ip_forward "0")`},
+			{"net.ipv4.conf.all.send_redirects", "net/ipv4/conf/all/send_redirects", []string{"net/ipv4/conf/al*/send_redirects=0"},
+				`net.ipv4.conf.al*.send_redirects = "0"`},
+			{"net.ipv4.ip_forward", "net/ipv4/ip_forward", []string{"net/ipv4/conf/*/forwarding=0", "net/ipv4/conf/all/forwarding=1"}, ""},
+		} {
+			if !globs {
+				tc.err = ""
+			}
+			for _, line := range tc.lines {
+				h.sh("echo '" + line + "' >> " + file)
+			}
+			h.sh("echo 1 > /proc/sys/" + tc.path + "; " + restart)
+			undone := "1"
+			if tc.err != "" {
+				undone = "0"
+			}
+			if got := live(h, tc.path); got != undone {
+				t.Fatalf("%s with %s: a start of ufw makes it %s, want %s", tc.key, tc.lines, got, undone)
+			}
+
+			g := sysctlConfigOf(h, tc.key+" = 1")
+			if tc.err != "" {
+				want := file + " sets " + tc.err + " and ufw applies it at each start, after tend's drop-in: remove that line there"
+				if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s with %s: error %v, want %q", tc.key, tc.lines, err, want)
+				}
+				wantLive(h, tc.path, "0")
+				h.sh("cp -p " + saved + " " + file)
+			}
+			h.apply(g)
+			h.sh(restart)
+			sysctlNoChange(t, h.plan(g))
+			h.apply(h.graph(""))
+			h.sh("cp -p " + saved + " " + file)
 		}
 	})
 }

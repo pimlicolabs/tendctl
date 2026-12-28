@@ -610,8 +610,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
 		if key := rec.Type + " " + rec.ID; ok && !forgets(rec) && ids[key] == "" {
-			if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
-				c.Removing[key] = spec
+			if spec, err := t.Decode(rec.Spec); err == nil {
+				// A setting stays, but not the files that tend wrote for it.
+				files, _ := t.OwnedFiles(c, spec)
+				if !t.IsSetting(c, spec) || len(files) > 0 && !t.IsAbsent(spec) {
+					c.Removing[key] = spec
+				}
 			}
 		}
 		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || holds[names.records[rec]] {
