@@ -653,6 +653,7 @@ locale "all" {
 		if got := summary(h.plan(cfg)); got != creates {
 			t.Fatalf("without the package: %s", got)
 		}
+		h.unread(cfg, "locales is not installed", "locale.all")
 		if got := summary(h.apply(h.graph(removed("locale.all", "delete")))); got != "locale.all:delete apt_package.locales:delete file.list:delete" {
 			t.Fatalf("got %s", got)
 		}

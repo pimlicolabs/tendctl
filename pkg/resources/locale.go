@@ -105,7 +105,9 @@ func (localeImpl) Read(c *resource.Ctx, s *LocaleSpec) (localeObserved, bool, er
 		if err != nil {
 			return o, false, err
 		}
-		c.Unseen = gone
+		if gone {
+			c.Unseen, c.Unmet.Now = true, "locales is not installed"
+		}
 		_, enabled := genLine(content, id, true)
 		o.Enabled = &enabled
 		if _, listed := genLine(content, id, false); !listed {
