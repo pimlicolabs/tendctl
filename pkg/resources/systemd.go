@@ -468,12 +468,23 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 // relink one that is enabled gets the links of a changed [Install] section.
 // When that fails, the file that was there goes back, or none, with the links
 // there were, and the unit runs as cur shows it: a service stays up, and the
-// next apply does not adopt what a failed one left.
+// next apply does not adopt what a failed one left. A socket that starts with the
+// file it had goes down again when what stopped for it does not start beside it.
 func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink bool) error {
-	start := &socketStart{}
+	start, err := newSocketStart(c, s)
+	if err != nil {
+		return err
+	}
 	if s.UnitFile == "" || cur.UnitSHA256 == sha256Hex([]byte(s.UnitFile)) {
-		err := convergeUnit(c, s, nil, start)
-		return errors.Join(err, start.again(c, s))
+		err = convergeUnit(c, s, nil, start)
+		if err == nil {
+			err = start.again(c, s)
+		}
+		if err == nil || len(start.stopped) == 0 {
+			return err
+		}
+		halted := start.halt(c, s)
+		return errors.Join(err, halted, start.again(c, s))
 	}
 	change := &unitChange{undo: func() error { return nil }}
 	if relink {
@@ -484,10 +495,6 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 		if err := change.compareInstall(c, s.Name, old, []byte(s.UnitFile)); err != nil {
 			return err
 		}
-	}
-	var err error
-	if start.former, err = socketServices(c, s); err != nil {
-		return err
 	}
 	putBack, err := saveUnitFile(s.unitPath())
 	if err != nil {
@@ -806,6 +813,10 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 	if !ignored && !*s.Running {
 		return nil
 	}
+	start, err := newSocketStart(c, s)
+	if err != nil {
+		return err
+	}
 	props, err := showReloaded(c, s)
 	if err != nil || ignored && !unitUp(props) {
 		return err
@@ -816,7 +827,6 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 		_, err = s.systemctl(c, "reload", s.Name)
 		return err
 	}
-	start := &socketStart{}
 	err = start.run(c, s, "restart")
 	return errors.Join(err, start.again(c, s))
 }
@@ -844,14 +854,17 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 			return err
 		}
 	}
+	start, err := newSocketStart(c, s)
+	if err != nil {
+		return err
+	}
 	if err := stopUnit(c, s); err != nil {
 		return err
 	}
 	if staying(c, s.unitPath()) || forgottenFile(c, s.unitPath()) {
 		return nil // another resource's file, which stays
 	}
-	start := &socketStart{}
-	err := replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start)
+	err = replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start)
 	return errors.Join(err, start.again(c, s))
 }
 

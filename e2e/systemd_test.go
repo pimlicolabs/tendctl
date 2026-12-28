@@ -1839,6 +1839,109 @@ systemd_service "socket" {
 	})
 }
 
+// A socket whose file is not tend's, such as a package's, for a running service that
+// does not start beside it: the socket goes down again and the service runs on. It is
+// still to start in the next plan.
+func TestSystemdServiceSocketBesideItsService(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture(`cd /etc/systemd/system
+printf '[Service]\nExecStartPre=/usr/bin/test ! -S /run/tend-own.sock\nExecStart=/usr/bin/sleep 10001\n' > tend-own.service
+printf '[Socket]\nListenStream=/run/tend-own.sock\nRemoveOnStop=yes\n' > tend-own.socket
+systemctl daemon-reload; systemctl start tend-own.service`,
+			`systemctl stop tend-own.socket tend-own.service; rm -f /etc/systemd/system/tend-own.service /etc/systemd/system/tend-own.socket; systemctl daemon-reload`)
+		g := h.graph(`
+systemd_service "socket" {
+  name    = "tend-own.socket"
+  enabled = false
+}`)
+		for i := range 3 {
+			if got := summary(h.plan(g)); got != "systemd_service.socket:create" {
+				t.Fatalf("plan %d: %q", i, got)
+			}
+			logs, err := mountApplyLogs(h, g)
+			if err == nil || !strings.Contains(err.Error(), "tend-own.service") {
+				t.Fatalf("apply %d: %v", i, err)
+			}
+			if want := "tend takes back its change to tend-own.socket"; !strings.Contains(logs, want) {
+				t.Errorf("no %q in the log:\n%s", want, logs)
+			}
+			if got := h.sh("systemctl is-active tend-own.socket tend-own.service || true"); got != "inactive\nactive\n" {
+				t.Fatalf("after apply %d: the socket and the service: %q", i, got)
+			}
+		}
+	})
+}
+
+// A socket gets another service without a new unit_file: from a file resource, while
+// it runs and while it is down, and from a package's file that tend's hid. The one it
+// had stops for it too, since that has the address open.
+func TestSystemdServiceSocketGetsAnotherService(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const pkg = "/usr/lib/systemd/system/tend-next-pkg.socket"
+		h.fixture(`cd /etc/systemd/system
+for n in a b; do printf '[Service]\nExecStart=/usr/bin/sleep 10001\n' > tend-next-$n.service; done
+printf '[Socket]\nListenStream=127.0.0.1:18126\nService=tend-next-a.service\n[Install]\nWantedBy=sockets.target\n' > `+pkg+`
+systemctl daemon-reload`,
+			`systemctl daemon-reload; systemctl disable --now tend-next-pkg.socket; systemctl stop tend-next.socket tend-next-a.service tend-next-b.service
+cd /etc/systemd/system; rm -f tend-next-a.service tend-next-b.service sockets.target.wants/tend-next.socket `+pkg+`; systemctl daemon-reload`)
+		cfg := func(service string) *graph.Graph {
+			return h.graph(`
+file "unit" {
+  path    = "/etc/systemd/system/tend-next.socket"
+  content = "[Socket]\nListenStream=127.0.0.1:18125\nService=tend-next-` + service + `.service\n[Install]\nWantedBy=sockets.target\n"
+}
+
+systemd_service "socket" {
+  name         = "tend-next.socket"
+  restarted_by = file.unit
+}`)
+		}
+		// only starts one of the services, with what the sockets that run have open.
+		only := func(service string) (pid string) {
+			t.Helper()
+			h.sh("systemctl stop tend-next-a.service tend-next-b.service; systemctl start tend-next-" + service + ".service")
+			return h.sh("systemctl show -p MainPID --value tend-next-" + service + ".service")
+		}
+		// check: the socket has one service, and the other one, which it had, runs anew.
+		check := func(what, socket, service, had, pid string) {
+			t.Helper()
+			if got := h.sh("systemctl is-active " + socket + "; systemctl show -p Triggers --value " + socket); got != "active\ntend-next-"+service+".service\n" {
+				t.Fatalf("%s: the socket and its service: %q", what, got)
+			}
+			if got := h.sh("systemctl show -p MainPID --value tend-next-" + had + ".service"); got == pid || got == "0\n" {
+				t.Fatalf("%s: the service it had: process %q, before %q", what, got, pid)
+			}
+		}
+
+		h.apply(cfg("a"))
+		pid := only("a")
+		if got := summary(h.apply(cfg("b"))); got != "file.unit:update systemd_service.socket:trigger" {
+			t.Fatalf("plan: %s", got)
+		}
+		check("a trigger", "tend-next.socket", "b", "a", pid)
+
+		pid = only("b")
+		h.sh("systemctl stop tend-next.socket")
+		if got := summary(h.apply(cfg("a"))); got != "file.unit:update systemd_service.socket:update" {
+			t.Fatalf("plan: %s", got)
+		}
+		check("a start", "tend-next.socket", "a", "b", pid)
+
+		hiding := func(unitFile string) *graph.Graph {
+			return h.graph(`
+systemd_service "socket" {
+  name = "tend-next-pkg.socket"
+` + unitFile + `
+}`)
+		}
+		h.apply(hiding(`  unit_file = "[Socket]\nListenStream=127.0.0.1:18126\nService=tend-next-b.service\n[Install]\nWantedBy=sockets.target\n"`))
+		h.apply(hiding(""))
+		pid = only("b")
+		h.apply(h.graph(""))
+		check("a package's file", "tend-next-pkg.socket", "a", "b", pid)
+	})
+}
+
 // systemd forgets a socket that does not run and that nothing enables, and then
 // cannot reset its count of starts.
 func TestSystemdServiceSocketNotEnabled(t *testing.T) {

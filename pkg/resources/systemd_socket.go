@@ -14,14 +14,21 @@ import (
 // service stops for it, and starts again after. A unit that is no socket just
 // starts.
 type socketStart struct {
-	// former are the services that the socket started with its old file. They have
-	// its address open.
+	// former are the services that the socket started with the file that systemd read
+	// before. They have its address open.
 	former []string
 	// stopped are the units that ran and may have stopped for the socket, first
 	// those that start a service.
 	stopped []string
 	// left are the ones of stopped that only a former service brings.
 	left []string
+}
+
+// newSocketStart comes before anything that makes systemd read the unit's file again:
+// after that, systemd no longer tells which services the socket had.
+func newSocketStart(c *resource.Ctx, s *SystemdServiceSpec) (*socketStart, error) {
+	former, err := socketServices(c, s)
+	return &socketStart{former: former}, err
 }
 
 // run starts or restarts the unit. What stopped for it starts with again.
@@ -76,15 +83,15 @@ func (st *socketStart) again(c *resource.Ctx, s *SystemdServiceSpec) error {
 	return errors.Join(errs...)
 }
 
-// halt stops the socket for its old file to go back, and with it what run
-// stopped and the services that the new file named: a connection can have started
+// halt stops the socket, for tend to take back what it changed, and with it what run
+// stopped and the services that the socket starts now: a connection can have started
 // them since.
 func (st *socketStart) halt(c *resource.Ctx, s *SystemdServiceSpec) error {
 	halted := haltUnit(c, s)
 	if len(st.stopped) == 0 {
 		return halted
 	}
-	st.left = nil // the socket gets its former services back
+	st.left = nil // a former service that does not start is an error now
 	units := slices.Clone(st.stopped)
 	services, err := socketServices(c, s)
 	for _, unit := range services {
@@ -92,7 +99,7 @@ func (st *socketStart) halt(c *resource.Ctx, s *SystemdServiceSpec) error {
 			units = append(units, unit)
 		}
 	}
-	c.Logf("stopping %s: the old file of %s goes back", strings.Join(units, ", "), s.Name)
+	c.Logf("stopping %s: tend takes back its change to %s", strings.Join(units, ", "), s.Name)
 	return errors.Join(halted, err, st.stop(c, s, units))
 }
 
