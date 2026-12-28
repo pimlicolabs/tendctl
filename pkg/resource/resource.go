@@ -376,7 +376,7 @@ type Triggered[S any] interface {
 // only restart.
 //
 // TriggerActions declares them, the weakest first: each does everything that
-// those before it do. Of those that fire in one apply, only the last in this
+// those before it do. Of those that fire together, only the last in this
 // order runs. Two of which neither covers the other cannot both be actions of
 // one type. Trigger runs the one with the name.
 type NamedTriggers[S any] interface {
@@ -420,8 +420,9 @@ type DeleteLast interface{ DeleteLast() }
 // record is otherwise removed before a resource whose triggered_by lists it is
 // applied, so that the trigger's action does not find the old beside the new.
 // One of this type, or of a DeleteLast type, is removed after the resources in
-// the config are applied, and what it depends on after it: that action can be
-// the restart that lets go of it, and a later resource the other one.
+// the config are applied and all actions have run, and what it depends on after
+// it: that action can be the restart that lets go of it, and a later resource the
+// other one.
 type DeleteUnused interface{ DeleteUnused() }
 
 // NeedsSystemd marks a type none of whose resources can be applied where

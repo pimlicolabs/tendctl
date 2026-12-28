@@ -102,8 +102,17 @@ Three types name their trigger actions. They take an argument for each in place 
 - [`supervisor_program`](/docs/reference/resources/supervisor_program/#trigger-actions)
   sends the program a signal for `signaled_by` and restarts it for `restarted_by`.
 
-When both fire in one apply, only the restart runs, since it covers the other. A
-resource that leaves the config fires what it did before.
+When both fire together, only the restart runs, since it covers the other. An apply
+runs both only when the second comes at its end, as described below. A resource that
+leaves the config fires what it did before.
+
+What you stop listing still fires the action in the edit that changes it, also
+under a new name, or when a resource of another type takes its path. Nothing orders
+the two any more, though. If this resource comes first, the action runs at the end
+of the apply, after all other changes and so after what depends on this resource.
+The plan shows it there. If something else fired the action before, it runs a second
+time. A check that depends on this resource and needs the action fails in that apply.
+The next one runs the action first.
 
 The action does not run when a listed resource is only adopted, as the config says
 it already, or when tend itself starts this resource after the change. If the apply
