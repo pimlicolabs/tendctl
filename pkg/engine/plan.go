@@ -61,7 +61,8 @@ type Change struct {
 	// Import is set when an import makes what exists on the host tend's own.
 	Import bool `json:"import,omitempty"`
 	// Setting is set for a value the host always has: there is nothing to
-	// adopt, and removing it leaves the value.
+	// adopt, and removing it leaves the value. A removal that deletes what tend
+	// made for one (resource.Deleter) does not have it.
 	Setting bool `json:"setting,omitempty"`
 	// Absent is set when the resource keeps what is at its paths off the host:
 	// Diff then has what is there now, to be deleted, and is empty when nothing
@@ -495,10 +496,37 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// purge deletes what it left, in the same apply. Nor is one whose removal
 	// keeps it (holds). A path only records leaving the config hold is also in
 	// c.Leaving: their removal deletes it, so it keeps no directory above it in
-	// place. Records an item goes on with have its path, so they add nothing,
+	// place. One that the type leaves there (resource.Deleter) is in c.Leaving
+	// alone when its record goes before all items (goesFirst), so that the purge
+	// deletes what is left of it. Otherwise the purge could come first, and delete
+	// what the record's removal needs, or one before it: it leaves the path to the
+	// next apply. That keeps only the path itself: a directory above it that
+	// nothing manages is still purged with all that is in it.
+	// Records an item goes on with have its path, so they add nothing,
 	// and neither does one that kept its path clear: its removal deletes
 	// nothing.
 	c.Leaving, c.Absent, c.Removing = map[string]bool{}, map[string]bool{}, map[string]any{}
+	before := sync.OnceValue(func() map[*state.Record][]*state.Record {
+		goesOn := func(rec *state.Record) bool { return taken[rec] && ids[rec.Type+" "+rec.ID] != "" }
+		return removedBefore(c, slices.DeleteFunc(allRecords(st), goesOn), e.Registry)
+	})
+	// goesFirst reports whether rec is removed before every item, whatever those
+	// find on the host. A replaced record is not, nor one of an earlier apply, a
+	// prior or one of a resource.DeleteLast type. One that claims no path may have
+	// to wait for its tool (waitsForRepair), unless it is forgotten. What is
+	// removed after any of these waits with it.
+	first := map[*state.Record]bool{}
+	var goesFirst func(rec *state.Record) bool
+	goesFirst = func(rec *state.Record) bool {
+		if _, ok := first[rec]; !ok {
+			first[rec] = false // a cycle ends here
+			t := e.Registry[rec.Type]
+			first[rec] = t != nil && (t.ClaimsPath || forgets(rec)) && !t.DeletesLast() && !taken[rec] &&
+				byAddr[rec.Address] == nil && st.Resources[rec.Address] == rec &&
+				!slices.ContainsFunc(before()[rec], func(other *state.Record) bool { return !goesFirst(other) })
+		}
+		return first[rec]
+	}
 	for _, it := range items {
 		for _, p := range it.paths {
 			names.mark(c.Managed, p)
@@ -518,6 +546,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			continue
 		}
 		names.mark(c.Leaving, rec.ID)
+		if deletes, err := t.Deletes(c, rec); err == nil && !deletes && goesFirst(rec) {
+			continue
+		}
 		names.mark(c.Managed, rec.ID)
 	}
 	// What a spec hid when it was last applied is on the host until the
@@ -639,7 +670,18 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
 		imports := it.exists && !it.setting && it.imp != nil
 		wasSetting := it.continues() && e.isSetting(c, it.rec)
-		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, made)
+		ours := made
+		if adopts && wasSetting {
+			// The files are also tend's when removing the setting would have
+			// deleted them, as a unit file whose unit_file left the config and is
+			// back now.
+			leaves, err := e.leavesValue(names.without(c, it.paths), it.rec)
+			if err != nil {
+				return nil, err
+			}
+			ours = func(file string) bool { return !leaves || made(file) }
+		}
+		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, ours)
 		it.ownership, it.found = state.Owned, state.Owned
 		if adopts && !imports && !takesOver {
 			it.ownership = state.Adopted
@@ -779,6 +821,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			ch.ID = e.shownRecord(c, t, rec)
 		}
 		on := onRemove(rec)
+		if on != graph.OnRemoveForget {
+			var err error
+			if ch.Setting, err = e.leavesValue(c, rec); err != nil {
+				return ch, err
+			}
+		}
 		switch {
 		case on == graph.OnRemoveForget:
 			ch.Action = Forget
@@ -1421,6 +1469,20 @@ func (e *Engine) isSetting(c *resource.Ctx, rec *state.Record) bool {
 	return err == nil && t.IsSetting(c, spec)
 }
 
+// leavesValue reports whether removing rec leaves a value that the host always
+// has: rec is a setting, and tend made nothing that its removal deletes
+// (resource.Deleter).
+func (e *Engine) leavesValue(c *resource.Ctx, rec *state.Record) (bool, error) {
+	if !e.isSetting(c, rec) {
+		return false, nil
+	}
+	deletes, err := e.Registry[rec.Type].Deletes(c, rec)
+	if err != nil {
+		return false, fmt.Errorf("%s: what removing it deletes: %w", rec.Address, err)
+	}
+	return !deletes, nil
+}
+
 // wasAbsent reports whether rec, by the spec it was last applied with, kept
 // what is at its paths off the host.
 func (e *Engine) wasAbsent(rec *state.Record) bool {
@@ -1820,37 +1882,11 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		}
 		return strings.Compare(recKey(a), recKey(b))
 	})
-	// before maps a record to those removed before it, after to those
-	// removed after it.
-	before := map[*state.Record][]*state.Record{}
-	after := map[*state.Record][]*state.Record{}
-	precedes := func(r, other *state.Record) {
-		before[other] = append(before[other], r)
-		after[r] = append(after[r], other)
-	}
-	byName := map[string][]*state.Record{} // by each of their graph.Names
-	atPath := map[string][]*state.Record{}
+	// after maps a record to those removed after it.
+	before, after := removedBefore(c, recs, types), map[*state.Record][]*state.Record{}
 	for _, r := range recs {
-		for _, n := range graph.Names(r.Address) {
-			byName[n] = append(byName[n], r)
-		}
-		if t, ok := types[r.Type]; ok && t.ClaimsPath {
-			atPath[r.ID] = append(atPath[r.ID], r)
-		}
-	}
-	for _, r := range recs {
-		for _, d := range r.DependsOn {
-			for _, dep := range byName[d] {
-				precedes(r, dep)
-			}
-		}
-		for _, p := range recordPaths(c, types[r.Type], r) {
-			for p != filepath.Dir(p) {
-				p = filepath.Dir(p)
-				for _, dir := range atPath[p] {
-					precedes(r, dir)
-				}
-			}
+		for _, other := range before[r] {
+			after[other] = append(after[other], r)
 		}
 	}
 	done := map[*state.Record]bool{}
@@ -1973,6 +2009,39 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		steps[i] = append(steps[i], clearing[i]...)
 	}
 	return steps, early
+}
+
+// removedBefore maps each of recs, records that leave the host, to those of them
+// that must be removed before it: the ones that depend on it, and the ones with
+// a path in the directory that is its own.
+func removedBefore(c *resource.Ctx, recs []*state.Record, types resource.Registry) map[*state.Record][]*state.Record {
+	before := map[*state.Record][]*state.Record{}
+	byName := map[string][]*state.Record{} // by each of their graph.Names
+	atPath := map[string][]*state.Record{}
+	for _, r := range recs {
+		for _, n := range graph.Names(r.Address) {
+			byName[n] = append(byName[n], r)
+		}
+		if t, ok := types[r.Type]; ok && t.ClaimsPath {
+			atPath[r.ID] = append(atPath[r.ID], r)
+		}
+	}
+	for _, r := range recs {
+		for _, d := range r.DependsOn {
+			for _, dep := range byName[d] {
+				before[dep] = append(before[dep], r)
+			}
+		}
+		for _, p := range recordPaths(c, types[r.Type], r) {
+			for p != filepath.Dir(p) {
+				p = filepath.Dir(p)
+				for _, dir := range atPath[p] {
+					before[dir] = append(before[dir], r)
+				}
+			}
+		}
+	}
+	return before
 }
 
 // recordPaths is the host paths a record manages: its ID for a type that

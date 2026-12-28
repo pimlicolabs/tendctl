@@ -154,8 +154,9 @@ none: set it in the module's resources.
 ### `prevent_destroy`
 
 If true, a plan that would delete the resource fails, also when it is replaced.
-Forgetting it, or leaving a setting's value, is not a delete. A resource with
-`absent` deletes what it finds, so the plan fails when it has both. Default false.
+Forgetting it, or leaving a setting's value, is not a delete; deleting a line that a
+`file_line` added is one. A resource with `absent` deletes what it finds, so the plan
+fails when it has both. Default false.
 
 ### `on_remove`
 
@@ -166,8 +167,12 @@ By default, tend deletes what it created and fails the plan for what it
 [adopted](/docs/how-it-works/#ownership), or for a Docker volume or PostgreSQL
 database that holds data. Apply an `on_remove` before you remove the resource, or
 decide afterwards in a
-[`removed`](/docs/reference/config-language/#removed) block. Removing a setting
-always leaves its value, and removing one with `absent` changes nothing.
+[`removed`](/docs/reference/config-language/#removed) block.
+
+Removing a [setting](/docs/how-it-works/#ownership) leaves its value, unless tend
+made it: a line that a `file_line` added is deleted, and so is a service whose
+`unit_file` you took out earlier. The plan says which it is. Removing a resource
+with `absent` changes nothing.
 
 ### `ignore_changes`
 

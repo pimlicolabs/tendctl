@@ -649,6 +649,12 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	return err
 }
 
+// Deletes: the directory goes when tend made it. One that the checkout was
+// cloned into stays, empty.
+func (gitRepoImpl) Deletes(_ *resource.Ctx, _ *GitRepoSpec, d gitRepoData) (bool, error) {
+	return !d.InDir, nil
+}
+
 func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, d gitRepoData) error {
 	if !d.InDir {
 		return removeRepo(c, s.Path, d.placed)

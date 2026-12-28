@@ -114,8 +114,10 @@ Two kinds of resources work differently:
 
 - **A setting** is a value the host always has, such as its time zone, a kernel
   parameter or whether a service runs. Removing one leaves the value as it is,
-  and deletes the files tend wrote for it. It never needs a decision. A resource
-  with `absent = true`, which keeps something off the host, counts as one.
+  and deletes the files tend wrote for it. It never needs a decision. What tend made
+  itself is deleted: a line that a `file_line` added, or a service whose `unit_file`
+  you took out earlier. A resource with `absent = true`, which keeps something off the
+  host, counts as a setting.
 - **A [`cron_job`](/docs/reference/resources/cron_job/)** has no name that tells
   it apart from a line someone wrote. When a matching one is there, the plan
   fails until you [import](/docs/reference/config-language/#import) it.

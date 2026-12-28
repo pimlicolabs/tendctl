@@ -334,6 +334,19 @@ func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) err
 	})
 }
 
+// Deletes: a line that tend added goes, as Delete says, and one that it found
+// and changed stays.
+func (fileLineImpl) Deletes(c *resource.Ctx, s *FileLineSpec, d fileLineData) (bool, error) {
+	if !d.Added || s.Absent {
+		return false, nil
+	}
+	old, err := d.text(s.Path)
+	if err != nil || !slices.ContainsFunc(splitLines(old), func(l string) bool { return lineText(l) == s.Line }) {
+		return false, err
+	}
+	return len(s.successors(c, d.path(s.Path), old)) == 0, nil
+}
+
 // ManagedPaths keeps the file from a directory that purges, under every
 // name a symlink gives it: the line is in the file the link leads to.
 func (fileLineImpl) ManagedPaths(c *resource.Ctx, s *FileLineSpec) ([]string, error) {

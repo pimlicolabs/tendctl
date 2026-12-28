@@ -148,6 +148,10 @@ func TestSystemdServiceDelete(t *testing.T) {
 			if k.forgotten {
 				c.Declared["file "+s.unitPath()] = &FileSpec{}
 			}
+			// Of a setting, the plan says what Delete then does.
+			if deletes, err := (unitImpl{}).Deletes(c, &s, k.d); err != nil || deletes != (s.UnitFile != "" || !k.left) {
+				t.Errorf("deletes: %v, %v", deletes, err)
+			}
 			if err := (unitImpl{}).Delete(c, &s, k.d); err != nil {
 				t.Fatal(err)
 			}

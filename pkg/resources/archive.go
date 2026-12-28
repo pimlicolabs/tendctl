@@ -207,6 +207,12 @@ func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ 
 	return err
 }
 
+// Deletes: the directory goes when tend made it. Otherwise only what was
+// extracted into it does.
+func (archiveImpl) Deletes(_ *resource.Ctx, _ *ArchiveSpec, d archiveData) (bool, error) {
+	return d.Made, nil
+}
+
 func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
 	e, err := d.reach(c, s.Path, "directory", fs.FileMode.IsDir)
 	if err != nil {
@@ -412,10 +418,10 @@ func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.Fi
 
 // going reports whether the removal of a record leaving the config takes the
 // entry rel under dir with it: the nearest path at or above rel that a
-// resource manages is one only such a record holds.
+// resource manages, or managed until now, is one only such a record holds.
 func going(c *resource.Ctx, dir, rel string) bool {
 	for p := resource.OnDiskIn(dir, rel); p != "."; p = filepath.Dir(p) {
-		if full := filepath.Join(dir, p); c.Managed[full] {
+		if full := filepath.Join(dir, p); c.Managed[full] || c.Leaving[full] {
 			return c.Leaving[full]
 		}
 	}

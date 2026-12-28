@@ -75,7 +75,7 @@ type unitImpl struct{}
 
 // SystemdService manages a systemd unit.
 var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]("systemd_service",
-	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
+	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is. When unit_file was taken out of the config earlier and tend made the file, that unit is stopped, disabled and deleted too, unless another resource manages the file by then. The plan says what happens.",
 	false, unitImpl{})
 
 func (unitImpl) NeedsSystemd() {}
@@ -698,6 +698,15 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 		return nil // another resource's file, which stays
 	}
 	return replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running)
+}
+
+// Deletes: a unit file that tend wrote goes with its unit, also once unit_file
+// has left the spec.
+func (unitImpl) Deletes(c *resource.Ctx, s *SystemdServiceSpec, d unitData) (bool, error) {
+	if s.UnitFile != "" {
+		return true, nil
+	}
+	return s.wroteUnit(c, d)
 }
 
 // wroteUnit reports whether the unit's file is one tend wrote for this

@@ -125,7 +125,7 @@ type launchdImpl struct{}
 
 // LaunchdService manages a launchd job.
 var LaunchdService = resource.Define[LaunchdServiceSpec, launchdObserved, launchdData]("launchd_service",
-	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. So is a job that launchd has from another plist than the one on disk. Another plist with the job's label in launchd's directories is a problem too, which an apply leaves to you: launchd loads only one of the two. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is.",
+	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. So is a job that launchd has from another plist than the one on disk. Another plist with the job's label in launchd's directories is a problem too, which an apply leaves to you: launchd loads only one of the two. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is. When plist was taken out of the config earlier and tend made the file, that job is unloaded and its file deleted too, unless another resource manages the file by then. The plan says what happens.",
 	false, launchdImpl{})
 
 func (launchdImpl) Systems() []string { return []string{"darwin"} }
@@ -953,6 +953,27 @@ func (launchdImpl) Trigger(c *resource.Ctx, s *LaunchdServiceSpec, _ string) err
 	return j.converge(c, path, nil, running, true)
 }
 
+// Deletes: a plist that tend wrote goes with its job, also once plist has left
+// the spec.
+func (launchdImpl) Deletes(c *resource.Ctx, s *LaunchdServiceSpec, d launchdData) (bool, error) {
+	if s.Plist != "" {
+		return true, nil
+	}
+	j, ok, err := s.open(c)
+	if err != nil || !ok {
+		return false, err
+	}
+	defer j.dir.Close()
+	return j.wrotePlist(c, d)
+}
+
+// wrotePlist reports whether the job's file is one tend wrote for this resource
+// and no other resource, such as a file, has taken over.
+func (j *launchdJob) wrotePlist(c *resource.Ctx, d launchdData) (bool, error) {
+	f, err := j.read()
+	return f.mine && !d.HadFile && !c.Managed[j.path()] && !forgottenFile(c, j.path()), err
+}
+
 // Delete unloads the job and deletes its plist. Without plist it leaves the job
 // as it is, unless tend wrote its file while plist was set. A job that
 // launchctl disabled is enabled again, as the next one of its name would
@@ -964,12 +985,8 @@ func (launchdImpl) Delete(c *resource.Ctx, s *LaunchdServiceSpec, d launchdData)
 	}
 	defer j.dir.Close()
 	if s.Plist == "" {
-		f, err := j.read()
-		if err != nil {
+		if wrote, err := j.wrotePlist(c, d); err != nil || !wrote {
 			return err
-		}
-		if !f.mine || d.HadFile || c.Managed[j.path()] || forgottenFile(c, j.path()) {
-			return nil
 		}
 	}
 	if err := j.unload(c); err != nil {

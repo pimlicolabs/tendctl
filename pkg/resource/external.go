@@ -108,6 +108,7 @@ func (t *Type) CoreOnly() []string {
 		{"Portable", !slices.Equal(t.Systems, linuxAlone)},
 		{"Batcher", t.createBatch != nil},
 		{"Matcher", t.match != nil},
+		{"Deleter", t.deletes != nil},
 		{"Previewer", t.preview != nil},
 		{"Surveyor", t.survey != nil},
 		{"PathKeeper", t.managedPaths != nil},
