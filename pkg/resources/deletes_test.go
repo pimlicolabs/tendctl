@@ -167,16 +167,17 @@ func TestCheckoutsDirectoryStaysOrIsPurged(t *testing.T) {
 // TestCheckoutsDirectoryStaysWhileNeeded: the directory of a checkout is not
 // purged before what depends on the checkout, and leaves with it, is removed.
 // That can be after the directory above it has its turn: once this apply has put
-// back what the removal needs.
+// back what the removal needs. What is forgotten needs nothing.
 func TestCheckoutsDirectoryStaysWhileNeeded(t *testing.T) {
 	r := newGitRemote(t)
 	for _, tc := range []struct {
 		name, changed, removal string // changed is a file that someone changes by hand
-		purged                 bool
+		forgets                bool   // the exec says on_remove = "forget"
 	}{
 		{name: "nothing changed by hand", removal: "exec.x:delete git_repo.r:delete"},
 		{name: "its tool did", changed: "tool", removal: "file.tool:update exec.x:delete git_repo.r:delete"},
 		{name: "the directory above did", changed: "apps/stray", removal: "directory.d:update exec.x:delete git_repo.r:delete"},
+		{name: "forgotten", changed: "tool", forgets: true, removal: "exec.x:forget git_repo.r:delete directory.d:update file.tool:update"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAbsentHost(t)
@@ -188,14 +189,19 @@ func TestCheckoutsDirectoryStaysWhileNeeded(t *testing.T) {
 			repo := h.res("git_repo", "r", fmt.Sprintf(`{"url":%q,"path":"$/apps/site","user":%q}`, "file://"+r.dir, user), after("directory.d"))
 			x := h.res("exec", "x", fmt.Sprintf(`{"command":"touch $/apps/site/done","creates":"$/apps/site/done","undo":"cd $/apps/site && rm done","user":%q}`, user),
 				after("git_repo.r", "file.tool"))
+			if tc.forgets {
+				x.Lifecycle.OnRemove = graph.OnRemoveForget
+			}
 			h.apply("directory.d:create file.tool:create git_repo.r:create exec.x:create", d, tool, repo, x)
 			h.converged(d, tool, repo, x)
 			if tc.changed != "" {
 				write(t, filepath.Join(h.dir, tc.changed), "by hand", 0o644)
 			}
 			h.apply(tc.removal, d, tool)
-			h.has("apps/ apps/site/ tool")
-			h.apply("directory.d:update", d, tool)
+			if !tc.forgets {
+				h.has("apps/ apps/site/ tool")
+				h.apply("directory.d:update", d, tool)
+			}
 			h.converged(d, tool)
 			h.has("apps/ tool")
 		})

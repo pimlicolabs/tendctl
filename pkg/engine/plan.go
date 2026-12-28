@@ -499,16 +499,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// place. One that the type leaves there (resource.Deleter) is in c.Leaving
 	// alone when its record goes before all items (goesFirst), so that the purge
 	// deletes what is left of it. Otherwise the purge could come first, and delete
-	// what the record's removal needs, or one before it: it waits for the next
-	// apply.
+	// what the record's removal needs, or one before it: it leaves the path to the
+	// next apply. That keeps only the path itself: a directory above it that
+	// nothing manages is still purged with all that is in it.
 	// Records an item goes on with have its path, so they add nothing,
 	// and neither does one that kept its path clear: its removal deletes
 	// nothing.
 	c.Leaving, c.Absent, c.Removing = map[string]bool{}, map[string]bool{}, map[string]any{}
-	claims := func(rec *state.Record) bool {
-		t := e.Registry[rec.Type]
-		return t != nil && t.ClaimsPath
-	}
 	before := sync.OnceValue(func() map[*state.Record][]*state.Record {
 		goesOn := func(rec *state.Record) bool { return taken[rec] && ids[rec.Type+" "+rec.ID] != "" }
 		return removedBefore(c, slices.DeleteFunc(allRecords(st), goesOn), e.Registry)
@@ -516,14 +513,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// goesFirst reports whether rec is removed before every item, whatever those
 	// find on the host. A replaced record is not, nor one of an earlier apply, a
 	// prior or one of a resource.DeleteLast type. One that claims no path may have
-	// to wait for its tool (waitsForRepair). What is removed after any of these
-	// waits with it.
+	// to wait for its tool (waitsForRepair), unless it is forgotten. What is
+	// removed after any of these waits with it.
 	first := map[*state.Record]bool{}
 	var goesFirst func(rec *state.Record) bool
 	goesFirst = func(rec *state.Record) bool {
 		if _, ok := first[rec]; !ok {
 			first[rec] = false // a cycle ends here
-			first[rec] = claims(rec) && !e.Registry[rec.Type].DeletesLast() && !taken[rec] &&
+			t := e.Registry[rec.Type]
+			first[rec] = t != nil && (t.ClaimsPath || forgets(rec)) && !t.DeletesLast() && !taken[rec] &&
 				byAddr[rec.Address] == nil && st.Resources[rec.Address] == rec &&
 				!slices.ContainsFunc(before()[rec], func(other *state.Record) bool { return !goesFirst(other) })
 		}
@@ -868,6 +866,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if it.deleteFirst != nil {
 			clears[it.deleteFirst] = it
 		}
+	}
+	claims := func(rec *state.Record) bool {
+		t := e.Registry[rec.Type]
+		return t != nil && t.ClaimsPath
 	}
 	last := len(items)
 	// arrange gives the steps of the removals (deleteOrder), for the items in
