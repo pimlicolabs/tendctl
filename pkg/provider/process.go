@@ -354,9 +354,6 @@ func (r *remote) Desired(c *resource.Ctx, s any) (map[string]any, error) {
 func (r *remote) Create(c *resource.Ctx, s any) (json.RawMessage, map[string]any, error) {
 	ans, err := r.callFor(c, s, request{Call: callCreate})
 	c.Started = ans.Started
-	if ans.Exists && ans.Observed == nil {
-		ans.Observed = map[string]any{} // a type that observes nothing
-	}
 	return ans.Data, ans.Observed, err
 }
 
