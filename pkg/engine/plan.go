@@ -585,9 +585,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// goesFirst reports whether rec is removed before every item, whatever those
 	// find on the host. A replaced record is not, nor one of an earlier apply, a
 	// prior or one of a resource.DeleteLast type. One that claims no path may have
-	// to wait for its tool (waitsForRepair), or for what keeps its file off the host
-	// (clearedBy), unless it is forgotten. What is removed after any of these waits
-	// with it.
+	// to wait for its tool (waitsForRepair), unless it is forgotten. What is
+	// removed after any of these waits with it.
 	first := map[*state.Record]bool{}
 	var goesFirst func(rec *state.Record) bool
 	goesFirst = func(rec *state.Record) bool {
@@ -949,30 +948,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return t != nil && t.ClaimsPath
 	}
 	last := len(items)
-	// clearedBy maps a record that manages a part of a file, not one that writes
-	// it whole, to the item that keeps the file off the host.
-	clearedBy := map[*state.Record]*item{}
-	absent := map[string]*item{} // by each such file, as resolved
-	for _, it := range items {
-		if it.absent {
-			files, _ := it.typ.OwnedFiles(c, it.spec) // an error failed checkFiles
-			for _, f := range files {
-				absent[names.real[f]] = it
-			}
-		}
-	}
-	for _, rec := range allRecords(st) {
-		t := e.Registry[rec.Type]
-		if len(absent) == 0 || t == nil || claims(rec) || forgets(rec) {
-			continue
-		}
-		for _, p := range recordPaths(c, t, rec) {
-			file := names.real[p]
-			if it := absent[file]; it != nil && !slices.Contains(fileRecords()[file], rec) {
-				clearedBy[rec] = it
-			}
-		}
-	}
 	// arrange gives the steps of the removals (deleteOrder), for the items in
 	// the order they are in, and pairs of items, sorted, of which the first
 	// should come after the second: a removal goes before the first, or would,
@@ -988,12 +963,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// stays until the end. One that depends on what someone deleted or changed
 	// by hand waits until the items have put that back: its removal may need
 	// it, as a cron_job's needs crontab.
-	//
-	// A part of a file goes right before the item that keeps the file off the host,
-	// unless it is replaced and stays until the end. One that leaves the config goes
-	// no sooner for a trigger, and neither does that item: what comes before it may
-	// have to take over from the part first, as another way to log in does from a key.
-	// The action of an item that had its turn by then runs at the end.
 	arrange := func() (steps [][]*state.Record, behind [][2]int) {
 		leave := map[*state.Record]removal{}
 		for i, it := range items {
@@ -1006,20 +975,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if claims(rec) || forgets(rec) {
 				return 0 // neither removing a path nor forgetting takes a tool
 			}
-			return max(repaired(rec), slices.Index(items, clearedBy[rec])+1)
-		}
-		// untilFile gives the place of the last absent file whose turn rec waits for,
-		// as a part of it (clearedBy) or as what is removed after one, or -1.
-		until := map[*state.Record]int{}
-		var untilFile func(rec *state.Record) int
-		untilFile = func(rec *state.Record) int {
-			if _, ok := until[rec]; !ok {
-				until[rec] = slices.Index(items, clearedBy[rec]) // a cycle ends here
-				for _, other := range before()[rec] {
-					until[rec] = max(until[rec], untilFile(other))
-				}
-			}
-			return until[rec]
+			return repaired(rec)
 		}
 		for _, rec := range allRecords(st) {
 			if taken[rec] {
@@ -1059,13 +1015,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 					rm.at = 0
 				}
 				if len(triggers) > 0 {
-					rm.by = min(rm.by, max(triggers[0], untilFile(rec)))
+					rm.by = min(rm.by, triggers[0])
 				}
 			} else {
 				rm.triggers = triggers
-			}
-			if clearedBy[rec] != nil && (orphan[rec] || rm.ready <= last) {
-				rm.by = untilFile(rec)
 			}
 			leave[rec] = rm
 		}
@@ -1190,8 +1143,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	remove := func(step int) {
 		for _, rec := range steps[step] {
-			// An absent file that had its turn took its parts along.
-			if it := clearedBy[rec]; (it == nil || it.at >= step) && deletes(rec) {
+			if deletes(rec) {
 				changed.add(changing{rec.Address, step, madeAt(rec, step)})
 			}
 		}

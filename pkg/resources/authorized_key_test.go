@@ -957,20 +957,15 @@ func TestAuthorizedKeyReplacedByAnAbsentFile(t *testing.T) {
 	key := func(name, key, more string) graph.Resource {
 		return h.res("authorized_key", name, fmt.Sprintf(`{"user":%q,"key":%q%s}`, me, key, more))
 	}
-	service := func(by ...string) graph.Resource {
-		return h.res("package", "service", `{"name":"service"}`, triggeredBy(by...))
-	}
-	h.apply("authorized_key.a:create authorized_key.b:create package.service:create",
-		key("a", testEd25519, ""), key("b", testRSA, ""), service("authorized_key.a"))
+	h.apply("authorized_key.a:create authorized_key.b:create", key("a", testEd25519, ""), key("b", testRSA, ""))
 	h.fails("To leave no key at all, replace this resource with a file that has absent = true and this path",
 		key("a", testEd25519, `,"absent":true`), key("b", testRSA, `,"absent":true`))
 	// The keys stay until the file's turn: a failure before it locks nobody out.
 	deploy := h.file("deploy", "deploy/x")
 	gone := h.absent("file", "keys", ".ssh/authorized_keys", after("file.deploy"))
 	keys := mustRead(t, filepath.Join(h.dir, ".ssh/authorized_keys"))
-	rs := []graph.Resource{service(), deploy, gone}
 	for range 2 {
-		_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: rs}, nil)
+		_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{deploy, gone}}, nil)
 		if err == nil || !strings.Contains(err.Error(), "file.deploy: the parent directory of") {
 			t.Fatalf("err = %v", err)
 		}
@@ -979,13 +974,9 @@ func TestAuthorizedKeyReplacedByAnAbsentFile(t *testing.T) {
 		}
 	}
 	must(t, os.Mkdir(filepath.Join(h.dir, "deploy"), 0o755))
-	// They go right before the file does, and what lists one reacts to that.
-	h.apply("file.deploy:create authorized_key.b:delete authorized_key.a:delete file.keys:create package.service:trigger", rs...)
-	if h.pkg.fired != 1 {
-		t.Fatalf("the service was triggered %d times", h.pkg.fired)
-	}
-	h.has("deploy/ deploy/x")
-	h.converged(rs...)
+	h.apply("authorized_key.b:delete authorized_key.a:delete file.deploy:create file.keys:create", deploy, gone)
+	h.has(".ssh/ deploy/ deploy/x")
+	h.converged(deploy, gone)
 }
 
 // An update changes what differs from current, and keeps the first line's
