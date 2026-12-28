@@ -521,6 +521,13 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 			"part.p:delete gone.f:create kv.svc:trigger", "delete /f, create /f", "svc",
 		},
 		{
+			// Nothing says that the file waits for that, but the trigger is no reason
+			// for it to go sooner.
+			"a trigger that comes before what comes before the file lists it",
+			[]graph.Resource{part, listed}, []graph.Resource{svc, first, gone()},
+			"kv.first:create part.p:delete gone.f:create kv.svc:trigger", "create first, delete /f, create /f", "svc",
+		},
+		{
 			"what it depends on leaves",
 			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user")}, []graph.Resource{first, gone("kv.first")},
 			"kv.first:create part.p:delete kv.user:delete gone.f:create", "create first, delete /f, delete user, create /f", "",
@@ -529,6 +536,11 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 			"what it depends on leaves, and a trigger lists that",
 			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user"), listsUser}, []graph.Resource{svc, first, gone("kv.first")},
 			"kv.first:create part.p:delete kv.user:delete gone.f:create kv.svc:trigger", "create first, delete /f, delete user, create /f", "svc",
+		},
+		{
+			"what it depends on leaves, and what the file waits for lists that",
+			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user"), listsUser}, []graph.Resource{svc, gone("kv.svc")},
+			"part.p:delete kv.user:delete gone.f:create kv.svc:trigger", "delete /f, delete user, create /f", "svc",
 		},
 		{
 			"replaced, and what it depends on leaves",

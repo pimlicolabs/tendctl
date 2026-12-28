@@ -987,11 +987,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// let go of it first (resource.DeleteUnused, resource.DeleteLast): then it
 	// stays until the end. One that depends on what someone deleted or changed
 	// by hand waits until the items have put that back: its removal may need
-	// it, as a cron_job's needs crontab. A part of a file that leaves the config goes
-	// right before the item that keeps the file off the host, and never sooner for a
-	// trigger, whose item is to come after that one instead: what that one depends on
-	// may have to take over from the part first, as another way to log in does from a
-	// key.
+	// it, as a cron_job's needs crontab.
+	//
+	// A part of a file that leaves the config goes right before the item that keeps
+	// the file off the host. Neither goes sooner for a trigger: what comes before that
+	// item may have to take over from the part first, as another way to log in does
+	// from a key. The action of an item that had its turn by then runs at the end.
 	arrange := func() (steps [][]*state.Record, behind [][2]int) {
 		leave := map[*state.Record]removal{}
 		for i, it := range items {
@@ -1005,6 +1006,19 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				return 0 // neither removing a path nor forgetting takes a tool
 			}
 			return max(repaired(rec), slices.Index(items, clearedBy[rec])+1)
+		}
+		// clearing gives the place of the item that rec has to wait for as a part of a
+		// file (clearedBy), or as what is removed after one, or -1.
+		places := map[*state.Record]int{}
+		var clearing func(rec *state.Record) int
+		clearing = func(rec *state.Record) int {
+			if _, ok := places[rec]; !ok {
+				places[rec] = slices.Index(items, clearedBy[rec]) // a cycle ends here
+				for _, other := range before()[rec] {
+					places[rec] = max(places[rec], clearing(other))
+				}
+			}
+			return places[rec]
 		}
 		for _, rec := range allRecords(st) {
 			if taken[rec] {
@@ -1044,10 +1058,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 					rm.at = 0
 				}
 				if len(triggers) > 0 {
-					rm.by = min(rm.by, triggers[0])
+					rm.by = min(rm.by, max(triggers[0], clearing(rec)))
 				}
 				if i := slices.Index(items, clearedBy[rec]); i >= 0 {
-					rm.by, rm.triggers = i, triggers
+					rm.by = i
 				}
 			} else {
 				rm.triggers = triggers
