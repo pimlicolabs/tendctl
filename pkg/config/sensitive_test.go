@@ -670,7 +670,7 @@ func TestURLWithPassword(t *testing.T) {
 		"pipx_package":   {`name = "x"`, "source", " must be an absolute path or a URL"},
 		"uv_tool":        {`name = "x"`, "source", " must be an absolute path or a URL"},
 		"npm_package":    {`name = "x"`, "source", " must be the absolute path of a tarball"},
-		"cargo_package":  {`name = "x"`, "git", " must be a URL"},
+		"cargo_package":  {`name = "x"`, "git", " must be an http, https, ssh, git or file URL"},
 		"dnf_repository": {"name = \"x\"\n key = \"\"", "url", " must be an http, https, ftp or file URL"},
 		"flatpak_remote": {"name = \"x\"\n key = \"\"", "url", " must be an http, https or file URL"},
 		"brew_tap":       {`name = "a/b"`, "url", " must be a URL that git clones from"},
