@@ -378,7 +378,7 @@ func buildIn(c *resource.Ctx, r *os.Root, a account, build func() error) error {
 		return err
 	}
 	defer d.Close()
-	fi, err := d.Stat()
+	had, err := d.Stat()
 	if err != nil {
 		return err
 	}
@@ -386,23 +386,36 @@ func buildIn(c *resource.Ctx, r *os.Root, a account, build func() error) error {
 	if err != nil {
 		return err
 	}
+	uid, gid := int(statOf(had).Uid), int(statOf(had).Gid)
 	giveBack := func() error {
-		st := statOf(fi)
-		err := ownWithACL(d, int(st.Uid), acl)
+		// The group first: what the ACL lets it do is not for a's.
+		err := d.Chown(-1, gid)
 		if err == nil {
-			err = chownDir(d, int(st.Uid), int(st.Gid), fi.Mode())
+			err = ownWithACL(d, uid, acl)
+		}
+		if err == nil {
+			err = d.Chmod(had.Mode())
 		}
 		if err != nil {
-			return fmt.Errorf("give %s back to %s: %w", r.Name(), userName(st.Uid), err)
+			return fmt.Errorf("give %s back to %s: %w", r.Name(), userName(uint32(uid)), err)
 		}
 		return nil
 	}
 	if err := handOver(r, a); err != nil {
+		now, serr := d.Stat()
+		if serr == nil && int(statOf(now).Uid) == uid && int(statOf(now).Gid) == gid && now.Mode() == had.Mode() {
+			return err // nothing to give back
+		}
 		return errors.Join(err, giveBack())
 	}
 	if err := build(); err != nil {
-		// Once it is no longer a's, a adds nothing to it.
-		return errors.Join(err, giveBack(), clearIn(c, r))
+		// Emptied while it is tend's alone, and only then given back: a adds nothing
+		// more to it, and nobody loses what they put in it once they can again.
+		aerr := ownWithACL(d, os.Geteuid(), nil)
+		if aerr == nil {
+			aerr = d.Chmod(0o700)
+		}
+		return errors.Join(err, aerr, clearIn(c, r), giveBack())
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -349,13 +350,83 @@ func TestBuildIn(t *testing.T) {
 	}
 	check("a failed build", "")
 
-	// Filled since Read: nothing is built, and it keeps what it holds.
+	// Filled since Read: nothing is built, and it keeps what it holds. It was not
+	// taken, so it is not given back either: where tend cannot take it, as on a
+	// read-only filesystem, that would fail too.
 	mkTree(t, dir, "theirs")
+	changed := func() time.Time {
+		fi, err := os.Stat(dir)
+		must(t, err)
+		return statOf(fi).Changed
+	}
+	before := changed()
+	time.Sleep(20 * time.Millisecond) // the clock of a filesystem is coarse
 	err = buildIn(c, openTestVenv(t, dir), a, func() error { t.Error("built"); return nil })
 	if err == nil || !strings.Contains(err.Error(), "is not empty any more") {
 		t.Fatalf("err = %v", err)
 	}
 	check("no build", "theirs")
+	if after := changed(); !after.Equal(before) {
+		t.Errorf("no build: changed at %v, and at %v before", after, before)
+	}
+}
+
+// TestBuildInEmptiesAlone: what a failed build left is removed while the directory
+// is root's alone. Whoever else can write in it then, the environment's user or who
+// had it before, could lose a file with that.
+func TestBuildInEmptiesAlone(t *testing.T) {
+	const files, had, built = 2000, 0o770, 0o777
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, had))
+	mode := func() fs.FileMode {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return 0
+		}
+		return fi.Mode().Perm()
+	}
+	looking, seen := make(chan bool), make(chan string, 1)
+	watch := func() {
+		for first := true; ; first = false {
+			before := mode()
+			left, err := os.ReadDir(dir)
+			after := mode()
+			if first {
+				close(looking)
+			}
+			switch {
+			case err != nil || len(left) == 0:
+				seen <- ""
+				return
+			case before == had:
+				seen <- fmt.Sprintf("given back with %d files in it", len(left))
+				return
+			case after == built && len(left) < files:
+				seen <- fmt.Sprintf("still the user's with %d files left", len(left))
+				return
+			}
+		}
+	}
+	failed := errors.New("ensurepip is not available")
+	a := account{Name: "app", UID: os.Getuid(), GID: os.Getgid()}
+	err := buildIn(&resource.Ctx{}, openTestVenv(t, dir), a, func() error {
+		for i := range files {
+			must(t, os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), nil, 0o644))
+		}
+		must(t, os.Chmod(dir, built))
+		go watch()
+		<-looking
+		return failed
+	})
+	if !errors.Is(err, failed) || err.Error() != failed.Error() {
+		t.Fatalf("err = %v", err)
+	}
+	if got := <-seen; got != "" {
+		t.Error(got)
+	}
+	if got := mode(); got != had {
+		t.Errorf("mode %v", got)
+	}
 }
 
 // TestPythonVenvWithoutPython: with an interpreter that is missing or broken, the
