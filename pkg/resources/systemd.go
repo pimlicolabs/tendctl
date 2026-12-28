@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -557,7 +558,8 @@ var alsoLines = regexp.MustCompile(`(?m)^[ \t]*Also[ \t]*=(?:.*\\\n)*.*$`)
 // sectionLinks returns the links that enabling a unit with this file makes, as
 // linksIn does, or why systemctl refuses the file. systemctl makes them, in an
 // empty root: it alone knows the specifiers and names it takes. On the host it
-// would make some of them before it fails, and enable the units of Also=.
+// would make some of them before it fails, and enable the units of Also=. The root has
+// the files of the host that specifiers such as %m and %o stand for.
 //
 // An alias of the unit's own name does not count, as it starts nothing. systemd 239
 // makes a link for it, for which the file has to be out of the way, where a
@@ -575,11 +577,22 @@ func sectionLinks(c *resource.Ctx, unit string, file []byte) (links map[string]s
 	}
 	defer os.RemoveAll(root)
 	dir := filepath.Join(root, "usr/lib/systemd/system")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := errors.Join(os.MkdirAll(dir, 0o755), os.Mkdir(filepath.Join(root, "etc"), 0o755)); err != nil {
 		return nil, nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, unit), alsoLines.ReplaceAll(file, nil), 0o644); err != nil {
 		return nil, nil, err
+	}
+	for _, path := range []string{"etc/machine-id", "etc/os-release", "usr/lib/os-release"} {
+		text, err := os.ReadFile("/" + path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // enabling the unit on the host has no more to go by
+		} else if err != nil {
+			return nil, nil, err
+		}
+		if err := os.WriteFile(filepath.Join(root, path), text, 0o644); err != nil {
+			return nil, nil, err
+		}
 	}
 	// quiet leaves the links in the root out of the error.
 	if _, err := c.Exec("systemctl", "--root="+root, "--quiet", "enable", unit); resource.Interrupted(err) {

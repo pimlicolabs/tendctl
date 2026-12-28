@@ -50,7 +50,8 @@ esac
 	return &linkedUnit{t, c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: &no}, args, id, fails}
 }
 
-// write writes a file in the directory of units, as someone else than the service does.
+// write writes a file, by its path from the directory of units, as someone else than the
+// service does.
 func (u *linkedUnit) write(name, text string) {
 	u.t.Helper()
 	path := filepath.Join(unitDir, name)
@@ -317,6 +318,39 @@ func TestUnitLinksOfAName(t *testing.T) {
 		"a.target.wants/x.service old.service y.service z.service")
 	u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
 	u.want("after the trigger", true, "b.target.wants/x.service y.service z.service")
+}
+
+// TestUnitLinksSpecifiers: a section can name the machine and its distribution, which
+// systemctl reads from files of the host.
+func TestUnitLinksSpecifiers(t *testing.T) {
+	u := newLinkedUnit(t)
+	var id string
+	for _, name := range []string{"os-release", "machine-id"} {
+		text, err := os.ReadFile("/etc/" + name)
+		if err != nil {
+			t.Skip(err)
+		}
+		u.write("../../"+name, string(text))
+		id = strings.TrimSpace(string(text))
+	}
+	u.write("x.service", "[Install]\nWantedBy=a-%m.target\nAlias=y-%o.service\n")
+	_, err := unitImpl{}.Create(u.c, u.s, nil)
+	u.must(err)
+	made := u.links()
+	inA, inB := "a-"+id+".target.wants/x.service", "b-"+id+".target.wants/x.service"
+	alias, ok := strings.CutPrefix(made, inA+" y-")
+	if !ok {
+		t.Fatalf("links %q", made)
+	}
+
+	u.must(os.RemoveAll(u.c.DataDir)) // what tend keeps leaves out the links that enabling did not make
+	u.want("adopted", true, made)
+	_, err = unitImpl{}.Create(u.c, u.s, &unitObserved{Enabled: true})
+	u.must(err)
+	u.write("x.service", "[Install]\nWantedBy=b-%m.target\nAlias=y-%o.service\n")
+	u.want("another target", "the link "+inB+" is missing; the link "+inA+" is left of an earlier [Install] section", made)
+	u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+	u.want("after the trigger", true, inB+" y-"+alias)
 }
 
 // TestUnitLinksTakenBack: a new unit file that fails leaves what tend keeps of the links

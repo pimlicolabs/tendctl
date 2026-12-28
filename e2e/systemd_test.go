@@ -1695,6 +1695,11 @@ func TestSystemdServiceInstallOfAnother(t *testing.T) {
 		installStep(h, cfg(restarted, "WantedBy=graphical.target", "[Install]"), update, graphicalLink+rescue, "enabled active 10001")
 		h.sh("rm /etc/systemd/system/rescue.target.wants/tend-install.service")
 
+		// The target can depend on the host.
+		machine := strings.TrimSpace(h.sh("cat /etc/machine-id"))
+		installStep(h, cfg(restarted, "WantedBy=tend-%m.target", "[Install]"), update, "tend-"+machine+".target.wants/tend-install.service", "enabled active 10001")
+		installStep(h, cfg(restarted, "WantedBy=graphical.target", "[Install]"), update, graphicalLink, "enabled active 10001")
+
 		// Without a target the service would not start at boot: it keeps its links.
 		installStep(h, cfg(restarted, "", "[Install]"), update, graphicalLink, "enabled active 10001")
 
