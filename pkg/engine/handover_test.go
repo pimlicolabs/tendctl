@@ -460,6 +460,153 @@ func TestLeftByAFailedApply(t *testing.T) {
 	}
 }
 
+// fileDaemon is dueDaemon with a file, as a systemd_service with unit_file has one. Its
+// removal leaves that to any resource in the config that has it.
+type fileDaemon struct {
+	dueDaemon
+	dir string
+}
+
+func (k fileDaemon) OwnedFiles(_ *resource.Ctx, s *kvSpec) ([]string, error) {
+	return []string{filepath.Join(k.dir, s.Key)}, nil
+}
+
+// FilesUnchanged: that the daemon is gone says nothing about its file.
+func (k fileDaemon) FilesUnchanged(_ *resource.Ctx, s *kvSpec, _ kvObserved) (bool, error) {
+	b, err := os.ReadFile(filepath.Join(k.dir, s.Key))
+	return string(b) == "v", err
+}
+
+func (k fileDaemon) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	data, err := k.dueDaemon.Create(c, s, existing)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(k.dir, s.Key), []byte("v"), 0o644)
+	}
+	return data, err
+}
+
+func (k fileDaemon) Delete(c *resource.Ctx, s *kvSpec, data kvData) error {
+	if path := filepath.Join(k.dir, s.Key); !c.Managed[path] {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return k.dueDaemon.Delete(c, s, data)
+}
+
+// TestHandedOverWithWhatItListed: one edit gives a daemon another name, no longer lists
+// a source of it, and makes its old file a resource of its own, and two applies fail
+// where the new daemon is made. The record of the old one stays for the file alone, and
+// goes when that has its turn. What the old one listed is in the state without it, so
+// the restart is not lost.
+func TestHandedOverWithWhatItListed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		order []string // of what follows the edit
+		stays bool     // the record of the old daemon, after a failure
+	}{
+		{"the file has its turn before the failure", []string{"file.f", "svc.d", "kv.conf"}, false},
+		{"the file has yet to have its turn", []string{"svc.d", "file.f", "kv.conf"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLateHost(t)
+			dir := t.TempDir()
+			h.engine.Registry["svc"] = resource.Define[kvSpec, kvObserved, kvData]("svc", "", false, fileDaemon{dueDaemon{dueSource{h.kv(), h, "svc"}}, dir})
+			h.engine.Registry["file"] = resource.Define[kvSpec, kvObserved, placedData]("file", "", true, diskImpl{files: func(key string) []string { return []string{key} }})
+			// mid leaves the config, so the old daemon goes before all else.
+			h.apply(conf(t, "1"), res(t, "mid", "mid", "1"), daemon(t, "d", "d", "kv.conf restart", "kv.mid restart"))
+			byAddr := map[string]graph.Resource{}
+			for _, r := range []graph.Resource{resOfType(t, "file", "f", filepath.Join(dir, "d"), "v"), daemon(t, "d", "d2"), conf(t, "2")} {
+				byAddr[r.Address()] = r
+			}
+			var after []graph.Resource
+			for _, addr := range tc.order {
+				after = append(after, byAddr[addr])
+			}
+			for range 2 {
+				h.fail["create d2"] = "before"
+				h.fails(after...)
+				st := h.state()
+				if stays := slices.ContainsFunc(allRecords(st), func(rec *state.Record) bool { return rec.Type == "svc" }); stays != tc.stays {
+					t.Errorf("the record of the old daemon is there: %v", stays)
+				}
+				if by := st.Listed["svc.d"].By; !slices.Contains(by, "kv.conf") {
+					t.Errorf("the state has %v as what the daemon listed", by)
+				}
+			}
+			h.runs("restart d2", after...)
+			if h.read["d2"] != h.sources() {
+				t.Errorf("read %q", h.read["d2"])
+			}
+			if got := h.ownership("file.f"); got != state.Owned {
+				t.Errorf("file.f is %s", got)
+			}
+			h.settled(after...)
+		})
+	}
+}
+
+// failingDisk is diskImpl whose update can fail (dueHost.fail).
+type failingDisk struct {
+	diskImpl
+	h *dueHost
+}
+
+func (k failingDisk) Update(c *resource.Ctx, s *kvSpec, live kvObserved, data placedData) (err error) {
+	return errors.Join(k.h.do("unit", "update "+s.Key, func() { err = k.diskImpl.Update(c, s, live, data) }), err)
+}
+
+// TestHandedOverAroundTheTurn: the record of a file that is deleted right before the
+// one that takes it stays when that one fails. A file that is deleted after the one that
+// took it had its turn, as when its resource got another path, leaves no record, also
+// when an action at the end of the apply fails: a later apply would delete the file.
+func TestHandedOverAroundTheTurn(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name string) graph.Resource { return resOfType(t, "file", "f", dir+"/"+name, "v") }
+	unit := func(value string) graph.Resource { return resOfType(t, "unit", "a", "a", value) }
+	for _, tc := range []struct {
+		name          string
+		before, after []graph.Resource
+		failing       string
+		files         []string // that a record of the type file has after the failure
+		next          []graph.Resource
+	}{
+		{"it fails itself", []graph.Resource{file("a"), unit("")}, []graph.Resource{unit("w")},
+			"update a", []string{dir + "/a"}, []graph.Resource{unit("w")}},
+		{"a late action fails", []graph.Resource{file("a"), unit(""), conf(t, "1"), daemon(t, "d", "d", "kv.conf restart")},
+			[]graph.Resource{unit("v"), file("b"), daemon(t, "d", "d"), conf(t, "2")},
+			"trigger d", []string{dir + "/b"}, []graph.Resource{unit(""), file("b"), daemon(t, "d", "d"), conf(t, "2")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Remove(dir + "/a") // of the case before
+			h := newLateHost(t)
+			disk := func(files func(string) []string) diskImpl { return diskImpl{files: files} }
+			h.engine.Registry["file"] = resource.Define[kvSpec, kvObserved, placedData]("file", "", true, disk(func(key string) []string { return []string{key} }))
+			h.engine.Registry["unit"] = resource.Define[kvSpec, kvObserved, placedData]("unit", "", false, failingDisk{disk(func(key string) []string { return []string{dir + "/" + key} }), h})
+			h.apply(tc.before...)
+			h.fail[tc.failing] = "before"
+			if _, err := h.tryApply(tc.after...); err == nil || !strings.Contains(err.Error(), "failed to "+tc.failing) {
+				t.Fatalf("got %v, want a failure to %s", err, tc.failing)
+			}
+			clear(h.fail)
+			var files []string
+			for _, rec := range allRecords(h.state()) {
+				if rec.Type == "file" {
+					files = append(files, rec.ID)
+				}
+			}
+			if !slices.Equal(files, tc.files) {
+				t.Errorf("records of %v, want %v", files, tc.files)
+			}
+			h.apply(tc.next...)
+			h.settled(tc.next...)
+			if _, err := os.Lstat(dir + "/a"); err != nil || h.ownership("unit.a") != state.Owned {
+				t.Errorf("the file: %v, unit.a is %s", err, h.ownership("unit.a"))
+			}
+		})
+	}
+}
+
 // laxImpl is diskImpl that takes a link for a file, as supervisor_program
 // does.
 type laxImpl struct{ diskImpl }
