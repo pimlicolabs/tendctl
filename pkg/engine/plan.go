@@ -103,6 +103,9 @@ type Change struct {
 	// TextDiff is a unified diff of the content a create, update or
 	// replace writes, such as a file's text.
 	TextDiff string `json:"text_diff,omitempty"`
+	// Edits is set when TextDiff changes a part of a file that is there, and is
+	// not the whole of a new one.
+	Edits bool `json:"edits,omitempty"`
 	// Sensitive is set when the content changes but must not be shown.
 	Sensitive bool `json:"sensitive,omitempty"`
 	// Hidden is a digest of the IDs, the content and what is taken along,
@@ -835,7 +838,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if err != nil {
 				return nil, fmt.Errorf("%s: preview: %w", addr, err)
 			}
-			ch.TextDiff, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Sensitive, pv.Takes
+			ch.TextDiff, ch.Edits, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Edits, pv.Sensitive, pv.Takes
 		}
 		done := it.surveying(c)
 		notes, err := it.typ.Survey(c, it.spec)

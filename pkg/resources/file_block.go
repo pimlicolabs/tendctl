@@ -134,7 +134,7 @@ func (fileBlockImpl) Desired(c *resource.Ctx, s *FileBlockSpec) (fileBlockObserv
 }
 
 func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Preview, error) {
-	current, _, err := readText(s.Path)
+	current, exists, err := readText(s.Path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -145,7 +145,7 @@ func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Previe
 	// Its own lines alone, and none when a resource hides the file, now or
 	// in the last apply: the rest of the file, or the lines this change
 	// removes, may be a secret.
-	return editPreview(s.Path, current, rendered, hides(c, s.Sensitive, s.Path)), nil
+	return edits(editPreview(s.Path, current, rendered, hides(c, s.Sensitive, s.Path)), exists), nil
 }
 
 func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (placed, error) {

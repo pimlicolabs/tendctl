@@ -201,12 +201,12 @@ func (fileLineImpl) Desired(c *resource.Ctx, s *FileLineSpec) (fileLineObserved,
 }
 
 func (fileLineImpl) Preview(c *resource.Ctx, s *FileLineSpec) (resource.Preview, error) {
-	current, _, err := readText(s.Path)
+	current, exists, err := readText(s.Path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
 	converged, _ := convergeLines(current, s.rule())
-	return textPreview(s.Path, current, converged, hides(c, s.Sensitive, s.Path)), nil
+	return edits(textPreview(s.Path, current, converged, hides(c, s.Sensitive, s.Path)), exists), nil
 }
 
 // SecretPaths: sensitive lines hide the file from every plan, since

@@ -270,7 +270,7 @@ func (fileReplaceImpl) Desired(c *resource.Ctx, s *FileReplaceSpec) (fileReplace
 }
 
 func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Preview, error) {
-	current, _, err := readText(s.Path)
+	current, exists, err := readText(s.Path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -278,7 +278,7 @@ func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Pr
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(s.Path, current, out, hides(c, s.Sensitive, s.Path)), nil
+	return edits(textPreview(s.Path, current, out, hides(c, s.Sensitive, s.Path)), exists), nil
 }
 
 // SecretPaths: a sensitive replacement hides the file from every plan,

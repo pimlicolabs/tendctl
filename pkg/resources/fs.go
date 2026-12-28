@@ -1211,6 +1211,13 @@ func diffPreview(path string, old, new []byte, sensitive bool, context int) reso
 	return resource.Preview{TextDiff: d}
 }
 
+// edits is p, the Preview of a type that edits part of a file, with whether that
+// file is there (resource.Preview.Edits).
+func edits(p resource.Preview, exists bool) resource.Preview {
+	p.Edits = exists && p.TextDiff != ""
+	return p
+}
+
 // hidden reports whether a resource hides the content of the file at path
 // from plans (resource.Ctx.Secret), under any name that leads to it: a
 // change to it then shows no diff, whichever resource makes it.
