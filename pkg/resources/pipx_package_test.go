@@ -1326,6 +1326,13 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		t.Fatalf("no python to run on: %v", err)
 	}
 	runs()
+	// The spec's is there: the application runs again, on that one.
+	moved.Python = fakePython(t, pyDir, "python3.97", "3.97", "/usr/bin")
+	if err := update(moved); err != nil {
+		t.Fatalf("on the spec's python: %v", err)
+	}
+	runs("install --python "+moved.Python+" tool==2.0", "inject tool six", "held six==1.0")
+	converged(moved)
 	c.Ignored = nil
 	byHand("uninstall", "tool")
 
