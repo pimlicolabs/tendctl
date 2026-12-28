@@ -61,7 +61,7 @@ Unit name. Without a suffix, `".service"` is added.
 
 ### `unit_file`
 
-Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place until the resource is removed.
+Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed.
 
 </Attribute>
 
@@ -69,7 +69,7 @@ Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a u
 
 ### `enabled`
 
-Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false.
+Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes. Any other stays, such as one made by hand, and so do all of them when no section names one. When a file resource writes one of these files, list it in `restarted_by` or `reloaded_by`: the same apply then moves the links.
 
 </Attribute>
 
