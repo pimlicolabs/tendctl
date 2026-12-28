@@ -44,7 +44,7 @@ func TestNpmPackageSpecNormalize(t *testing.T) {
 
 	const nameHint = `: put the version in version, a path or URL in source`
 	const badSource = ` must be the absolute path of a tarball (.tgz, .tar.gz or .tar) or a URL; write git@host:org/repo as git+ssh://git@host/org/repo`
-	const credentials = ` holds credentials, which plans, state and logs would show: put them in .npmrc or a git credential helper, with a sensitive file`
+	const login = `source holds a password or token, which plans and logs would show: put it in .npmrc or a git credential helper, with a sensitive file`
 	for _, tc := range []struct {
 		spec NpmPackageSpec
 		want string
@@ -90,17 +90,17 @@ func TestNpmPackageSpecNormalize(t *testing.T) {
 		{NpmPackageSpec{Name: "x", Source: "/var/tmp/a\tb/t.tgz"}, `source "/var/tmp/a\tb/t.tgz" holds "\t", which npm does not`},
 		{NpmPackageSpec{Name: "x", Source: "/var/tmp/a\nb/t.tgz"}, `holds "\n", which npm does not`},
 		{NpmPackageSpec{Name: "x", Source: "/opt/tool.zip"}, `source "/opt/tool.zip"` + badSource},
-		{NpmPackageSpec{Name: "x", Source: "git@github.com:o/r.git"}, `source "git@github.com:o/r.git"` + badSource},
+		{NpmPackageSpec{Name: "x", Source: "git@github.com:o/r.git"}, `source` + badSource},
 		{NpmPackageSpec{Name: "x", Source: "github:o/r"}, `source "github:o/r"` + badSource},
-		{NpmPackageSpec{Name: "x", Source: "npm:y@1.0.0"}, `source "npm:y@1.0.0"` + badSource},
+		{NpmPackageSpec{Name: "x", Source: "npm:y@1.0.0"}, `source` + badSource},
 		{NpmPackageSpec{Name: "x", Source: "file:/opt/t.tgz"}, `source "file:/opt/t.tgz"` + badSource},
 		{NpmPackageSpec{Name: "x", Source: "ftp://h/t.tgz"}, `source "ftp://h/t.tgz"` + badSource},
 		{NpmPackageSpec{Name: "x", Source: "https://h/a b.tgz"}, `source "https://h/a b.tgz"` + badSource},
 		{NpmPackageSpec{Name: "x", Source: "https://h/%zz.tgz"}, `source "https://h/%zz.tgz"` + badSource},
-		{NpmPackageSpec{Name: "x", Source: "https://u:t@h/t.tgz"}, `source "https://u:t@h/t.tgz"` + credentials},
-		{NpmPackageSpec{Name: "x", Source: "https://tok@h/t.tgz"}, `source "https://tok@h/t.tgz"` + credentials},
-		{NpmPackageSpec{Name: "x", Source: "git+https://tok@github.com/o/r.git"}, `source "git+https://tok@github.com/o/r.git"` + credentials},
-		{NpmPackageSpec{Name: "x", Source: "git+ssh://git:pw@h/o/r.git"}, `source "git+ssh://git:pw@h/o/r.git"` + credentials},
+		{NpmPackageSpec{Name: "x", Source: "https://u:t@h/t.tgz"}, login},
+		{NpmPackageSpec{Name: "x", Source: "https://tok@h/t.tgz"}, login},
+		{NpmPackageSpec{Name: "x", Source: "git+https://tok@github.com/o/r.git"}, login},
+		{NpmPackageSpec{Name: "x", Source: "git+ssh://git:pw@h/o/r.git"}, login},
 	} {
 		s := tc.spec
 		if err := s.Normalize(); err == nil || !strings.Contains(err.Error(), tc.want) {

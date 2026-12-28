@@ -59,13 +59,13 @@ func (s *DnfRepositorySpec) Normalize() error {
 func checkRepoURL(u string) error {
 	scheme, rest, ok := strings.Cut(u, "://")
 	if !ok || !slices.Contains([]string{"http", "https", "ftp", "file"}, scheme) {
-		return fmt.Errorf("url %q must be an http, https, ftp or file URL", u)
+		return badURL("url", u, "must be an http, https, ftp or file URL")
 	}
 	if strings.ContainsFunc(u, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
-		return fmt.Errorf("url %q must not contain whitespace or control characters", u)
+		return badURL("url", u, "must not contain whitespace or control characters")
 	}
 	if urlCredentials(rest) {
-		return fmt.Errorf("url %q must not hold credentials: plans show it", u)
+		return loginError("url", "")
 	}
 	return nil
 }

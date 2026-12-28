@@ -67,10 +67,10 @@ func (s *CargoPackageSpec) Normalize() error {
 		}
 		u, err := url.Parse(s.Git)
 		if err != nil || !cargoGitURL.MatchString(s.Git) {
-			return fmt.Errorf("git %q must be a URL; write git@host:org/repo as ssh://git@host/org/repo", s.Git)
+			return badURL("git", s.Git, "must be an http, https, ssh, git or file URL without \"?\" or \"#\"; write git@host:org/repo as ssh://git@host/org/repo")
 		}
 		if hasCredentials(u) {
-			return fmt.Errorf("git %q holds credentials, which plans and state would show: set net.git-fetch-with-cli = true in ~/.cargo/config.toml and use a git credential helper", s.Git)
+			return loginError("git", "set net.git-fetch-with-cli = true in ~/.cargo/config.toml and use a git credential helper")
 		}
 	}
 	for _, attr := range [][2]string{{"tag", s.Tag}, {"rev", s.Rev}} {

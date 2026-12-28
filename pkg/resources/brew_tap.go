@@ -42,7 +42,7 @@ func (s *BrewTapSpec) Normalize() error {
 func checkTapURL(u string) error {
 	if strings.HasPrefix(u, "-") || strings.ContainsFunc(u, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) ||
 		!strings.Contains(u, ":") && !strings.HasPrefix(u, "/") {
-		return fmt.Errorf("url %q must be a URL that git clones from, such as \"https://git.example.com/tools/homebrew-tap.git\"", u)
+		return badURL("url", u, "must be a URL that git clones from, such as \"https://git.example.com/tools/homebrew-tap.git\"")
 	}
 	scheme, _, ok := strings.Cut(u, "://")
 	if !ok {
@@ -50,11 +50,11 @@ func checkTapURL(u string) error {
 	}
 	p, err := url.Parse(u)
 	if err != nil {
-		return errors.New("url cannot be parsed as a URL")
+		return badURL("url", u, "cannot be parsed as a URL")
 	}
 	_, password := p.User.Password()
 	if password || p.User != nil && strings.HasPrefix(scheme, "http") {
-		return errors.New("url must not hold credentials: plans show it. Put them in the git credentials of Homebrew's owner")
+		return loginError("url", "put it in the git credentials of Homebrew's owner")
 	}
 	return nil
 }

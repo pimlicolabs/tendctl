@@ -209,7 +209,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   the output of a command that failed, use `resource.Printed(err)`, not `err.Error()`. An
   observation goes into the state: leave the output out by `Ctx.HideOutput` alone.
 - A URL or option that is shown as written takes no credentials: `Normalize` rejects them
-  and says where they go, such as the tool's own file, made `sensitive`.
+  and says where they go, such as the tool's own file, made `sensitive`. The error does not
+  quote them: `loginError` and `badURL` make it for a URL. One with nothing of the spec in
+  it is a `resource.PlainError`, which is shown for a sensitive value too.
 
 ## Failures and messages
 
@@ -235,6 +237,7 @@ One cause reads the same in every type:
 | Root's Python that others can change | `root runs no Python in <path>, as not only root can change it (<who>): ...`, which says to build it anew, or what else puts it right; for an interpreter that the config names, `root does not run <python>, as not only root can change it (<who>): set python to one that only root can change, or user to the user it is for` (`python_trust.go`) |
 | Installed by hand from elsewhere | `<name> was installed from <origin>, which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first` (`otherOrigin`) |
 | Excluded attributes | `absent excludes <attributes>` |
+| Password in a URL | `<attribute> holds a password or token, which plans and logs would show: <where it goes>` |
 | Kept, or waiting (log) | `keeping <x>: <y> needs it`; `waiting: <reason>`, once per reason |
 
 ## Tests

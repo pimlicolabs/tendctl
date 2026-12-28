@@ -47,7 +47,7 @@ func TestPipxPackageSpecNormalize(t *testing.T) {
 
 	const nameHint = `: a version goes in version, a URL or path in source`
 	const badSource = ` must be an absolute path or a URL; write git@host:org/repo as git+ssh://git@host/org/repo`
-	const credentials = ` holds credentials, which plans, state and logs would show`
+	const login = `source holds a password or token, which plans and logs would show: put it in the tool's configuration`
 	const badPython = ` must be a command name, such as "python3.12", or an absolute path`
 	for _, tc := range []struct {
 		spec PipxPackageSpec
@@ -75,10 +75,10 @@ func TestPipxPackageSpecNormalize(t *testing.T) {
 		{PipxPackageSpec{Name: "x", Source: "dist/x.whl"}, `source "dist/x.whl"` + badSource},
 		{PipxPackageSpec{Name: "x", Source: "/srv/../x.whl"}, `source: path "/srv/../x.whl" is not clean; write "/x.whl"`},
 		{PipxPackageSpec{Name: "x", Source: "/srv/project/"}, `source: path "/srv/project/" is not clean; write "/srv/project"`},
-		{PipxPackageSpec{Name: "x", Source: "git@github.com:psf/black.git"}, `source "git@github.com:psf/black.git"` + badSource},
-		{PipxPackageSpec{Name: "x", Source: "black @ git+https://h/r"}, `source "black @ git+https://h/r"` + badSource},
-		{PipxPackageSpec{Name: "x", Source: "https://u:p@h/x.whl"}, `source "https://u:p@h/x.whl"` + credentials},
-		{PipxPackageSpec{Name: "x", Source: "git+https://tok@github.com/o/r"}, `source "git+https://tok@github.com/o/r"` + credentials},
+		{PipxPackageSpec{Name: "x", Source: "git@github.com:psf/black.git"}, `source` + badSource},
+		{PipxPackageSpec{Name: "x", Source: "black @ git+https://h/r"}, `source` + badSource},
+		{PipxPackageSpec{Name: "x", Source: "https://u:p@h/x.whl"}, login},
+		{PipxPackageSpec{Name: "x", Source: "git+https://tok@github.com/o/r"}, login},
 		// pipx 1.4 to 1.7 cannot parse a URL without a host.
 		{PipxPackageSpec{Name: "x", Source: "file:///var/tmp/w%20x/x-1.0-py3-none-any.whl"}, `source "file:///var/tmp/w%20x/x-1.0-py3-none-any.whl" is a URL without a host, which pipx 1.4 to 1.7 cannot install: write its path, "/var/tmp/w x/x-1.0-py3-none-any.whl", instead`},
 		{PipxPackageSpec{Name: "x", Source: "git+file:///srv/repo"}, `source "git+file:///srv/repo" is a URL without a host, which pipx 1.4 to 1.7 cannot install: write the path of the file or directory instead`},

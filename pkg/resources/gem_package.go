@@ -50,7 +50,7 @@ func (s *GemPackageSpec) Normalize() error {
 	}
 	if s.Source != "" {
 		if !strings.HasPrefix(s.Source, "/") || !strings.HasSuffix(s.Source, ".gem") {
-			return fmt.Errorf("source %q must be the absolute path of a .gem file", s.Source)
+			return badURL("source", s.Source, "must be the absolute path of a .gem file")
 		}
 		if err := checkPath(s.Source); err != nil {
 			return fmt.Errorf("source: %w", err)

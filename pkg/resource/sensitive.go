@@ -10,13 +10,24 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
+// PlainError is an error of Normalize that has nothing of the spec in it, not even
+// a part: it is shown also when the attribute that it is about is sensitive.
+type PlainError string
+
+func (e PlainError) Error() string { return string(e) }
+
 // DecodeSensitive is Decode for a spec of which some attributes are sensitive:
 // its error shows nothing of them. An error can quote what is in the spec, or a
-// part of that, so it is given only when it is the same with another text there.
+// part of that, so it is given only when it is a PlainError, or the same with
+// another text there.
 func (t *Type) DecodeSensitive(raw json.RawMessage, sensitive []string) (any, error) {
 	spec, err := t.decode(raw)
 	if err == nil || len(sensitive) == 0 {
 		return spec, err
+	}
+	// Not errors.As: what wraps one can quote the spec.
+	if _, plain := err.(PlainError); plain {
+		return nil, err
 	}
 	masked, _ := secret.Mask(raw, sensitive)
 	if _, other := t.decode(masked); other != nil && other.Error() == err.Error() {

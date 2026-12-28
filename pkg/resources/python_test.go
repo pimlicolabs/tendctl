@@ -176,23 +176,23 @@ func TestCheckSource(t *testing.T) {
 		}
 	}
 	const form = ` must be an absolute path or a URL; write git@host:org/repo as git+ssh://git@host/org/repo`
-	const creds = ` holds credentials, which plans, state and logs would show: put them in the tool's configuration (pip.conf, uv.toml, ~/.netrc) with a sensitive file`
+	const login = `source holds a password or token, which plans and logs would show: put it in the tool's configuration (pip.conf, uv.toml, ~/.netrc) with a sensitive file`
 	for bad, want := range map[string]string{
 		"x.whl":                                `source "x.whl"` + form,
 		"./x.whl":                              `source "./x.whl"` + form,
-		"git@github.com:o/r.git":               `source "git@github.com:o/r.git"` + form,
-		"copier @ git@github.com:o/copier.git": `source "copier @ git@github.com:o/copier.git"` + form,
+		"git@github.com:o/r.git":               `source` + form,
+		"copier @ git@github.com:o/copier.git": `source` + form,
 		"HTTPS://h/x.whl":                      `source "HTTPS://h/x.whl"` + form,
 		"https://h/a b.whl":                    `source "https://h/a b.whl"` + form,
 		"https://":                             `source "https://"` + form,
 		"https://h/%zz":                        `source "https://h/%zz"` + form,
 		"/opt/../x":                            `source: path "/opt/../x" is not clean; write "/x"`,
 		"/opt/w/":                              `source: path "/opt/w/" is not clean; write "/opt/w"`,
-		"https://u:t@h/x.whl":                  `source "https://u:t@h/x.whl"` + creds,
-		"git+https://ghp_x@github.com/o/r":     `source "git+https://ghp_x@github.com/o/r"` + creds,
-		"http://token@h/x.whl":                 `source "http://token@h/x.whl"` + creds,
-		"git+ssh://git:pw@host/o/r":            `source "git+ssh://git:pw@host/o/r"` + creds,
-		"ftp://u:p@h/x.whl":                    `source "ftp://u:p@h/x.whl"` + creds,
+		"https://u:t@h/x.whl":                  login,
+		"git+https://ghp_x@github.com/o/r":     login,
+		"http://token@h/x.whl":                 login,
+		"git+ssh://git:pw@host/o/r":            login,
+		"ftp://u:p@h/x.whl":                    login,
 	} {
 		if err := checkSource(bad); err == nil || err.Error() != want {
 			t.Errorf("checkSource(%q) = %v, want %s", bad, err, want)

@@ -116,10 +116,10 @@ func checkSource(s string) error {
 	}
 	u, err := url.Parse(s)
 	if !sourceURL.MatchString(s) || err != nil {
-		return fmt.Errorf("source %q must be an absolute path or a URL; write git@host:org/repo as git+ssh://git@host/org/repo", s)
+		return badURL("source", s, "must be an absolute path or a URL; write git@host:org/repo as git+ssh://git@host/org/repo")
 	}
 	if hasCredentials(u) {
-		return fmt.Errorf("source %q holds credentials, which plans, state and logs would show: put them in the tool's configuration (pip.conf, uv.toml, ~/.netrc) with a sensitive file", s)
+		return loginError("source", "put it in the tool's configuration (pip.conf, uv.toml, ~/.netrc) with a sensitive file")
 	}
 	return nil
 }
