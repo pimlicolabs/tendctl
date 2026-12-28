@@ -114,8 +114,10 @@ Two kinds of resources work differently:
 
 - **A setting** is a value the host always has, such as its time zone, a kernel
   parameter or whether a service runs. Removing one leaves the value as it is,
-  and deletes the files tend wrote for it. It never needs a decision. A resource
-  with `absent = true`, which keeps something off the host, counts as one.
+  and deletes the files tend wrote for it. It never needs a decision. What tend made
+  itself is deleted: a line that a `file_line` added, or a service whose `unit_file`
+  you took out earlier. A resource with `absent = true`, which keeps something off the
+  host, counts as a setting.
 - **A [`cron_job`](/docs/reference/resources/cron_job/)** has no name that tells
   it apart from a line someone wrote. When a matching one is there, the plan
   fails until you [import](/docs/reference/config-language/#import) it.
@@ -129,6 +131,15 @@ created, except what still needs something first: when someone deleted or
 broke `uv` by hand, a Python that uv installed is removed once the apply has put uv back.
 A part of a file, such as a line or an SSH key, goes right before a `file` with
 `absent = true` that deletes the whole file, so after what that `file` depends on.
+
+When a resource is replaced, such as a `file` that gets another `path`, the new one is
+mostly made first. The old one is then deleted before the [trigger](#triggers) actions of
+the resources that list it, so a service does not load both files, and otherwise at the end
+of the apply. If something that depends on it is replaced too, that also gets its new one
+before either old one goes. Some can be in use until a service or container has restarted:
+a user, a mounted filesystem, a Docker image, or the whole directory of a `directory`, an
+`archive` or a `git_repo`. The old one of these goes at the end. An old `file` in that
+directory still goes before the actions of the resources that list it.
 
 The plan also says what else a removal, or `absent`, takes along, under "takes along". One that
 cannot go ahead, or that would take what the config has to decide about, fails
@@ -159,6 +170,18 @@ Changed outside tend since the last apply:
 A check that cannot tell, because a service that it asks is down, fails too, and its
 last lines then say so.
 
+Some resources can only be read through a server or a tool, such as a role through
+PostgreSQL. While that is stopped or not installed, the plan does not know whether the
+resource is still there, and says why:
+
+```text
+Changed outside tend since the last apply:
+  ~ postgres_role.app (app): could not be read: no PostgreSQL server answers on the local socket
+```
+
+The plan lists it as one to create, since the same apply may start the server. The apply
+then goes on with what is there.
+
 ## Triggers
 
 A service has to reload or restart when a file that it reads changes, and an
@@ -176,8 +199,15 @@ runs once for what changed, and is not lost:
   package started, gets the action if tend changed a file for it in the same
   apply. The plan can only show this for a service that is on the host by then.
   A package that was installed already is built again in the same way.
+- **A file that you stop listing** in the edit that changes it still counts, since
+  the service has read it. If the service comes first in that apply, its action runs
+  at the end, after all other changes.
 - **What tend only adopts,** and finds as the config says, is no change. Taking
   over a host where everything is right restarts nothing.
+
+An action is lost only when tend itself ends on the host in the middle of a change, as
+after a `kill -9` or, when tend manages the machine it runs on, a
+[second Ctrl-C](#stopping-a-run) or a closed terminal. Restart the service yourself then.
 
 tend knows only the changes it makes. After you edit a file by hand, the service
 is reloaded when the next apply puts the file back.
@@ -193,6 +223,11 @@ is reloaded when the next apply puts the file back.
 | `?` | It left the config and needs a decision. |
 | `!` | Run its trigger action, such as reloading or restarting a service. |
 | `>` | Record its new name, or that it is now tend's own. The host is not touched. |
+
+For an entry in a shared file or list, such as a `hosts_entry`, a `known_host` or a
+`file_line`, `-/+` removes the old entry before it writes the new one. The plan is made
+before that, so it can say that it adopts tend's own old entry, and its diff can still
+show a part of that.
 
 An action that is due from an earlier apply says since when:
 

@@ -13,7 +13,7 @@ import (
 
 // FileLineSpec is one line in a text file.
 type FileLineSpec struct {
-	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set."`
+	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead."`
 	Line         string `hcl:"line,optional" json:"line,omitempty" doc:"The whole line, without a line break. Required unless absent is set."`
 	Regexp       string `hcl:"regexp,optional" json:"regexp,omitempty" doc:"Regular expression (Go RE2 syntax) that finds the line, matched against each line without its line break; it must match line. Omit it to find the line by exact match."`
 	InsertAfter  string `hcl:"insert_after,optional" json:"insert_after,omitempty" doc:"Where an added line goes: after the last line that matches this regular expression, or at the end of the file if none does. Not used once the line exists."`
@@ -201,12 +201,12 @@ func (fileLineImpl) Desired(c *resource.Ctx, s *FileLineSpec) (fileLineObserved,
 }
 
 func (fileLineImpl) Preview(c *resource.Ctx, s *FileLineSpec) (resource.Preview, error) {
-	current, _, err := readText(s.Path)
+	current, exists, err := readText(s.Path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
 	converged, _ := convergeLines(current, s.rule())
-	return textPreview(s.Path, current, converged, hides(c, s.Sensitive, s.Path)), nil
+	return edits(textPreview(s.Path, current, converged, hides(c, s.Sensitive, s.Path)), exists), nil
 }
 
 // SecretPaths: sensitive lines hide the file from every plan, since
@@ -332,6 +332,19 @@ func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) err
 		out, _ := convergeLines(old, lineRule{Match: func(text string) bool { return text == s.Line }})
 		return out, nil
 	})
+}
+
+// Deletes: a line that tend added goes, as Delete says, and one that it found
+// and changed stays.
+func (fileLineImpl) Deletes(c *resource.Ctx, s *FileLineSpec, d fileLineData) (bool, error) {
+	if !d.Added || s.Absent {
+		return false, nil
+	}
+	old, err := d.text(s.Path)
+	if err != nil || !slices.ContainsFunc(splitLines(old), func(l string) bool { return lineText(l) == s.Line }) {
+		return false, err
+	}
+	return len(s.successors(c, d.path(s.Path), old)) == 0, nil
 }
 
 // ManagedPaths keeps the file from a directory that purges, under every

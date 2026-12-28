@@ -82,7 +82,9 @@ func (selinuxBooleanImpl) Read(c *resource.Ctx, s *SELinuxBooleanSpec) (selinuxB
 	if newName, ok := renamedBoolean(string(b), s.Name); ok {
 		return selinuxBooleanObserved{}, false, fmt.Errorf("%s is the old name of %s: use %q", s.Name, newName, newName)
 	}
-	c.Unseen = missing
+	if missing {
+		c.Unseen, c.Unmet.Now = true, "semanage is not installed"
+	}
 	return selinuxBooleanObserved{}, false, nil
 }
 

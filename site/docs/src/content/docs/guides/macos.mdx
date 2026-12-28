@@ -286,6 +286,18 @@ without it Apple's. A command that names a full path, such as `/opt/homebrew/bin
 runs it also as root. That is your choice then. [How it
 works](/docs/how-it-works/#the-environment-commands-run-in) has the whole rule.
 
+A `python_venv` for root is the exception: its `python` must be one that only root can
+change, which none of Homebrew's is. Apple's `python3` is, unless Xcode is selected:
+admins can write in `/Applications`, where Xcode is. Root then needs the one of the
+Command Line Tools:
+
+```hcl
+python_venv "app" {
+  path   = "/opt/app/venv"
+  python = "/Library/Developer/CommandLineTools/usr/bin/python3"
+}
+```
+
 ## Homebrew packages
 
 tend uses the Homebrew that is on the Mac, and does not install it: do that first, as

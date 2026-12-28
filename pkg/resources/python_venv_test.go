@@ -16,6 +16,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -307,6 +310,158 @@ func TestHandOverToRoot(t *testing.T) {
 	fi, _ := os.Stat(dir)
 	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 || fi.Mode()&(fs.ModePerm|fs.ModeSetgid) != want {
 		t.Fatalf("%d:%d %v", st.Uid, st.Gid, fi.Mode())
+	}
+}
+
+// TestBuildIn: after a build that fails, an empty directory that was there has
+// its owner, group and mode again. As root, which others than root had it.
+func TestBuildIn(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+	a := account{Name: "app", UID: uid, GID: gid}
+	if uid == 0 {
+		uid, gid = unnamedIDs(t)
+	}
+	dir := t.TempDir()
+	must(t, os.Chown(dir, uid, gid))
+	must(t, os.Chmod(dir, fs.ModeSticky|0o770))
+	check := func(when, tree string) {
+		t.Helper()
+		fi, err := os.Stat(dir)
+		must(t, err)
+		if st := statOf(fi); int(st.Uid) != uid || int(st.Gid) != gid || fi.Mode() != fs.ModeDir|fs.ModeSticky|0o770 {
+			t.Errorf("%s: %d:%d %v", when, st.Uid, st.Gid, fi.Mode())
+		}
+		if got := listTree(t, dir); got != tree {
+			t.Errorf("%s: left %s", when, got)
+		}
+	}
+	c := &resource.Ctx{}
+	failed := errors.New("ensurepip is not available")
+	err := buildIn(c, openTestVenv(t, dir), a, func() error {
+		if fi, _ := os.Stat(dir); int(statOf(fi).Uid) != a.UID {
+			t.Errorf("built in a directory of %d's", statOf(fi).Uid)
+		}
+		mkTree(t, dir, "pyvenv.cfg", "bin/python")
+		must(t, os.Chmod(dir, 0o777))
+		return failed
+	})
+	if !errors.Is(err, failed) || err.Error() != failed.Error() {
+		t.Fatalf("err = %v", err)
+	}
+	check("a failed build", "")
+
+	// Filled since Read: nothing is built, and it keeps what it holds. It was not
+	// taken, so it is not given back either: where tend cannot take it, as on a
+	// read-only filesystem, that would fail too.
+	mkTree(t, dir, "theirs")
+	changed := func() time.Time {
+		fi, err := os.Stat(dir)
+		must(t, err)
+		return statOf(fi).Changed
+	}
+	before := changed()
+	time.Sleep(20 * time.Millisecond) // the clock of a filesystem is coarse
+	err = buildIn(c, openTestVenv(t, dir), a, func() error { t.Error("built"); return nil })
+	if err == nil || !strings.Contains(err.Error(), "is not empty any more") {
+		t.Fatalf("err = %v", err)
+	}
+	check("no build", "theirs")
+	if after := changed(); !after.Equal(before) {
+		t.Errorf("no build: changed at %v, and at %v before", after, before)
+	}
+}
+
+// TestBuildInEmptiesAlone: what a failed build left is removed while the directory
+// is root's alone. Whoever else can write in it then, the environment's user or who
+// had it before, could lose a file with that.
+func TestBuildInEmptiesAlone(t *testing.T) {
+	const files, had, built = 2000, 0o770, 0o777
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, had))
+	mode := func() fs.FileMode {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return 0
+		}
+		return fi.Mode().Perm()
+	}
+	looking, seen := make(chan bool), make(chan string, 1)
+	watch := func() {
+		for first := true; ; first = false {
+			before := mode()
+			left, err := os.ReadDir(dir)
+			after := mode()
+			if first {
+				close(looking)
+			}
+			switch {
+			case err != nil || len(left) == 0:
+				seen <- ""
+				return
+			case before == had:
+				seen <- fmt.Sprintf("given back with %d files in it", len(left))
+				return
+			case after == built && len(left) < files:
+				seen <- fmt.Sprintf("still the user's with %d files left", len(left))
+				return
+			}
+		}
+	}
+	failed := errors.New("ensurepip is not available")
+	a := account{Name: "app", UID: os.Getuid(), GID: os.Getgid()}
+	err := buildIn(&resource.Ctx{}, openTestVenv(t, dir), a, func() error {
+		for i := range files {
+			must(t, os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), nil, 0o644))
+		}
+		must(t, os.Chmod(dir, built))
+		go watch()
+		<-looking
+		return failed
+	})
+	if !errors.Is(err, failed) || err.Error() != failed.Error() {
+		t.Fatalf("err = %v", err)
+	}
+	if got := <-seen; got != "" {
+		t.Error(got)
+	}
+	if got := mode(); got != had {
+		t.Errorf("mode %v", got)
+	}
+}
+
+// TestPythonVenvWithoutPython: with an interpreter that is missing or broken, the
+// create fails before it makes a directory or touches the one that is there.
+func TestPythonVenvWithoutPython(t *testing.T) {
+	me, err := user.Current()
+	if err != nil {
+		t.Skip(err)
+	}
+	if me.Uid == "0" {
+		t.Skip("root builds in no temporary directory")
+	}
+	parent, bin := t.TempDir(), t.TempDir()
+	must(t, os.WriteFile(filepath.Join(bin, "broken"), []byte("#!/bin/sh\necho tend-broken >&2\nexit 1\n"), 0o755))
+	mkTree(t, parent, "there/")
+	changed := func(path string) unix.Timespec {
+		var st unix.Stat_t
+		must(t, unix.Stat(path, &st))
+		return st.Ctim
+	}
+	c := &resource.Ctx{Context: context.Background(), Log: func(string) {}}
+	for python, want := range map[string]string{
+		bin + "/python3.99": bin + "/python3.99 is not installed: ",
+		bin + "/broken":     "tend-broken",
+	} {
+		for _, name := range []string{"there", "new"} {
+			before := []unix.Timespec{changed(parent), changed(parent + "/there")}
+			_, err := venvImpl{}.Create(c, &PythonVenvSpec{Path: filepath.Join(parent, name), Python: python, User: me.Username}, nil)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s in %s: err = %v", python, name, err)
+			}
+			if after := []unix.Timespec{changed(parent), changed(parent + "/there")}; !slices.Equal(before, after) {
+				t.Errorf("%s in %s: changed something: %v, then %v", python, name, before, after)
+			}
+		}
 	}
 }
 

@@ -47,7 +47,11 @@ func indexDrift(ds []Drift) entry {
 func indexChanges(cs []Change) entry {
 	e := entry{values: map[string]map[string]any{}}
 	for _, c := range cs {
-		e.add(c.Address, c)
+		addr := c.Address
+		for e.values[addr] != nil { // such as its trigger action at the end
+			addr += " again"
+		}
+		e.add(addr, c)
 	}
 	return e
 }

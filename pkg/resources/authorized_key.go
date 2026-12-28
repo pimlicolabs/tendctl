@@ -23,7 +23,7 @@ import (
 // AuthorizedKeySpec is a public key in a user's ~/.ssh/authorized_keys.
 type AuthorizedKeySpec struct {
 	User    string   `hcl:"user" json:"user" doc:"User whose ~/.ssh/authorized_keys holds the key. The home directory comes from the passwd database and must exist when the key is added."`
-	Key     string   `hcl:"key" json:"key" doc:"The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(\"alice.pub\"). The comment is written with the key."`
+	Key     string   `hcl:"key" json:"key" doc:"The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(\"alice.pub\"). The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default."`
 	Options []string `hcl:"options,optional" json:"options,omitempty" doc:"Key options, applied by sshd in order, each written as in authorized_keys, such as \"restrict\", \"from=\\\"10.0.0.0/8\\\"\" or \"command=\\\"/usr/local/bin/backup\\\"\". Default none."`
 	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. The plan fails when that takes the last key that logs in root or the user tend connects as. Excludes options."`
 
@@ -593,6 +593,10 @@ func (authorizedKeyImpl) Setting(_ *resource.Ctx, s *AuthorizedKeySpec) bool { r
 var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, struct{}]("authorized_key",
 	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty. With absent = true, removing it changes no line. The plan fails rather than take the last key that logs in root or the user tend connects as, whether that key leaves the config, is to be absent, gets a command in its options, or gets or loses cert-authority, with which only certificates that it signed log in. A new key beside it does not count until it is on the host, so swapping that last key takes two applies: one that adds the new key, one that takes the old one. To leave no key at all, replace the user's keys in the config with a file that has absent = true and the path of authorized_keys. The keys then stay until it is that file's turn, after what it depends on.",
 	false, authorizedKeyImpl{})
+
+// DeleteUnused: Delete refuses the last key that logs in, and a later resource
+// can add another.
+func (authorizedKeyImpl) DeleteUnused() {}
 
 func (authorizedKeyImpl) ID(s *AuthorizedKeySpec) string { return s.User + ": " + s.fingerprint }
 

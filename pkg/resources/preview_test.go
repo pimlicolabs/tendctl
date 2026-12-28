@@ -68,3 +68,49 @@ func TestPreviewLeavesOutIgnored(t *testing.T) {
 		}
 	}
 }
+
+// The preview of a type that edits part of a file says whether that file is there:
+// the lines of a new one, and the whole of a file, are in the config.
+func TestPreviewOfAPart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f")
+	fstabAt(t, path)
+	line, err := decodeFileLine(t, `{"path":"`+path+`","line":"new","create":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Context: context.Background()}
+	of := func(typ *resource.Type, spec any) func() (resource.Preview, error) {
+		return func() (resource.Preview, error) { return typ.Preview(c, spec) }
+	}
+	previews := []struct {
+		name string
+		// part is set for the types that edit part of a file, and made for those
+		// that make a missing one.
+		part, made bool
+		preview    func() (resource.Preview, error)
+	}{
+		{"file", false, true, of(File, &FileSpec{Path: path, Content: "new\n"})},
+		{"file_line", true, true, of(FileLine, line)},
+		{"file_block", true, true, of(FileBlock, blockOf(t, path, "new", "", ""))},
+		{"file_replace", true, false, of(FileReplace, mustFileReplace(t, `{"path":"`+path+`","regexp":"^old$","replacement":"new"}`))},
+		{"mount", true, true, of(Mount, &MountSpec{Path: "/mnt/x", Source: "tmpfs", FSType: "tmpfs", Options: []string{"defaults"}})},
+		{"swap_file", true, true, of(SwapFile, &SwapFileSpec{Path: "/swapfile", Size: "1G"})},
+		{"hosts_entry", true, true, func() (resource.Preview, error) {
+			return namesPreview(c, path, "lines", hrule(t, "192.0.2.1", "preview.tend.test"), false)
+		}},
+	}
+	for _, there := range []bool{false, true} {
+		if there {
+			if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, p := range previews {
+			got, err := p.preview()
+			if err != nil || (got.TextDiff != "") != (there || p.made) || got.Edits != (there && p.part) {
+				t.Errorf("%s, the file there %v: %+v, %v", p.name, there, got, err)
+			}
+		}
+	}
+}

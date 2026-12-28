@@ -141,17 +141,17 @@ func TestCrontabListError(t *testing.T) {
 		_, err := c.Output(resource.Command{Name: "sh", Args: []string{"-c", script}})
 		return err
 	}
-	if err := crontabListError(nil); err != nil {
+	if err := crontabListError("tend-cron", nil); err != nil {
 		t.Errorf("nil: %v", err)
 	}
-	if err := crontabListError(run("echo 'no crontab for tend-cron' >&2; exit 1")); err != nil {
+	if err := crontabListError("tend-cron", run("echo 'no crontab for tend-cron' >&2; exit 1")); err != nil {
 		t.Errorf("no crontab: %v", err)
 	}
-	if err := crontabListError(run("echo 'The user tend-cron cannot use this program (crontab)' >&2; exit 1")); !errors.Is(err, errDenied) {
+	if err := crontabListError("tend-cron", run("echo 'The user tend-cron cannot use this program (crontab)' >&2; exit 1")); !errors.Is(err, errDenied) {
 		t.Errorf("denied: %v", err)
 	}
 	_, missing := c.Output(resource.Command{Name: "tend-no-such-crontab"})
-	if err := crontabListError(missing); !errors.Is(err, errNoCrontab) {
+	if err := crontabListError("tend-cron", missing); !errors.Is(err, errNoCrontab) {
 		t.Errorf("missing: %v", err)
 	}
 	for _, script := range []string{
@@ -160,10 +160,42 @@ func TestCrontabListError(t *testing.T) {
 		"exit 1",
 	} {
 		err := run(script)
-		if got := crontabListError(err); got != err {
+		if got := crontabListError("tend-cron", err); got != err {
 			t.Errorf("%s: %v, want the error itself", script, got)
 		}
 	}
+}
+
+// TestCrontabUnread: the plan says why tend cannot read a crontab in the words
+// that the other types have for it, with the user's name.
+func TestCrontabUnread(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	fakeAccounts(t, map[string]string{"dev": t.TempDir()})
+	check := func(user, why string) {
+		t.Helper()
+		for typ, read := range map[string]func() (bool, error){
+			"cron_job": func() (bool, error) {
+				_, exists, err := cronJobImpl{}.Read(c, &CronJobSpec{User: user, Name: "backup"})
+				return exists, err
+			},
+			"cron_env": func() (bool, error) {
+				_, exists, err := cronEnvImpl{}.Read(c, &CronEnvSpec{User: user, Name: "MAILTO"})
+				return exists, err
+			},
+		} {
+			c.Unseen, c.Unmet = false, resource.Unmet{}
+			if exists, err := read(); exists || err != nil || !c.Unseen || c.Unmet.Now != why {
+				t.Errorf("%s: exists %v, unseen %v, %q, %v; want unseen, %q", typ, exists, c.Unseen, c.Unmet.Now, err, why)
+			}
+		}
+	}
+	check("nobody-here", "user nobody-here does not exist")
+	dir := t.TempDir()
+	fakeTool(t, dir, "crontab", "echo \"The user $3 cannot use this program (crontab)\" >&2; exit 1\n")
+	onPath(t, dir)
+	check("dev", "dev may not use crontab")
+	offPath(t, "crontab")
+	check("dev", "crontab is not installed")
 }
 
 func TestCronSpool(t *testing.T) {

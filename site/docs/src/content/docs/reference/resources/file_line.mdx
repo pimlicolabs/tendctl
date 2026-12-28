@@ -30,6 +30,7 @@ file_line "journal_size" {
 
 systemd_service "journald" {
   name         = "systemd-journald"
+  enabled      = false # systemd always starts it, so it has no [Install] section
   restarted_by = file_line.journal_size
 }
 ```
@@ -43,7 +44,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set.
+Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead.
 
 </Attribute>
 

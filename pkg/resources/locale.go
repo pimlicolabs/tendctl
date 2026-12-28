@@ -98,21 +98,28 @@ func (localeImpl) Read(c *resource.Ctx, s *LocaleSpec) (localeObserved, bool, er
 	}
 	id := normalizeLocale(s.Name)
 	if host.Family == "debian" {
-		// Without the locales package: absent, so that one apply can
-		// install it first.
-		installed, err := localesInstalled()
-		if err != nil || !installed {
+		// The locales package may be missing: one apply can install it
+		// first. Its removal leaves /etc/locale.gen, and installing it again
+		// compiles what is enabled there, so that is there before tend.
+		content, gone, err := readLocaleGen()
+		if err != nil {
 			return o, false, err
 		}
-		content, exists, err := readText(localeGen)
-		if err != nil || !exists {
-			return o, false, err
+		if gone {
+			c.Unseen, c.Unmet.Now = true, "locales is not installed"
 		}
 		_, enabled := genLine(content, id, true)
 		o.Enabled = &enabled
 		if _, listed := genLine(content, id, false); !listed {
-			if _, err := supportedLine(s.Name, id); err != nil {
+			// SUPPORTED goes with the package.
+			installed, err := localesInstalled()
+			if err != nil {
 				return o, false, err
+			}
+			if installed {
+				if _, err := supportedLine(s.Name, id); err != nil {
+					return o, false, err
+				}
 			}
 		}
 	}
@@ -248,6 +255,24 @@ func localesInstalled() (bool, error) {
 	return true, nil
 }
 
+// readLocaleGen reads /etc/locale.gen. gone is set while it links to a list
+// that is not there because the locales package is not: debconf's "All locales"
+// makes it a link to the package's own list, and removing the package leaves
+// the link. What it enables comes back with the package.
+func readLocaleGen() (content []byte, gone bool, err error) {
+	installed, err := localesInstalled()
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := os.Readlink(localeGen); err == nil && !installed {
+		if _, err := os.Stat(localeGen); errors.Is(err, fs.ErrNotExist) {
+			return nil, true, nil
+		}
+	}
+	content, _, err = readText(localeGen)
+	return content, false, err
+}
+
 // enableLocaleGen enables the locale id in /etc/locale.gen; changed is
 // false when it was. A symlink there is debconf's "All locales", which
 // enables every locale of the package's own list: tend reads through it but
@@ -313,17 +338,22 @@ func localeGenerate(c *resource.Ctx, s *LocaleSpec, id string) error {
 // localeListedIn is the list that has locale-gen compile the locale id, or
 // "": /etc/locale.gen, or a list of an Ubuntu language pack.
 func localeListedIn(id string) (string, error) {
-	lists := []string{localeGen}
+	content, _, err := readLocaleGen()
+	if err != nil {
+		return "", err
+	}
+	if _, ok := genLine(content, id, true); ok {
+		return localeGen, nil
+	}
 	entries, err := os.ReadDir(localeSupportedD)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
-			lists = append(lists, filepath.Join(localeSupportedD, e.Name()))
+		if e.IsDir() {
+			continue
 		}
-	}
-	for _, list := range lists {
+		list := filepath.Join(localeSupportedD, e.Name())
 		content, _, err := readText(list)
 		if err != nil {
 			return "", err

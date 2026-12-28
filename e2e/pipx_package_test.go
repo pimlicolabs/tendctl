@@ -289,6 +289,14 @@ func pipxWheel(name, version, command string, requires ...string) (file string, 
 	return dist + "-py3-none-any.whl", buf.Bytes()
 }
 
+// wheel writes a wheel, as pipxWheel gives it, into dir for every user to read,
+// and returns its path.
+func (h *host) wheel(dir, file string, data []byte) string {
+	h.t.Helper()
+	h.sh("echo " + base64.StdEncoding.EncodeToString(data) + " | base64 -d > " + dir + "/" + file + " && chmod 644 " + dir + "/" + file)
+	return dir + "/" + file
+}
+
 // pipxWheels writes the test's wheels into /var/tmp/tend-pipx, as a
 // fixture: tend-pipx-test 1.0 and 2.0, whose command tend-pipx-test prints
 // its name and version; tend-pipx-meta 1.0, which has no command and
@@ -984,8 +992,9 @@ pipx_package "six" {
 		}
 
 		if h.mac {
-			// pipx stays where it is there. Root does not run Homebrew's.
-			pipxFails(h, pipxCow(h, ""), "pipx_package.cow", `root has no pipx: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install pipx for that user first, with brew_package "pipx" in depends_on`)
+			// pipx stays where it is there. Root does not run Homebrew's, nor the
+			// Python that pipxCow sets.
+			pipxFails(h, h.graph("pipx_package \"cow\" {\n  name = \"pycowsay\"\n}"), "pipx_package.cow", `root has no pipx: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install pipx for that user first, with brew_package "pipx" in depends_on`)
 			return
 		}
 
@@ -1633,7 +1642,9 @@ func TestPipxPackageIgnoredPython(t *testing.T) {
 
 // TestPipxPackageIgnoredPythonChangedSince: an earlier resource of the apply
 // puts another Python at the ignored python. The application stays on its
-// own, both when a package is injected and when a new version reinstalls it.
+// own, both when a package is injected and when a new version reinstalls it, and
+// so it does at the next apply, since the config still names the same python. A
+// reinstall does without that python, once it is gone.
 func TestPipxPackageIgnoredPythonChangedSince(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
@@ -1673,12 +1684,17 @@ pipx_package "cow" {
 			h.sh("rm -f " + changed + " && " + leadTo(first))
 			h.apply(cfg("", "", `version = "0.0.0.1"`))
 			built, inode := pipxBuilt(h, venv), pipxInode(h, venv)
-			applyLate(h, cfg(lateExec(leadTo(other)+" && touch "+changed, changed), "exec.late", tc.attrs))
+			h.apply(cfg(lateExec(leadTo(other)+" && touch "+changed, changed), "exec.late", tc.attrs))
 			if got := pipxRecorded(h, venv); got != tc.recorded || pipxBuilt(h, venv) != built {
 				t.Errorf("recorded: %q, want %q; built for %s, was %s", got, tc.recorded, pipxBuilt(h, venv), built)
 			}
 			if strings.Contains(tc.attrs, "inject") && pipxInode(h, venv) != inode {
 				t.Error("reinstalled to inject a package")
+			}
+			h.sh("rm " + python)
+			h.apply(cfg("", "", tc.attrs+"\n  include_deps = true"))
+			if got := pipxRecorded(h, venv); got != tc.recorded || pipxBuilt(h, venv) != built {
+				t.Errorf("without the ignored python: recorded: %q, want %q; built for %s, was %s", got, tc.recorded, pipxBuilt(h, venv), built)
 			}
 			h.apply(h.graph(""))
 		}
