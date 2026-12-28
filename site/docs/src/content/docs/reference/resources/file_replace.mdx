@@ -37,7 +37,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the replacement is applied: tend never creates it.
+Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the replacement is applied: tend never creates it. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead.
 
 </Attribute>
 

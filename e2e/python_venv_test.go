@@ -549,6 +549,108 @@ exec python3 "$@"
 	})
 }
 
+// pvFails makes a Python in the directory dir and returns its path. Its venv fails
+// once it has written its files and let others in. A user other than root goes on
+// writing there, until they no longer can.
+func pvFails(h *host, dir string) string {
+	h.t.Helper()
+	const late = `#!/bin/sh
+case " $* " in *" venv "*)
+  python3 "$@"
+  for venv; do :; done
+  chmod 777 "$venv"
+  chmod +a 'everyone allow list,add_file,file_inherit' "$venv" 2>/dev/null || setfacl -m u:nobody:rwx,d:u:nobody:rwx "$venv"
+  if [ "$(id -u)" != 0 ]; then
+    { i=0; while [ $i -lt 100000 ] && echo > "$venv/late$i"; do i=$((i+1)); done; } >/dev/null 2>&1 &
+    sleep 0.2
+  fi
+  echo "tend-late fails" >&2
+  exit 1;;
+esac
+exec python3 "$@"
+`
+	python := dir + "/py/python3"
+	h.sh("mkdir " + dir + "/py && printf '%s' " + quote(late) + " > " + python + " && chmod 755 " + python)
+	return python
+}
+
+// An empty directory that was there keeps its owner, group, mode and ACL when the
+// build in it fails, whatever the environment's user did with it meanwhile, and
+// nothing that they still write while tend empties it stays there.
+func TestPythonVenvFailedBuild(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		h.user("tend-heir")
+		pvPython(h)
+		dir := h.scratch("venv-failed")
+		fails, missing := pvFails(h, dir), "/usr/local/bin/python3.99"
+		const notInstalled = "/usr/local/bin/python3.99 is not installed: install it first, with "
+
+		for i, c := range []struct {
+			user, owner, mode string
+			inherit           bool // an ACL that root refuses, once the directory is root's
+			python, want      string
+		}{
+			{"tend-tester", "root", "750", false, missing, notInstalled},
+			{"tend-tester", "root", "750", false, fails, "tend-late fails"},
+			{"tend-tester", "tend-heir", "700", true, fails, "tend-late fails"},
+			{"root", "tend-heir", "777", false, missing, notInstalled},
+			{"root", "tend-heir", "777", false, fails, "tend-late fails"},
+			{"root", "tend-heir", "775", true, fails, " to what root builds in it: remove it with "},
+		} {
+			venv := fmt.Sprintf("%s/%d", dir, i)
+			h.sh("mkdir -m " + c.mode + " " + venv + " && chown " + c.owner + ":" + h.group(c.owner) + " " + venv)
+			h.allow(venv, c.inherit)
+			look := func() string { return h.sh("stat -c '%U:%G %a' "+venv+" && ls -A "+venv) + h.acl(venv) }
+			before := look()
+			err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = %q
+  python = %q
+}`, venv, c.user, c.python)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%+v: err = %v", c, err)
+			}
+			if after := look(); after != before {
+				t.Errorf("%+v: the directory was\n%sand is\n%s", c, before, after)
+			}
+		}
+	})
+}
+
+// TestPythonVenvMacNoACLs: the directory gets its owner back also on a file system
+// that has owners but no ACLs, as one over NFS can be. The one macOS always has is
+// devfs, in which the build makes directories and no files.
+func TestPythonVenvMacNoACLs(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		pvPython(h)
+		python := pvFails(h, h.scratch("venv-no-acls"))
+		// Not in the scratch directory: what is mounted must not go with that.
+		const devfs, venv = macRoot + "/venv-devfs", macRoot + "/venv-devfs/venv"
+		h.fixture("mkdir "+devfs+" && mount -t devfs devfs "+devfs, "umount -f "+devfs+"; rmdir "+devfs)
+		h.sh("mkdir -m 750 " + venv)
+		if out, err := h.try("chmod +a 'daemon allow read' " + venv); err == nil || !strings.Contains(out, "not supported") {
+			t.Fatalf("devfs has ACLs: %v: %s", err, out)
+		}
+		look := func() string { return h.sh("stat -c '%U:%G %a' " + venv + " && ls -A " + venv) }
+		before := look()
+		err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = "tend-tester"
+  python = %q
+}`, venv, python)))
+		if err == nil || !strings.Contains(err.Error(), "tend-late fails") {
+			t.Errorf("err = %v", err)
+		}
+		if after := look(); after != before {
+			t.Errorf("the directory was\n%sand is\n%s", before, after)
+		}
+	})
+}
+
 // TestPythonVenvMacACL: root does not build where an ACL, which no mode limits on
 // macOS, lets a user swap what root would run. It says how to remove it, and
 // leaves it.
@@ -576,16 +678,16 @@ func TestPythonVenvMacACL(t *testing.T) {
 }
 
 // TestPythonVenvMacPython: what an interpreter that is not there needs, by its
-// name and by its path, which root may run also from Homebrew's directories.
+// name and by its path.
 func TestPythonVenvMacPython(t *testing.T) {
 	onHosts(t, macHosts, func(t *testing.T, h *host) {
 		h.user("tend-tester")
 		dir := h.scratch("venv-python")
 		h.sh("chown tend-tester " + dir)
 		for _, c := range []struct{ user, python, want string }{
-			{"root", "/opt/homebrew/bin/python3.99", `/opt/homebrew/bin/python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
 			{"root", "/usr/local/bin/python3.99", "/usr/local/bin/python3.99 is not installed: install it first, with what provides it, such as a uv_python, in depends_on"},
 			{"tend-tester", "python3.99", `python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
+			{"tend-tester", "/opt/homebrew/bin/python3.99", `/opt/homebrew/bin/python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
 			{"tend-tester", "python", "python is not installed: set python to a command that is, such as "},
 		} {
 			path := dir + "/venv"
@@ -1057,16 +1159,17 @@ python_venv "app" {
 	})
 }
 
-// TestPythonVenvIgnoredPythonUpgradedSince: an earlier resource of the apply
-// puts another Python at the ignored python, and the environment with its
-// packages stays.
-func TestPythonVenvIgnoredPythonUpgradedSince(t *testing.T) {
+// TestPythonVenvIgnoredPythonUpgraded: another Python is at the ignored python by
+// now, put there since the last apply or by an earlier resource of this one. The
+// environment with its packages stays, until the config names another python.
+func TestPythonVenvIgnoredPythonUpgraded(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.user("tend-tester")
 		pvPython(h)
 		const venv, python, upgraded = "/opt/tend-ignored-late", "/opt/tend-ignored-python", "/opt/tend-ignored-upgraded"
-		h.fixture("printf '#!/bin/sh\\nexec python3 \"$@\"\\n' > "+python+" && chmod 755 "+python, "rm -f "+python+" "+upgraded)
-		cfg := func(before, after string, systemSite bool) *graph.Graph {
+		first := `printf '#!/bin/sh\nexec python3 "$@"\n' > ` + python + " && chmod 755 " + python
+		h.fixture(first, "rm -f "+python+" "+upgraded)
+		cfg := func(before, after, python string, systemSite bool) *graph.Graph {
 			return h.graph(before + fmt.Sprintf(`
 python_venv "app" {
   path                 = %q
@@ -1080,16 +1183,37 @@ python_venv "app" {
   }
 }`, venv, python, systemSite, after))
 		}
-		h.apply(cfg("", "", false))
-		pvMarker(h, venv, "tend-tester")
 		// It says it is 3.1, as another version would, when tend asks.
 		upgrade := `printf '#!/bin/sh\ncase "$2" in -c) python3 "$@" | sed 1s,.*,3.1,;; *) exec python3 "$@";; esac\n' > ` + python + " && touch " + upgraded
-		applyLate(h, cfg(lateExec(upgrade, upgraded), "exec.late", true))
-		if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
-			t.Fatalf("the upgraded Python says %q", got)
+		stays := func(systemSite string) {
+			t.Helper()
+			if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
+				t.Fatalf("the upgraded Python says %q", got)
+			}
+			if !pvHasMarker(h, venv) || pvSystemSite(h, venv) != systemSite {
+				t.Fatalf("packages kept: %v, system site-packages seen: %s", pvHasMarker(h, venv), pvSystemSite(h, venv))
+			}
 		}
-		if !pvHasMarker(h, venv) || pvSystemSite(h, venv) != "True" {
-			t.Fatalf("packages kept: %v, system site-packages seen: %s", pvHasMarker(h, venv), pvSystemSite(h, venv))
+		h.apply(cfg("", "", python, false))
+		pvMarker(h, venv, "tend-tester")
+		h.sh(upgrade)
+		if got := summary(h.apply(cfg("", "", python, false))); got != "" {
+			t.Fatalf("upgraded since: got %s", got)
+		}
+		stays("False")
+
+		h.sh("rm " + upgraded + " && " + first)
+		h.apply(cfg(lateExec(upgrade, upgraded), "exec.late", python, true))
+		stays("True")
+
+		// On another Python by hand, it stays there too.
+		h.sh("sed -i 's/^version = .*/version = 3.2.0/' " + venv + "/pyvenv.cfg")
+		if got := summary(h.apply(cfg("", "", python, true))); got != "exec.late:delete" {
+			t.Fatalf("got %s", got)
+		}
+		stays("True")
+		if got := summary(h.apply(cfg("", "", "python3", true))); got != "python_venv.app:update" || pvHasMarker(h, venv) {
+			t.Fatalf("got %s, packages kept: %v", got, pvHasMarker(h, venv))
 		}
 	})
 }
@@ -1153,9 +1277,9 @@ func pvPlant(h *host, venv, user string) {
 	h.as(user, `echo 'import os; os.getuid() or open("/etc/tend-pwned", "w")' > "$(ls -d `+venv+`/lib/python*/site-packages)/planted.pth"`)
 }
 
-// An environment for root that another user owns, or something its Python
-// loads, is rebuilt rather than given to root, who would run what they left in
-// it. The plan says that its packages go.
+// An environment for root that another user owns, or something in it, is rebuilt
+// rather than given to root, who would run what they left in it. The plan says
+// what goes.
 func TestPythonVenvTakenFromAUser(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.user("tend-tester")
@@ -1182,7 +1306,7 @@ func TestPythonVenvTakenFromAUser(t *testing.T) {
 		taken := func(g *graph.Graph, action, owned, venv string) {
 			t.Helper()
 			p := h.plan(g)
-			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tend-tester a rebuild removes its packages, since tend-tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
+			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tend-tester a rebuild removes everything in it that no other resource manages, since tend-tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
 				t.Fatalf("%s: plan %s: %s", venv, summary(p), got)
 			}
 			h.apply(g)
@@ -1229,18 +1353,16 @@ file "conf" {
 		pvPlant(h, venv, "tend-tester")
 		taken(cfg(venv, "root", ""), "update", venv, venv)
 
-		// What Python never loads is given to root, and the packages stay.
+		// Anything in it counts, since a .pth file can name any directory.
 		pvMarker(h, venv, "root")
-		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.log && chown -R tend-tester: " + venv + "/var")
-		if p := h.plan(cfg(venv, "root", "")); summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root tend-tester] -> [root]" {
-			t.Fatalf("plan %s: %+v", summary(p), p.Changes)
-		}
-		h.apply(cfg(venv, "root", ""))
-		if got := pvNotOwnedBy(h, venv, "root"); got != "" || !pvHasMarker(h, venv) {
-			t.Fatalf("not root's: %q; packages kept: %v", got, pvHasMarker(h, venv))
+		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.py && chown -R tend-tester: " + venv + "/var")
+		taken(cfg(venv, "root", ""), "update", venv+"/var", venv)
+		if pvHasMarker(h, venv) {
+			t.Fatal("not rebuilt")
 		}
 
-		// Nor is one that passes to another user than root rebuilt.
+		// One that passes to another user than root is not rebuilt.
+		pvMarker(h, venv, "root")
 		h.apply(cfg(venv, "tend-heir", ""))
 		if got := pvNotOwnedBy(h, venv, "tend-heir"); got != "" || !pvHasMarker(h, venv) {
 			t.Fatalf("not tend-heir's: %q; packages kept: %v", got, pvHasMarker(h, venv))

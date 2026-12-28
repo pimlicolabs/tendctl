@@ -235,6 +235,18 @@ func (n pathNames) mark(set map[string]bool, path string) {
 	}
 }
 
+// without is c in which nothing manages paths.
+func (n pathNames) without(c *resource.Ctx, paths []string) *resource.Ctx {
+	v := *c
+	v.Managed = maps.Clone(c.Managed)
+	for _, path := range paths {
+		for _, p := range n.of(path) {
+			delete(v.Managed, p)
+		}
+	}
+	return &v
+}
+
 func (n pathNames) add(name, real string) {
 	if _, ok := n.real[name]; !ok {
 		n.real[name] = real
@@ -333,40 +345,50 @@ func (e *Engine) fileRecords(c *resource.Ctx, st *state.State) map[string][]*sta
 	return held
 }
 
-// madeFilesOf reports whether tend made the files that the item writes whole:
-// made says so of each that is on the host, and one is. No other resource in
-// the config writes them (checkFiles), so none that made them goes on with
-// them. A path through a link that the apply changes leads to another file
-// after it, and a file that hides another (resource.FileHider) is not all there
-// was of the resource.
-func madeFilesOf(c *resource.Ctx, it *item, links *planLinks, made func(file string) bool) bool {
+// madeFilesOf returns the files that the item writes whole and that are on the
+// host, by the record through which tend made each, or nil unless it made them
+// all: made gives the records of a file, or none. No other resource in the
+// config writes them (checkFiles), so none that made them goes on with them. A
+// path through a link that the apply changes leads to another file after it,
+// and a file that hides another (resource.FileHider) is not all there was of the
+// resource.
+func madeFilesOf(c *resource.Ctx, it *item, links *planLinks, made func(file string) []*state.Record) map[*state.Record][]string {
 	files, err := it.typ.OwnedFiles(c, it.spec)
 	if err != nil {
-		return false
+		return nil
 	}
-	found := false
+	found := map[*state.Record][]string{}
 	for _, p := range files {
 		if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if links.change(p, false) || !made(resource.RealEntry(p)) {
-			return false
+		if links.change(p, false) {
+			return nil
 		}
-		found = true
+		recs := made(resource.RealEntry(p))
+		if len(recs) == 0 {
+			return nil
+		}
+		for _, rec := range recs {
+			found[rec] = append(found[rec], p)
+		}
 	}
-	if !found {
-		return false
+	if len(found) == 0 {
+		return nil
 	}
-	hides, err := it.typ.HidesFile(c, it.spec)
-	return err == nil && !hides
+	if hides, err := it.typ.HidesFile(c, it.spec); err != nil || hides {
+		return nil
+	}
+	return found
 }
 
 // madeFile reports whether tend made, through rec, the file that rec holds: it
 // owns rec, and would delete the file with it without asking. A setting's file
 // can have been there before. So can what is at the path by now, when a link on
 // the way was moved since rec was made, or when it is not as the last apply left
-// it: someone can have put their own file there. Nothing says which of the
-// attributes tell the two apart, so any that differs counts.
+// it: someone can have put their own file there. A resource.FileChecker tells that by
+// its files alone. For another type nothing says which of its attributes do, so any
+// that differs counts.
 func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
 	t := e.Registry[rec.Type]
 	spec, err := t.Decode(rec.Spec)
@@ -380,6 +402,10 @@ func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
 	at := t.MadeAt(rec.Data)
 	if at != "" && !slices.ContainsFunc(files, func(p string) bool { return resource.SamePath(resource.RealEntry(p), at) }) {
 		return false
+	}
+	if t.ChecksFiles() {
+		unchanged, err := t.FilesUnchanged(c, spec, rec.Observed)
+		return err == nil && unchanged
 	}
 	live, exists, err := t.Read(c, spec)
 	return err == nil && exists && len(diff(rec.Observed, live, nil)) == 0

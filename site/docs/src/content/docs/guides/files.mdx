@@ -39,6 +39,10 @@ file_block "ssh_hardening" {
 }
 ```
 
+When the file is there, the plan prints the lines that such a resource adds or changes,
+also when the resource is new. [Secrets](/docs/guides/secrets-and-data/#secrets) that
+are marked stay hidden.
+
 Manage each path one way. The plan fails when two resources write the same whole
 file, such as a `file`, a `symlink` or a `download` on a path that one of these
 types writes:
@@ -160,6 +164,22 @@ Other rules for a place where someone besides root can write:
   [`pip_package`](/docs/reference/resources/pip_package/) runs as the owner of its
   environment, so give an environment that root made to its user, with the `user`
   of a `python_venv` or with `chown -R`.
+- Root runs a Python only when nobody else can change what it runs: anything in
+  the environment, and the way to its interpreter. Anyone who can, as the owner,
+  by the mode or by an ACL, could run code as root. A group counts when a user
+  besides root is in it. It always counts on a Mac, and on a host that takes users
+  or groups from a server, such as with sssd or LDAP: who is in it does not show
+  there. tend rebuilds such an environment of a `python_venv` for root, empty: what no
+  other resource manages in it is deleted, also data. For a `pip_package`, and a
+  [`pipx_package`](/docs/reference/resources/pipx_package/) or
+  [`uv_tool`](/docs/reference/resources/uv_tool/) for root or for every user, it is
+  an error: build the environment anew, because a new mode or owner keeps what
+  others put there. What another resource manages in it, such as a `file`, stays in
+  a rebuild: let only root change that too.
+- Two things that such a Python runs, tend does not look at. One is the rest of the
+  interpreter's installation, such as `/opt/python/lib`: let only root change it.
+  The other is a project that `pip install -e` links to: install none from a user's
+  directory in root's environment.
 - [`swap_file`](/docs/reference/resources/swap_file/) and
   [`mount`](/docs/reference/resources/mount/) refuse to work there. Mount at a
   path only root can change, such as `/srv/share`, and put a

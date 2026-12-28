@@ -52,7 +52,7 @@ Absolute path of the file. Its parent directory must exist, unless absent is set
 
 ### `content`
 
-The file's full content, as UTF-8 text. Use `file()` or `templatefile()` to read it from the config directory. With neither content nor `content_base64`, the file is empty.
+The file's full content, as UTF-8 text. Use `file()` or `templatefile()` to read it from the config directory. With neither content nor `content_base64`, the file is empty. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead.
 
 </Attribute>
 

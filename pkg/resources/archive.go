@@ -14,7 +14,7 @@ import (
 
 // ArchiveSpec is an archive extracted into a directory.
 type ArchiveSpec struct {
-	Path            string `hcl:"path" json:"path" doc:"Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group. Entries that are not in the archive are left alone; a file or link in the way of one that is gets replaced, and a directory with other things in it in the way of a file or link is an error. An entry with a symlink resource at its path is not extracted."`
+	Path            string `hcl:"path" json:"path" doc:"Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group. Entries that are not in the archive are left alone; a file or link in the way of one that is gets replaced, and a directory with other things in it in the way of a file or link is an error. An entry with a symlink resource at its path is not extracted. If the archive has extracted a directory there already, delete that first, in an apply with a directory resource at the path and absent = true."`
 	Source          string `hcl:"source" json:"source" doc:"Absolute path of the archive on the host, such as a download resource's path. The format is read from the content: tar, plain or compressed with gzip, bzip2, xz or zstd, or zip."`
 	SHA256          string `hcl:"sha256" json:"sha256" doc:"SHA-256 of the archive, in hex, such as download.<name>.sha256. It is checked before extracting; changing it extracts the new archive."`
 	StripComponents int    `hcl:"strip_components,optional" json:"strip_components,omitempty" doc:"Leading components to remove from each entry's name, as tar's --strip-components: 1 extracts node-v22.12.0-linux-x64/bin/node as bin/node. Entries left without a name are skipped. Default 0."`
@@ -124,10 +124,13 @@ type archiveImpl struct{}
 
 // Archive manages an archive extracted into a directory.
 var Archive = resource.Define[ArchiveSpec, archiveObserved, archiveData]("archive",
-	"An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ. Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories, and fails while a file system is mounted in it; use lifecycle { on_remove = \"forget\" } for directories that hold data. In a directory that was there before, it deletes only the extracted entries.",
+	"An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ. Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories, and fails while a file system is mounted in it; use lifecycle { on_remove = \"forget\" } for directories that hold data. In a directory that was there before, it deletes only the extracted entries. When another archive is extracted into one of its directories, remove that one first, or both in one apply: what this one extracted there stays when it goes first, and when a new version drops it.",
 	true, archiveImpl{})
 
 func (archiveImpl) Refills() {}
+
+// DeleteUnused: as a directory.
+func (archiveImpl) DeleteUnused() {}
 
 func (archiveImpl) Systems() []string { return linuxAndMacOS }
 
@@ -202,6 +205,12 @@ func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ 
 	}
 	_, err = install(c, s, m, ignored(c, "changed"))
 	return err
+}
+
+// Deletes: the directory goes when tend made it. Otherwise only what was
+// extracted into it does.
+func (archiveImpl) Deletes(_ *resource.Ctx, _ *ArchiveSpec, d archiveData) (bool, error) {
+	return d.Made, nil
 }
 
 func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
@@ -409,10 +418,10 @@ func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.Fi
 
 // going reports whether the removal of a record leaving the config takes the
 // entry rel under dir with it: the nearest path at or above rel that a
-// resource manages is one only such a record holds.
+// resource manages, or managed until now, is one only such a record holds.
 func going(c *resource.Ctx, dir, rel string) bool {
 	for p := resource.OnDiskIn(dir, rel); p != "."; p = filepath.Dir(p) {
-		if full := filepath.Join(dir, p); c.Managed[full] {
+		if full := filepath.Join(dir, p); c.Managed[full] || c.Leaving[full] {
 			return c.Leaving[full]
 		}
 	}

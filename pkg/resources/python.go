@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -135,6 +136,67 @@ func hasCredentials(u *url.URL) bool {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	return u.User.Username() != "" && (strings.HasSuffix(scheme, "http") || strings.HasSuffix(scheme, "https"))
+}
+
+// otherOrigin is the error for the package name, installed from origin, a path or
+// a URL that the config does not name, which tend would have to install again.
+func otherOrigin(c *resource.Ctx, name, origin string) error {
+	return fmt.Errorf("%s was installed from %s, which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first",
+		name, withoutLogin(c, origin, redactSource))
+}
+
+// redactSource is a source as messages show it: without the credentials of its
+// URL, and without its query, which can be a signature.
+func redactSource(source string) string {
+	return gitQuery.ReplaceAllString(pipxRedact(source), "${1}****")
+}
+
+// vcsOrigin is the URL that installs from subdirectory of a repository of vcs, at
+// the revision rev, both optional, as pip and uv take it.
+func vcsOrigin(vcs, repo, rev, subdirectory string) string {
+	origin := vcs + "+" + repo
+	if rev != "" {
+		origin += "@" + rev
+	}
+	return inSubdirectory(origin, subdirectory)
+}
+
+// inSubdirectory is the URL that installs from subdirectory, optional, of what is
+// at u, an archive or a repository.
+func inSubdirectory(u, subdirectory string) string {
+	if subdirectory == "" {
+		return u
+	}
+	return u + "#subdirectory=" + subdirectory
+}
+
+// parseDirectURL reads a direct_url.json (PEP 610), which an installer writes for a
+// package that it did not take from an index:
+//
+//	{"url": "https://github.com/org/x", "vcs_info": {"vcs": "git", "requested_revision": "v1", "commit_id": "9b1..."}}
+//	{"url": "file:///srv/x-1.0-py3-none-any.whl", "archive_info": {}}
+//	{"url": "file:///srv/x", "dir_info": {"editable": true}}
+//
+// It gives where that was, as source takes it: a path, or a URL.
+func parseDirectURL(content string) (origin string, err error) {
+	var direct struct {
+		URL          string `json:"url"`
+		Subdirectory string `json:"subdirectory"`
+		VCS          struct {
+			Name     string `json:"vcs"`
+			Revision string `json:"requested_revision"`
+		} `json:"vcs_info"`
+	}
+	if err := json.Unmarshal([]byte(content), &direct); err != nil {
+		return "", fmt.Errorf("read direct_url.json: %w", err)
+	}
+	if direct.VCS.Name != "" {
+		return vcsOrigin(direct.VCS.Name, direct.URL, direct.VCS.Revision, direct.Subdirectory), nil
+	}
+	if u, err := url.Parse(direct.URL); err == nil && u.Scheme == "file" {
+		return u.Path, nil
+	}
+	return inSubdirectory(direct.URL, direct.Subdirectory), nil
 }
 
 // pyRequirement is the PEP 508 requirement pip and uv install: name, its
@@ -280,9 +342,9 @@ var pythonFormula = regexp.MustCompile(`^python(3\.[0-9]+)$`)
 // an absolute path, that user, who would run it, does not have.
 func pythonMissing(python, user string) error { return pythonMissingOn(runtime.GOOS, python, user) }
 
-// pythonMissingOn is pythonMissing on the system goos. On a Mac, root runs a
-// path that the config names, also one of Homebrew's. Homebrew has a formula for
-// each version, and none for "python", an alias that brew_package refuses.
+// pythonMissingOn is pythonMissing on the system goos. Homebrew has a formula for
+// each version, and none for "python", an alias that brew_package refuses. Root
+// runs none of Homebrew's, by a path either (refusePython).
 func pythonMissingOn(goos, python, user string) error {
 	tool := languageTool{Name: python, Linux: anyLinuxPackage}
 	if goos != "darwin" {
@@ -294,6 +356,8 @@ func pythonMissingOn(goos, python, user string) error {
 	switch {
 	case python == "python3" || python == applePython:
 		return fmt.Errorf("%s is not installed: install Apple's Command Line Tools first, which have it, with xcode-select --install", python)
+	case strings.HasPrefix(python, "/opt/homebrew/") && user == "root":
+		return tool.notForRoot(`Set python = "python3", which is Apple's, or the full path of another`)
 	case strings.HasPrefix(python, "/opt/homebrew/") && tool.Formula != "":
 		return fmt.Errorf("%s is not installed: install it first, with brew_package %q in depends_on", python, tool.Formula)
 	case strings.Contains(python, "/"):
@@ -325,8 +389,12 @@ func probePython(c *resource.Ctx, python, user string) (version string, err erro
 
 // probeInterpreter is probePython that also returns what a venv built on
 // the interpreter records of it: its home, with its symlinks resolved (as
-// written when that fails), and the real path of its file.
+// written when that fails), and the real path of its file. It takes one that the
+// config names, and refusePython's error is one of its own.
 func probeInterpreter(c *resource.Ctx, python, user string) (version, home, executable string, err error) {
+	if err := refusePython(python, user); err != nil {
+		return "", "", "", err
+	}
 	if err := checkApplePython(c, runtime.GOOS, python, user); err != nil {
 		return "", "", "", err
 	}
@@ -342,7 +410,8 @@ func probeInterpreter(c *resource.Ctx, python, user string) (version, home, exec
 	if real, err := filepath.EvalSymlinks(home); err == nil {
 		home = real
 	}
-	return version, home, executable, nil
+	// A script of root's can start another: an environment is built on that one.
+	return version, home, executable, refusePython(python, user, home, executable)
 }
 
 // parseProbe reads probeScript's output: an X.Y line and an absolute

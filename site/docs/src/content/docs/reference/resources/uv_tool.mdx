@@ -49,7 +49,7 @@ Package that provides the executables, such as `"ruff"`. Case and runs of `"-"`,
 
 ### `user`
 
-Install it for this user: uv runs as them, with the tool in `~/.local/share/uv/tools` and its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user, as root: in `/opt/uv/tools`, with its commands in `/usr/local/bin` and Pythons uv downloads in `/opt/uv/python`.
+Install it for this user: uv runs as them, with the tool in `~/.local/share/uv/tools` and its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user, as root: in `/opt/uv/tools`, with its commands in `/usr/local/bin` and Pythons uv downloads in `/opt/uv/python`. When root owns the environment, let only root change anything in it: tend runs its Python as root.
 
 </Attribute>
 
@@ -81,7 +81,7 @@ Other packages for the tool's environment, such as plugins: a name, or name==ver
 
 ### `python`
 
-Python version of the tool's environment, as major.minor, such as `"3.12"`: a system Python, or one uv installed or may download. Omit it to let uv choose when it installs; tend's own reinstalls keep a `--python` given to uv tool install.
+Python version of the tool's environment, as major.minor, such as `"3.12"`: a system Python, or one uv installed or may download. Omit it to let uv choose when it installs; tend's own reinstalls keep a `--python` given to uv tool install. Set it when the tool was installed with a `--python` that only your own shell finds.
 
 </Attribute>
 
@@ -89,7 +89,7 @@ Python version of the tool's environment, as major.minor, such as `"3.12"`: a sy
 
 ### `source`
 
-Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as `"git+https://github.com/org/tool@v1.2.0"`. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`.
+Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as `"git+https://github.com/org/tool@v1.2.0"`. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`. Without it, tend does not change or reinstall a tool that was installed from a file, a URL or git by hand: the apply fails, as the index can have another package of that name. It fails too for one from another index, until uv.toml has that index, and for one with constraints or overrides.
 
 </Attribute>
 

@@ -28,23 +28,33 @@ type dueHost struct {
 	on map[string]func()
 	// read is what each daemon has read of the sources.
 	read map[string]string
+	// changed is when a resource, "<type> <key>", last changed, or its daemon ran,
+	// and readAt when a daemon last read, by a clock that counts these.
+	changed, readAt map[string]int
+	clock           int
 }
 
 func newDueHost(t *testing.T) *dueHost {
-	h := &dueHost{fixture: newFixture(t), fail: map[string]string{}, on: map[string]func(){}, read: map[string]string{}}
-	src := dueSource{h.kv(), h}
+	h := &dueHost{fixture: newFixture(t), fail: map[string]string{}, on: map[string]func(){}, read: map[string]string{}, changed: map[string]int{}, readAt: map[string]int{}}
+	src := dueSource{h.kv(), h, "kv"}
 	h.engine.Registry = resource.NewRegistry(
 		resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, src),
-		resource.Define[kvSpec, kvObserved, kvData]("svc", "", false, dueDaemon{src}),
+		resource.Define[kvSpec, kvObserved, kvData]("svc", "", false, dueDaemon{dueSource{h.kv(), h, "svc"}}),
 	)
 	return h
 }
 
-// do runs op, which failing can prevent or follow.
-func (h *dueHost) do(what string, op func()) error {
+// do runs op, "<what> <key>" of a type, which failing can prevent or follow.
+func (h *dueHost) do(typ, what string, op func()) error {
 	when := h.fail[what]
 	if when != "before" {
+		_, key, _ := strings.Cut(what, " ")
+		was, had := h.host[key]
 		op()
+		if now, has := h.host[key]; was != now || had != has {
+			h.clock++
+			h.changed[typ+" "+key] = h.clock
+		}
 	}
 	if f := h.on[what]; f != nil {
 		f()
@@ -66,21 +76,28 @@ func (h *dueHost) sources() string {
 	return strings.Join(out, " ")
 }
 
+// reads makes a daemon read the sources.
+func (h *dueHost) reads(d string) {
+	h.clock++
+	h.read[d], h.changed["svc "+d], h.readAt["svc "+d] = h.sources(), h.clock, h.clock
+}
+
 type dueSource struct {
 	kvImpl
-	h *dueHost
+	h   *dueHost
+	typ string
 }
 
 func (k dueSource) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
-	return kvData{}, k.h.do("create "+s.Key, func() { k.kvImpl.Create(c, s, existing) })
+	return kvData{}, k.h.do(k.typ, "create "+s.Key, func() { k.kvImpl.Create(c, s, existing) })
 }
 
 func (k dueSource) Update(c *resource.Ctx, s *kvSpec, cur kvObserved, d kvData) error {
-	return k.h.do("update "+s.Key, func() { k.kvImpl.Update(c, s, cur, d) })
+	return k.h.do(k.typ, "update "+s.Key, func() { k.kvImpl.Update(c, s, cur, d) })
 }
 
 func (k dueSource) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
-	return k.h.do("delete "+s.Key, func() { k.kvImpl.Delete(c, s, d) })
+	return k.h.do(k.typ, "delete "+s.Key, func() { k.kvImpl.Delete(c, s, d) })
 }
 
 type dueDaemon struct{ dueSource }
@@ -90,12 +107,13 @@ func (k dueDaemon) TriggerActions() []resource.TriggerAction { return svcImpl{}.
 func (k dueDaemon) start(c *resource.Ctx, s *kvSpec, was string) {
 	k.host[s.Key] = s.Value
 	if s.Value == "up" && was != "up" {
-		k.h.read[s.Key], c.Started = k.h.sources(), true
+		k.h.reads(s.Key)
+		c.Started = true
 	}
 }
 
 func (k dueDaemon) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
-	return kvData{}, k.h.do("create "+s.Key, func() {
+	return kvData{}, k.h.do(k.typ, "create "+s.Key, func() {
 		was := ""
 		if existing != nil {
 			was = existing.Value
@@ -105,16 +123,16 @@ func (k dueDaemon) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvD
 }
 
 func (k dueDaemon) Update(c *resource.Ctx, s *kvSpec, cur kvObserved, _ kvData) error {
-	return k.h.do("update "+s.Key, func() { k.start(c, s, cur.Value) })
+	return k.h.do(k.typ, "update "+s.Key, func() { k.start(c, s, cur.Value) })
 }
 
 func (k dueDaemon) Trigger(c *resource.Ctx, s *kvSpec, action string) error {
 	if s.Value != "up" {
 		return nil
 	}
-	return k.h.do("trigger "+s.Key, func() {
+	return k.h.do(k.typ, "trigger "+s.Key, func() {
 		*k.triggers = append(*k.triggers, action+" "+s.Key)
-		k.h.read[s.Key] = k.h.sources()
+		k.h.reads(s.Key)
 	})
 }
 
@@ -560,10 +578,11 @@ func only(read, now string) string {
 	}), " ")
 }
 
-// TestDueAtRandom applies random configs of two sources and two daemons, the
-// second of which the first triggers, with failures and changes by hand. The
-// host tells: after an apply that worked, no daemon runs on what a source held
-// before tend changed it, and one that ran an action had reason to.
+// TestDueAtRandom applies random configs of two sources, which can move to
+// another key, and two daemons, the second of which the first triggers, with
+// failures and changes by hand. The host tells: after an apply that worked, no
+// daemon runs on what a source held before tend changed it, and one that ran an
+// action had reason to.
 func TestDueAtRandom(t *testing.T) {
 	for seed := range uint64(100) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -579,7 +598,7 @@ func TestDueAtRandom(t *testing.T) {
 				var by []string
 				for _, k := range []string{"x", "y"} {
 					if r.IntN(4) > 0 {
-						rs = append(rs, res(t, k, k, fmt.Sprint(r.IntN(3))))
+						rs = append(rs, res(t, k, k+[]string{"", "2"}[r.IntN(2)], fmt.Sprint(r.IntN(3))))
 						by = append(by, "kv."+k+" "+[]string{"reload", "restart"}[r.IntN(2)])
 					}
 				}

@@ -261,13 +261,126 @@ func TestLaunchdServicePlistDropped(t *testing.T) {
 			t.Fatalf("left %s, plist %v", got, h.exists(file))
 		}
 
+		// The plan says so, prevent_destroy refuses it, and with plist back it is
+		// tend's own.
+		h.apply(with)
+		h.apply(h.graph(job(label, "", "  lifecycle {\n    prevent_destroy = true\n  }")))
+		h.refused(h.graph(""), "launchd_service.j: removed from config, but it has prevent_destroy")
+		h.apply(without)
+		if got := summary(h.apply(h.graph(job(label, jobPlist(label, "86033", keepAlive), "")))); got != "launchd_service.j:update" {
+			t.Fatalf("plist is back: got %s", got)
+		}
+		h.process(target, "root", "86033")
+		h.apply(without)
+		if p := h.apply(h.graph("")); stays(t, p, "launchd_service.j") || h.exists(file) {
+			t.Fatalf("removed: %+v, plist %v", p.Changes, h.exists(file))
+		}
+
 		h.jobFixture(label, jobPlist(label, "86032", keepAlive))
 		h.apply(with)
 		h.apply(without)
-		h.apply(h.graph(""))
+		if p := h.apply(h.graph("")); !stays(t, p, "launchd_service.j") {
+			t.Fatalf("a plist that was there before: %+v", p.Changes)
+		}
 		h.process(target, "root", "86031")
 		if !h.exists(file) {
 			t.Fatal("a plist that was there before was deleted")
+		}
+	})
+}
+
+// TestLaunchdServicePlistToAFile: a plist that goes from the job to a file resource
+// stays tend's own, also when someone unloaded or disabled the job, which changes
+// nothing about the file: removing it needs no decision. One that someone changed is
+// adopted.
+func TestLaunchdServicePlistToAFile(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		const label, target, path = "dev.tend.e2e.launchd.outlined", "system/dev.tend.e2e.launchd.outlined", daemons + "dev.tend.e2e.launchd.outlined.plist"
+		const clean = "launchctl bootout --wait " + target + " 2>/dev/null; launchctl enable " + target + "; rm -f " + path
+		h.fixture("true", clean)
+		plist := jobPlist(label, "86036", keepAlive)
+		file := "file \"plist\" {\n  path = \"" + path + "\"\n  content = <<EOT\n" + plist + "EOT\n}\n"
+		for _, by := range []string{"true", "launchctl bootout --wait " + target, "launchctl disable " + target} {
+			for after, left := range map[string]string{
+				file + job(label, "", ""): "file.plist:delete launchd_service.j:delete",
+				file:                      "file.plist:delete",
+			} {
+				h.apply(h.graph(job(label, plist, "")))
+				h.sh(by)
+				if got := summary(h.apply(h.graph(after))); !strings.Contains(got, "file.plist:create") || strings.Contains(got, "adopt") {
+					t.Errorf("%s: got %s", by, got)
+				}
+				p := h.plan(h.graph(""))
+				if got := attrSorted(summary(p)); got != left || len(p.Problems) > 0 {
+					t.Errorf("%s: removed: got %s, problems %+v", by, got, p.Problems)
+					h.apply(h.graph(removed("file.plist", "delete")))
+				} else {
+					h.apply(h.graph(""))
+				}
+				if h.exists(path) {
+					t.Errorf("%s: plist left behind", by)
+				}
+				h.sh(clean)
+			}
+		}
+
+		h.apply(h.graph(job(label, plist, "")))
+		h.sh("launchctl bootout --wait " + target + "; sed -i s/86036/86037/ " + path)
+		if got := summary(h.apply(h.graph(file + job(label, "", "")))); !strings.Contains(got, "file.plist:create(adopt)") {
+			t.Fatalf("changed by hand: got %s", got)
+		}
+		h.undecided(h.graph(""), "file.plist")
+		h.apply(h.graph(removed("file.plist", "delete")))
+		if h.exists(path) {
+			t.Fatal("changed by hand: plist left behind")
+		}
+	})
+}
+
+// TestLaunchdServicePlistFromAFile: a plist that goes from a file resource to
+// plist is tend's own, also when an apply fails in between: removing the job then
+// needs no decision. Nor does removing the file, when the old config comes back.
+func TestLaunchdServicePlistFromAFile(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		const label, target, path = "dev.tend.e2e.launchd.between", "system/dev.tend.e2e.launchd.between", daemons + "dev.tend.e2e.launchd.between.plist"
+		dir := h.scratch("between")
+		h.fixture("true", "launchctl bootout --wait "+target+" 2>/dev/null; rm -f "+path)
+		before := h.graph("file \"plist\" {\n  path = \"" + path + "\"\n  content = <<EOT\n" + jobPlist(label, "86071", keepAlive) + "EOT\n}\n" +
+			job(label, "", "  depends_on = [file.plist]"))
+		for _, sleep := range []string{"86071", "86072"} {
+			after := h.graph(`
+exec "prepare" {
+  command      = "test -e ` + dir + `/ready"
+  unless       = "test -e ` + dir + `/ready"
+  irreversible = true
+}
+` + job(label, jobPlist(label, sleep, keepAlive), "  depends_on = [exec.prepare]"))
+			h.sh("rm -f " + dir + "/ready")
+			h.apply(before)
+			for range 2 {
+				h.fails(after, "exec.prepare")
+			}
+			h.process(target, "root", "86071")
+			h.sh("touch " + dir + "/ready")
+			if got := summary(h.apply(after)); strings.Contains(got, "adopt") {
+				t.Fatalf("got %s", got)
+			}
+			h.process(target, "root", sleep)
+			h.apply(h.graph("")) // no decision
+			if got := h.launchdJob(target); got != "unloaded" || h.exists(path) {
+				t.Fatalf("left %s, plist %v", got, h.exists(path))
+			}
+
+			// Back to the old config after the failure, when the job had made the
+			// plist before the file resource did.
+			h.sh("rm -f " + dir + "/ready")
+			h.apply(h.graph(job(label, jobPlist(label, "86071", keepAlive), "")))
+			h.apply(before)
+			h.fails(after, "exec.prepare")
+			if got := summary(h.apply(before)); got != "" {
+				t.Fatalf("the old config: %s", got)
+			}
+			h.apply(h.graph("")) // no decision
 		}
 	})
 }
