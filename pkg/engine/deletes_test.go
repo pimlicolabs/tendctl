@@ -176,8 +176,10 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 		after            string // the path of the resource afterwards, "" when it left the config
 		deposed          bool   // an earlier apply replaced it, and did not come to its removal
 		users            string // the types of a chain of resources that depends on it and leaves with it
+		forgets          bool   // the last of them says on_remove = "forget"
 		moves            bool   // the last of them gets another path instead
 		stays            bool   // or stays as it is, without the dependency
+		handed           bool   // or its path goes to a resource of another type
 		leaving, managed bool
 	}{
 		{name: "it goes", value: "made", leaving: true, managed: true},
@@ -193,7 +195,10 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 		{name: "with what needs a tool", value: "found", users: "tool", leaving: true, managed: true},
 		{name: "with a file that waits for one", value: "found", users: "file tool", leaving: true, managed: true},
 		{name: "with what goes last", value: "found", users: "last", leaving: true, managed: true},
+		{name: "with what is forgotten", value: "found", users: "tool", forgets: true, leaving: true},
+		{name: "with what goes last and is forgotten", value: "found", users: "last", forgets: true, leaving: true, managed: true},
 		{name: "with a file that is replaced", value: "found", users: "file", moves: true, leaving: true, managed: true},
+		{name: "with a file whose path another type takes", value: "found", users: "file", handed: true, leaving: true, managed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -216,6 +221,9 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 					at, last = path+"/file", "kv.purge"
 				}
 				before = append(before, typed(t, fmt.Sprintf("%s.u%d", typ, i), at, last))
+			}
+			if tc.forgets {
+				before[len(before)-1].Lifecycle.OnRemove = graph.OnRemoveForget
 			}
 			f.apply(before...)
 			if tc.deposed {
@@ -243,6 +251,8 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 				rs = append(rs, typed(t, user.Address(), "/new"))
 			} else if tc.stays {
 				rs = append(rs, typed(t, user.Address(), "/etc/0"))
+			} else if tc.handed {
+				rs = append(rs, typed(t, "kv.next", "/etc/0"))
 			}
 			f.plan(rs...)
 			if ctx.Leaving[path] != tc.leaving || ctx.Managed[path] != tc.managed {
