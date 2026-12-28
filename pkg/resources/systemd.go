@@ -18,7 +18,7 @@ import (
 // SystemdServiceSpec is a systemd unit, optionally with its unit file.
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
-	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place until the resource is removed."`
+	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
 	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
@@ -76,7 +76,7 @@ type unitImpl struct{}
 
 // SystemdService manages a systemd unit.
 var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]("systemd_service",
-	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service and its other sockets, also when they are not in the config, and starts them again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
+	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service and its other sockets, also when they are not in the config, and starts them again after. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is. When unit_file was taken out of the config earlier and tend made the file, that unit is stopped, disabled and deleted too, unless another resource manages the file by then. The plan says what happens.",
 	false, unitImpl{})
 
 func (unitImpl) NeedsSystemd() {}
@@ -861,6 +861,15 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 		return nil // another resource's file, which stays
 	}
 	return start.finish(c, s, replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start))
+}
+
+// Deletes: a unit file that tend wrote goes with its unit, also once unit_file
+// has left the spec.
+func (unitImpl) Deletes(c *resource.Ctx, s *SystemdServiceSpec, d unitData) (bool, error) {
+	if s.UnitFile != "" {
+		return true, nil
+	}
+	return s.wroteUnit(c, d)
 }
 
 // wroteUnit reports whether the unit's file is one tend wrote for this

@@ -58,7 +58,10 @@ type Ctx struct {
 	Files map[string][]byte
 	// Leaving holds the paths in Managed that only records leaving the
 	// config hold: their resource left it, or now has another path. Their
-	// removal deletes them, so they keep no directory above them in place.
+	// removal deletes them, so they keep no directory above them in place. A
+	// path whose resource left the config, and whose removal leaves what is
+	// there (Deleter), is in Leaving alone when that removal is sure to come
+	// before all resources in the config: a directory above it can purge that.
 	// While a record is deleted, its path is among them too unless a
 	// resource in the config has that path on the host, such as an archive
 	// extracted into a directory that leaves the config: then it stays.
@@ -89,16 +92,28 @@ type Ctx struct {
 	// RemovedLast holds "<type> <id>" of every record the plan deletes only
 	// once the resources in the config are applied, such as the old one of a
 	// replaced resource: its removal finds them on the host, as
-	// RemovalChecker's CheckRemovals must know. It is set for that call.
+	// RemovalChecker's CheckRemovals must know. A replaced one that goes
+	// before what it triggers is in it too, and finds its own replacement but
+	// not all that comes later, unless its type is a DeleteUnused or
+	// DeleteLast one. It is set for that call.
 	RemovedLast map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
 	// finds its line leaves it where it is.
 	Replacement any
-	// Applied is, while a resource is updated, the decoded spec it was last
-	// applied with, or nil when that no longer decodes: what tend itself did
-	// to the resource, such as locking a file that is now to be deleted.
+	// Applied is, while a resource is updated or the update is previewed, the
+	// decoded spec it was last applied with, or nil when that no longer decodes:
+	// what tend itself did to the resource, such as locking a file that is now to
+	// be deleted.
 	Applied any
+	// Recorded is, while a resource is updated or the update is previewed, what
+	// was observed of it at the last apply, or nil when there was none: it tells
+	// what tend brought to the host from what was done there since.
+	Recorded map[string]any
+	// Cleared is set while a create is previewed when what is at its path now
+	// goes first: a resource of another type, which leaves the config, has the
+	// path, and its removal deletes that.
+	Cleared bool
 	// Left is set by a Delete that leaves what the record made to a resource
 	// in the config, which goes on with it. The record then stays until the
 	// apply has made every resource: a failure before that does not forget
@@ -107,12 +122,13 @@ type Ctx struct {
 	// Unseen is set by a Read that reports the resource absent because it
 	// cannot look, as when the server that has it does not run: an earlier
 	// resource of the same apply can start that. What Create then finds was
-	// there before tend, which adopts it.
+	// there before tend, which adopts it. Unmet.Now says what keeps it from
+	// looking.
 	Unseen bool
 	// Unmet is set by a Read that reports the resource absent when no thing is
-	// missing, as when the check of an exec fails: what tend then says of it. The
-	// engine adds the end of what the check printed, or hides that, so it does
-	// not go through Shown.
+	// missing, as when the check of an exec fails, or with Unseen: what tend then
+	// says of it. The engine adds the end of what the check printed, or hides
+	// that, so it does not go through Shown.
 	Unmet Unmet
 	// Started is set by an Update, or by a Create that finds the resource
 	// there, that began the resource anew after all it depends on: it started
@@ -151,7 +167,8 @@ type Ctx struct {
 // Unmet says in what way a resource is absent, for messages: "exec.x: <text>".
 type Unmet struct {
 	// Now is said of one that was there at the last apply, in place of "was
-	// deleted".
+	// deleted". With Ctx.Unseen it follows "could not be read: ", such as
+	// "crontab is not installed".
 	Now string
 	// Still is said when Create has just made it, in place of "does not exist
 	// after apply".
@@ -253,8 +270,9 @@ type Impl[S, O, D any] interface {
 	Update(c *Ctx, s *S, current O, data D) error
 	// Delete deletes the resource, whether tend created it or adopted it:
 	// the engine calls it only once that is decided. A Setting has nothing
-	// to delete: it leaves the value, and deletes the files tend wrote for
-	// it. Delete works from state alone: s is the spec as of the last apply.
+	// to delete, unless a Deleter says so: it leaves the value, and deletes
+	// the files tend wrote for it. Delete works from state alone: s is the
+	// spec as of the last apply.
 	Delete(c *Ctx, s *S, data D) error
 }
 
@@ -275,12 +293,28 @@ var SystemNames = map[string]string{"linux": "Linux", "darwin": "macOS"}
 // Setting is implemented by types that set a value the host always has,
 // such as its hostname, or that change text found by a pattern, rather than
 // manage a thing that is there or not. There is nothing to adopt or to
-// delete, so removing one never needs a decision; see Impl.Delete.
+// delete, so removing one never needs a decision; see Impl.Delete, and Deleter
+// for one whose removal does delete something.
 //
 // Setting reports whether s is one. A spec that keeps something off the host
 // is one whatever the type (Absenter).
 type Setting[S any] interface {
 	Setting(c *Ctx, s *S) bool
+}
+
+// Deleter is implemented by types whose spec does not say whether Delete deletes
+// what the ID names: a Setting that deletes it when tend made it, as file_line
+// does a line that it added, or a type that leaves it when it was there before,
+// as archive and git_repo do their directory. Without it, the removal of a Setting
+// does not, and any other does.
+//
+// Deletes reports whether Delete would delete it now, and changes nothing. A
+// removal that deletes is planned as one, also of a Setting, and prevent_destroy
+// refuses it. The path of a removal that leaves it is then free for a directory
+// that purges (Ctx.Leaving). The plan asks a type that claims its path before
+// c.Managed is complete, so such a type goes by s and data alone.
+type Deleter[S, D any] interface {
+	Deletes(c *Ctx, s *S, data D) (bool, error)
 }
 
 // Absenter is implemented by types whose spec can keep what is at its paths
@@ -357,7 +391,7 @@ type Triggered[S any] interface {
 // only restart.
 //
 // TriggerActions declares them, the weakest first: each does everything that
-// those before it do. Of those that fire in one apply, only the last in this
+// those before it do. Of those that fire together, only the last in this
 // order runs. Two of which neither covers the other cannot both be actions of
 // one type. Trigger runs the one with the name.
 type NamedTriggers[S any] interface {
@@ -390,7 +424,21 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // its user, waits with it. A record that a resource's triggered_by lists is
 // still removed before that resource is applied, so the trigger reacts to
 // its removal, and so is one that a record which must go by then waits for.
+// A replaced record waits for the resources also when one lists it
+// (DeleteUnused).
 type DeleteLast interface{ DeleteLast() }
+
+// DeleteUnused marks a type whose removal fails, or leaves a part, while
+// something uses what it manages, such as a user who runs a process, a
+// filesystem with an open file, or a directory in which a service writes, or
+// while there is no other, such as the last key that logs root in. A replaced
+// record is otherwise removed before a resource whose triggered_by lists it is
+// applied, so that the trigger's action does not find the old beside the new.
+// One of this type, or of a DeleteLast type, is removed after the resources in
+// the config are applied and all actions have run, and what it depends on after
+// it: that action can be the restart that lets go of it, and a later resource the
+// other one.
+type DeleteUnused interface{ DeleteUnused() }
 
 // NeedsSystemd marks a type none of whose resources can be applied where
 // systemd does not run, as in most containers. One that only tells systemd what
@@ -532,6 +580,16 @@ type Surveyor[S any] interface {
 	Survey(c *Ctx, s *S) ([]string, error)
 }
 
+// Follower is implemented by types whose Desired takes a value from outside the
+// config, such as the latest commit of a branch or the version of an interpreter.
+// That value can change while the config stays the same.
+//
+// Follows maps each observed attribute with such a value to the attributes of the
+// spec that say what it follows. Under ignore_changes, the attribute then stays as
+// the host has it until the config changes one of those. Any other stays until its
+// desired value changes.
+type Follower interface{ Follows() map[string][]string }
+
 // SecretKeeper is implemented by types whose spec can hide part of a file's
 // content from plans, such as file_block's sensitive.
 //
@@ -578,6 +636,9 @@ type Preview struct {
 	// TextDiff is a unified diff of the content the change writes, empty
 	// when the content does not change or is not text.
 	TextDiff string
+	// Edits is set when TextDiff changes a part of a file that is there, and is
+	// not the whole of a new one. The plan of a create then prints it.
+	Edits bool
 	// Sensitive is set when the content must not be shown.
 	Sensitive bool
 	// Takes names what the change deletes along with the resource, such as
@@ -587,7 +648,8 @@ type Preview struct {
 
 // Previewer is implemented by resource types whose changes have content
 // worth reviewing, such as a file's text. Preview shows what Update or Create
-// will write: no change to an attribute in c.Ignored. An error fails the plan.
+// will write: no change to an attribute in c.Ignored. An error fails the plan, as
+// for a change that they would refuse.
 type Previewer[S any] interface {
 	Preview(c *Ctx, s *S) (Preview, error)
 }
@@ -654,8 +716,10 @@ type Type struct {
 	preview        func(c *Ctx, spec any) (Preview, error)
 	// survey is set for Surveyor types.
 	survey func(c *Ctx, spec any) ([]string, error)
-	// setting is set for Setting types, match and claim for Matcher types.
+	// setting is set for Setting types, deletes for Deleter types, match and
+	// claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
+	deletes func(c *Ctx, spec any, data json.RawMessage) (bool, error)
 	// absent is set for Absenter types.
 	absent      func(spec any) bool
 	deletesTree bool
@@ -674,12 +738,15 @@ type Type struct {
 	knownByAddress      bool
 	deleteBeforeReplace bool
 	deleteLast          bool
+	deleteUnused        bool
 	needsSystemd        bool
 	refills             bool
 	redirects           bool
 	// stored and hasSecret are set for External types.
 	stored    func(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
 	hasSecret func(raw json.RawMessage) bool
+	// follows is set for Follower types: the indices of the spec's fields.
+	follows map[string][]int
 	// checkRemovals is set for RemovalChecker types.
 	checkRemovals func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error)
 	// conceal is set for Concealer types, concealID for IDConcealer types.
@@ -725,6 +792,14 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			}
 		}
 		return s, nil
+	}
+	decodeData := func(raw json.RawMessage) (d D, err error) {
+		if len(raw) > 0 {
+			if err = json.Unmarshal(raw, &d); err != nil {
+				err = fmt.Errorf("decode %s state data: %w", name, err)
+			}
+		}
+		return d, err
 	}
 	t.id = func(spec any) string { return impl.ID(spec.(*S)) }
 	t.read = func(c *Ctx, spec any) (map[string]any, bool, error) {
@@ -781,11 +856,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
 			}
 		}
-		var d D
-		if len(data) > 0 {
-			if err := json.Unmarshal(data, &d); err != nil {
-				return fmt.Errorf("decode %s state data: %w", name, err)
-			}
+		d, err := decodeData(data)
+		if err != nil {
+			return err
 		}
 		return impl.Update(c, s, o, d)
 	}
@@ -794,11 +867,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		if err != nil {
 			return err
 		}
-		var d D
-		if len(rec.Data) > 0 {
-			if err := json.Unmarshal(rec.Data, &d); err != nil {
-				return fmt.Errorf("decode %s state data: %w", name, err)
-			}
+		d, err := decodeData(rec.Data)
+		if err != nil {
+			return err
 		}
 		return impl.Delete(c, spec.(*S), d)
 	}
@@ -813,6 +884,15 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if st, ok := impl.(Setting[S]); ok {
 		t.setting = func(c *Ctx, spec any) bool { return st.Setting(c, spec.(*S)) }
+	}
+	if dl, ok := impl.(Deleter[S, D]); ok {
+		t.deletes = func(c *Ctx, spec any, data json.RawMessage) (bool, error) {
+			d, err := decodeData(data)
+			if err != nil {
+				return false, err
+			}
+			return dl.Deletes(c, spec.(*S), d)
+		}
 	}
 	if a, ok := impl.(Absenter[S]); ok {
 		t.absent = func(spec any) bool { return a.Absent(spec.(*S)) }
@@ -874,9 +954,13 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if nd, ok := impl.(Needer[S]); ok {
 		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
 	}
+	if fl, ok := impl.(Follower); ok {
+		t.follows = t.followed(fl.Follows())
+	}
 	_, t.knownByAddress = impl.(KnownByAddress)
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.deleteUnused = impl.(DeleteUnused)
 	_, t.needsSystemd = impl.(NeedsSystemd)
 	_, t.deletesTree = impl.(TreeDeleter)
 	_, t.refills = impl.(Refiller)
@@ -918,6 +1002,36 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		t.concealID = func(c *Ctx, spec any) string { return ic.ConcealID(c, spec.(*S)) }
 	}
 	return t
+}
+
+// followed is what Follows of a Follower returned, with the spec's attributes as
+// the indices of their fields. It panics on an attribute that the type does not have.
+func (t *Type) followed(names map[string][]string) map[string][]int {
+	observed, fields := t.ObservedAttributes(), Fields(t.SpecType)
+	out := map[string][]int{}
+	for attr, settings := range names {
+		if !slices.Contains(observed, attr) {
+			panic(fmt.Sprintf("type %s: Follows has %q, which it does not observe", t.Name, attr))
+		}
+		for _, name := range settings {
+			i := slices.IndexFunc(fields, func(f Field) bool { return f.Name == name })
+			if i < 0 {
+				panic(fmt.Sprintf("type %s: Follows has %q for %s, which its spec does not have", t.Name, name, attr))
+			}
+			out[attr] = append(out[attr], fields[i].Index)
+		}
+	}
+	return out
+}
+
+// Followed returns what a decoded spec says that the observed attribute attr
+// follows outside the config (Follower). ok is false for one that follows nothing.
+func (t *Type) Followed(attr string, spec any) (settings []any, ok bool) {
+	fields, ok := t.follows[attr]
+	for _, i := range fields {
+		settings = append(settings, reflect.ValueOf(spec).Elem().Field(i).Interface())
+	}
+	return settings, ok
 }
 
 // Preview describes the content a create or update of spec writes. Types
@@ -1002,6 +1116,20 @@ func (t *Type) IsSetting(c *Ctx, spec any) bool {
 	}
 	defer t.hiding(c, spec)()
 	return t.setting(c, spec)
+}
+
+// Deletes reports whether the removal of rec would now delete what its ID names
+// (Deleter).
+func (t *Type) Deletes(c *Ctx, rec *state.Record) (bool, error) {
+	spec, err := t.decode(rec.Spec)
+	if err != nil {
+		return false, err
+	}
+	if t.deletes == nil {
+		return !t.IsSetting(c, spec), nil
+	}
+	defer t.hidingRecords(c, rec)()
+	return t.deletes(c, spec, rec.Data)
 }
 
 // IsAbsent reports whether spec keeps what is at its paths off the host
@@ -1089,6 +1217,11 @@ func (t *Type) DeletesTree() bool { return t.deletesTree }
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).
 func (t *Type) DeletesLast() bool { return t.deleteLast }
+
+// DeletesUnused reports whether a replaced record is removed after the
+// resources in the config are applied, also when one lists it in triggered_by
+// (DeleteUnused).
+func (t *Type) DeletesUnused() bool { return t.deleteUnused }
 
 // NeedsSystemd reports whether no resource of the type can be applied where
 // systemd does not run (NeedsSystemd).

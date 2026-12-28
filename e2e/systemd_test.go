@@ -204,6 +204,69 @@ func TestSystemdUnitFileDropped(t *testing.T) {
 	})
 }
 
+// A unit whose unit_file left the config is still one that tend made: the plan
+// says that it is deleted, and prevent_destroy refuses that, also for another
+// name.
+func TestSystemdUnitFileDroppedIsTends(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const file = "/etc/systemd/system/tend-kept.service"
+		h.fixture("true", "systemctl disable --now tend-kept 2>/dev/null; rm -f "+file+"; systemctl daemon-reload")
+		h.unit("/usr/lib/systemd/system/tend-other.service", "10003")
+		service := func(name, lifecycle string) *graph.Graph {
+			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  lifecycle {\n    " + lifecycle + "\n  }\n}\n")
+		}
+		runs := func(want string) {
+			t.Helper()
+			if got := sleeping(h, "tend-kept"); got != want || !h.exists(file) {
+				t.Fatalf("sleeps for %q, file there: %v", got, h.exists(file))
+			}
+		}
+		h.apply(sleepService(h, "tend-kept", "10001"))
+		h.apply(service("tend-kept", "prevent_destroy = true"))
+		h.refused(h.graph(""), "systemd_service.s: removed from config, but it has prevent_destroy")
+		h.refused(service("tend-other", "prevent_destroy = true"), "systemd_service.s: replacing tend-kept.service needs deleting it, and it has prevent_destroy")
+		runs("10001")
+
+		h.apply(service("tend-kept", ""))
+		if p := h.apply(service("tend-other", "")); stays(t, p, "systemd_service.s") || h.exists(file) {
+			t.Errorf("replaced: %+v, file there: %v", p.Changes, h.exists(file))
+		}
+		// It was there before tend.
+		if p := h.apply(h.graph("")); !stays(t, p, "systemd_service.s") || sleeping(h, "tend-other") != "10003" {
+			t.Errorf("a unit that was there: %+v, sleeps for %q", p.Changes, sleeping(h, "tend-other"))
+		}
+
+		h.apply(sleepService(h, "tend-kept", "10001"))
+		h.apply(service("tend-kept", "on_remove = \"forget\""))
+		if got := summary(h.apply(h.graph(""))); got != "systemd_service.s:forget" {
+			t.Fatalf("got %s", got)
+		}
+		runs("10001")
+	})
+}
+
+// A unit whose unit_file left the config and is back is tend's own, not one that
+// was there: removing it needs no decision.
+func TestSystemdUnitFileBack(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const file = "/etc/systemd/system/tend-back.service"
+		h.fixture("true", "systemctl disable --now tend-back 2>/dev/null; rm -f "+file+"; systemctl daemon-reload")
+		for _, again := range []struct{ sleep, plan string }{{"10001", ""}, {"10002", "systemd_service.s:update"}} {
+			h.apply(sleepService(h, "tend-back", "10001"))
+			h.apply(sleepService(h, "tend-back", ""))
+			if got := summary(h.apply(sleepService(h, "tend-back", again.sleep))); got != again.plan {
+				t.Errorf("got %q, want %q", got, again.plan)
+			}
+			if got := sleeping(h, "tend-back"); got != again.sleep {
+				t.Errorf("sleeps for %q, want %q", got, again.sleep)
+			}
+			if got := summary(h.apply(h.graph(""))); got != "systemd_service.s:delete" || h.exists(file) {
+				t.Fatalf("got %s, file there: %v", got, h.exists(file))
+			}
+		}
+	})
+}
+
 // A unit file that went from unit_file to a file resource is that resource's:
 // when both leave the config and the file is forgotten, the unit runs on.
 func TestSystemdUnitFileForgotten(t *testing.T) {
@@ -503,6 +566,10 @@ func TestSystemdSettingGetsUnitFile(t *testing.T) {
 		if got := sleeping(h, "tend-both"); got != "10002" {
 			t.Fatalf("sleeps for %q", got)
 		}
+		h.undecided(h.graph(""), "systemd_service.s")
+		// Also after it was taken out: the package's unit is still under it.
+		h.apply(sleepService(h, "tend-both", ""))
+		h.apply(sleepService(h, "tend-both", "10002"))
 		h.undecided(h.graph(""), "systemd_service.s")
 		h.apply(sleepService(h, "tend-both", ""))
 		if got := summary(h.apply(h.graph(""))); got != "systemd_service.s:delete" {

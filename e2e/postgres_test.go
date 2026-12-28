@@ -33,7 +33,7 @@ dnf_package "postgresql" { name = "postgresql-server" }
 exec "postgresql" {
   command = <<-EOT
     install -d -o postgres -g postgres /run/postgresql
-    cd / && setpriv --reuid postgres --regid postgres --init-groups sh -c 'initdb -D /var/lib/pgsql/data && pg_ctl -D /var/lib/pgsql/data -l /var/lib/pgsql/log -w start' >/dev/null
+    cd / && setpriv --reuid postgres --regid postgres --init-groups sh -c '{ test -e /var/lib/pgsql/data/PG_VERSION || initdb -D /var/lib/pgsql/data; } && pg_ctl -D /var/lib/pgsql/data -l /var/lib/pgsql/log -w start' >/dev/null
   EOT
   unless  = "test -S /run/postgresql/.s.PGSQL.5432"
   irreversible = true
@@ -461,6 +461,26 @@ func TestPostgresStopped(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "postgres_database.app:delete") || !strings.Contains(got, "postgres_role.app:delete") {
 			t.Errorf("without PostgreSQL: got %s", got)
 		}
+	})
+}
+
+// TestPostgresUnread: while the server is stopped, the plan does not say that the
+// role and the database are gone. An apply that starts it finds both.
+func TestPostgresUnread(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		g := h.graph(databaseConfig(postgresInstall(h), databaseBlock("app", `name = "tendapp"
+  owner = postgres_role.app.name`)))
+		h.apply(g)
+		h.sql("tendapp", "create table kept as select 'its data' as what")
+		if h.family == "debian" {
+			h.sh("pg_ctlcluster $(pg_lsclusters -h | awk '{print $1, $2}') stop")
+		} else {
+			h.sh("cd / && setpriv --reuid postgres --regid postgres --init-groups pg_ctl -D /var/lib/pgsql/data -w stop")
+		}
+		h.unread(g, "no PostgreSQL server answers on the local socket", "postgres_role.app", "postgres_database.app")
+		h.apply(g)
+		want(t, "the table", h.sql("tendapp", "select what from kept"), "its data")
+		h.sql("tendapp", "drop table kept") // or its removal needs a decision
 	})
 }
 

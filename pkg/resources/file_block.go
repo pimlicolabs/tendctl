@@ -16,7 +16,7 @@ const fileBlockMarker = "# {mark} TEND MANAGED BLOCK"
 
 // FileBlockSpec is a block of lines between two marker lines in a text file.
 type FileBlockSpec struct {
-	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the block is added, unless create is set."`
+	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the block is added, unless create is set. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead."`
 	Content      string `hcl:"content" json:"content" doc:"The lines between the markers. A final newline is added when missing; an empty content leaves only the markers."`
 	Marker       string `hcl:"marker,optional" json:"marker,omitempty" doc:"The marker line: {mark} becomes BEGIN on the first and END on the last. Each block in a file needs its own marker. Default \"# {mark} TEND MANAGED BLOCK\"."`
 	InsertAfter  string `hcl:"insert_after,optional" json:"insert_after,omitempty" doc:"Regular expression (Go RE2 syntax), matched against each line without its line break: a block that is not in the file yet goes after the last line that matches, or at the end of the file if none does. A match inside another block, from a line with BEGIN through the next line that reads the same with END in its place, puts it after that block: blocks never nest. A block already in the file stays where it is."`
@@ -134,7 +134,7 @@ func (fileBlockImpl) Desired(c *resource.Ctx, s *FileBlockSpec) (fileBlockObserv
 }
 
 func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Preview, error) {
-	current, _, err := readText(s.Path)
+	current, exists, err := readText(s.Path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -145,7 +145,7 @@ func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Previe
 	// Its own lines alone, and none when a resource hides the file, now or
 	// in the last apply: the rest of the file, or the lines this change
 	// removes, may be a secret.
-	return editPreview(s.Path, current, rendered, hides(c, s.Sensitive, s.Path)), nil
+	return edits(editPreview(s.Path, current, rendered, hides(c, s.Sensitive, s.Path)), exists), nil
 }
 
 func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (placed, error) {
