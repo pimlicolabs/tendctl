@@ -378,10 +378,10 @@ func TestAuthorizedKeyLastOfRootAbsent(t *testing.T) {
 
 		// By absent, by an option, and swapped for a new key.
 		h.sh("echo '" + akEd25519 + " old' > " + keys)
-		refused(block("old", akEd25519, absent), "authorized_key.old: preview: deleting"+lockout)
-		refused(block("old", akEd25519, command), "authorized_key.old: preview: setting command on"+lockout)
-		refused(block("old", akEd25519, ca), "authorized_key.old: preview: changing cert-authority on"+lockout)
-		refused(block("new", akECDSA, "")+block("old", akEd25519, absent), "authorized_key.old: preview: deleting"+lockout)
+		refused(block("old", akEd25519, absent), "authorized_key.old: deleting"+lockout)
+		refused(block("old", akEd25519, command), "authorized_key.old: setting command on"+lockout)
+		refused(block("old", akEd25519, ca), "authorized_key.old: changing cert-authority on"+lockout)
+		refused(block("new", akECDSA, "")+block("old", akEd25519, absent), "authorized_key.old: deleting"+lockout)
 		// The swap takes two applies. A key that is not there loses nothing.
 		h.apply(h.graph(block("new", akECDSA, "") + block("never", akRSA, absent)))
 		h.apply(h.graph(block("new", akECDSA, "") + block("old", akEd25519, absent)))
