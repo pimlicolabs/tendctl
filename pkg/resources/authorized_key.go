@@ -803,7 +803,8 @@ func (authorizedKeyImpl) Preview(c *resource.Ctx, s *AuthorizedKeySpec) (resourc
 // Those of keys that left the config run before its new keys are added, however
 // the config swaps them, so these do not count; that of a replaced key runs
 // after. A config that keeps the whole file off the host asks for no key at
-// all, so none is refused then: Delete leaves them to the file's resource.
+// all, so none is refused then: they go when it is the turn of the file's
+// resource, after what that depends on, such as another way to log in.
 func (authorizedKeyImpl) CheckRemovals(c *resource.Ctx, specs []*AuthorizedKeySpec) ([]resource.RemovalCheck, error) {
 	checks := make([]resource.RemovalCheck, len(specs))
 	login := loginUser()
@@ -873,9 +874,7 @@ func (s *AuthorizedKeySpec) refuseLastKey(path string, old, out []byte) error {
 
 // Delete deletes the key's lines, and leaves those that came back since
 // under absent. The file, then ~/.ssh, go when tend created them, they are
-// empty and no resource staying in the config keeps them. A file that a
-// resource keeps off the host is left to that one as it is: its turn comes
-// after what it depends on, such as another way to log in.
+// empty and no resource staying in the config keeps them.
 func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ struct{}) error {
 	r, ok, err := openKeysHome(c, s.User)
 	if err != nil || !ok {
@@ -886,8 +885,9 @@ func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ struct{
 }
 
 // deleteKeyIn is Delete in the user's home, r. login is the user tend
-// connects as: neither they nor root lose the last key that logs them in. The
-// plan checked that too (CheckRemovals); the file can have changed since.
+// connects as: neither they nor root lose the last key that logs them in, unless
+// the config keeps the whole file off the host. The plan checked that too
+// (CheckRemovals); the file can have changed since.
 func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string) error {
 	_, exists, err := readFileIn(r, authorizedKeysName)
 	if err != nil {
@@ -895,14 +895,10 @@ func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string
 	}
 	if exists {
 		path := filepath.Join(r.Name(), authorizedKeysName)
-		if c.Absent[path] {
-			c.Left = true
-			return nil
-		}
 		if !s.Absent {
 			if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
 				out := s.remove(old)
-				if guarded(s.User, login) && lastLogin(logins(old), logins(out)) {
+				if !c.Absent[path] && guarded(s.User, login) && lastLogin(logins(old), logins(out)) {
 					return nil, errors.New(lastKeyRefusal("deleting", path, s.User) + ": add another key first, in an apply of its own, or forget it (on_remove = \"forget\")")
 				}
 				return out, nil

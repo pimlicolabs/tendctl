@@ -127,6 +127,8 @@ Resources removed together go in reverse order: each before those it depends on,
 and a path before the directory that holds it. They go before anything is
 created, except what still needs something first: when someone deleted or
 broke `uv` by hand, a Python that uv installed is removed once the apply has put uv back.
+A part of a file, such as a line or an SSH key, goes right before a `file` with
+`absent = true` that deletes the whole file, so after what that `file` depends on.
 
 The plan also says what else a removal, or `absent`, takes along, under "takes along". One that
 cannot go ahead, or that would take what the config has to decide about, fails

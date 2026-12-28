@@ -442,6 +442,112 @@ func toolFixture(t *testing.T) *fixture {
 	return f
 }
 
+// kvPart is the kv type as authorized_key is: it has a part of the file at its key.
+type kvPart struct{ kvImpl }
+
+func (kvPart) ManagedPaths(c *resource.Ctx, s *kvSpec) ([]string, error) {
+	return []string{s.Key}, nil
+}
+
+// kvUnit is the kv type as systemd_service is: it writes the file at its key.
+type kvUnit struct{ kvImpl }
+
+func (kvUnit) OwnedFiles(c *resource.Ctx, s *kvSpec) ([]string, error) {
+	return []string{s.Key}, nil
+}
+
+// goneFile is goneImpl as file is.
+type goneFile struct{ goneImpl }
+
+func (goneFile) OwnedFiles(c *resource.Ctx, s *lineSpec) ([]string, error) {
+	return []string{s.Key}, nil
+}
+
+// TestDeleteOrderWithAnAbsentFile: a part of a file leaves with the file, when it
+// is the turn of the resource that keeps that off the host. Until then it stays,
+// as what that resource depends on can fail.
+func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
+	gone := func(deps ...string) graph.Resource {
+		r, err := graph.New("gone", "f", lineSpec{Key: "/f", Absent: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.DependsOn = deps
+		return r
+	}
+	listed, listsUser := typed(t, "kv.svc", "svc"), typed(t, "kv.svc", "svc")
+	listed.TriggeredBy, listsUser.TriggeredBy = []string{"part.p"}, []string{"kv.user"}
+	first, svc, part := typed(t, "kv.first", "first"), typed(t, "kv.svc", "svc"), typed(t, "part.p", "/f")
+	for _, tc := range []struct {
+		name                  string
+		before, after         []graph.Resource
+		plan, calls, triggers string
+	}{
+		{
+			"after what the file depends on",
+			[]graph.Resource{part}, []graph.Resource{first, gone("kv.first"), typed(t, "kv.next", "next")},
+			"kv.first:create part.p:delete gone.f:create kv.next:create", "create first, delete /f, create /f, create next", "",
+		},
+		{
+			"a trigger lists it",
+			[]graph.Resource{part, listed}, []graph.Resource{first, gone("kv.first"), svc},
+			"kv.first:create part.p:delete gone.f:create kv.svc:trigger", "create first, delete /f, create /f", "svc",
+		},
+		{
+			"a trigger that comes first lists it",
+			[]graph.Resource{part, listed}, []graph.Resource{svc, first, gone("kv.first")},
+			"kv.first:create part.p:delete gone.f:create kv.svc:trigger", "create first, delete /f, create /f", "svc",
+		},
+		{
+			"a trigger lists its block, still",
+			[]graph.Resource{typed(t, `part.p["x"]`, "/f"), typed(t, `part.p["y"]`, "/y"), listed}, []graph.Resource{typed(t, `part.p["y"]`, "/y"), listed, first, gone("kv.first")},
+			`kv.first:create part.p["x"]:delete gone.f:create kv.svc:trigger`, "create first, delete /f, create /f", "svc",
+		},
+		{
+			// It goes too late for that one.
+			"the file waits for what lists it",
+			[]graph.Resource{part, listed}, []graph.Resource{svc, gone("kv.svc")},
+			"part.p:delete gone.f:create", "delete /f, create /f", "",
+		},
+		{
+			"what it depends on leaves",
+			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user")}, []graph.Resource{first, gone("kv.first")},
+			"kv.first:create part.p:delete kv.user:delete gone.f:create", "create first, delete /f, delete user, create /f", "",
+		},
+		{
+			"what it depends on leaves, and a trigger lists that",
+			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user"), listsUser}, []graph.Resource{svc, first, gone("kv.first")},
+			"kv.first:create part.p:delete kv.user:delete gone.f:create kv.svc:trigger", "create first, delete /f, delete user, create /f", "svc",
+		},
+		{
+			"replaced, and what it depends on leaves",
+			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user")}, []graph.Resource{typed(t, "part.p", "/g"), gone("part.p")},
+			"part.p:replace gone.f:create kv.user:delete", "create /g, create /f, delete /f, delete user", "",
+		},
+		{
+			// What takes the place of a whole file finds the host clear.
+			"a whole file",
+			[]graph.Resource{typed(t, "unit.u", "/f")}, []graph.Resource{first, gone("kv.first")},
+			"unit.u:delete kv.first:create gone.f:create", "delete /f, create first, create /f", "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.engine.Registry = resource.NewRegistry(
+				resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()),
+				resource.Define[kvSpec, kvObserved, kvData]("part", "", false, kvPart{f.kv()}),
+				resource.Define[kvSpec, kvObserved, kvData]("unit", "", false, kvUnit{f.kv()}),
+				resource.Define[lineSpec, lineObserved, struct{}]("gone", "", true, goneFile{goneImpl{lineImpl{host: f.host, calls: &f.calls}}}),
+			)
+			f.apply(tc.before...)
+			f.checkRun(tc.after, tc.plan, tc.calls)
+			if got := f.ran(); got != tc.triggers {
+				t.Errorf("triggers %q, want %q", got, tc.triggers)
+			}
+		})
+	}
+}
+
 // TestForgottenPathStillTriggers: a replaced path that is forgotten only
 // after its replacement was made, as something had to leave the new path
 // first, fires the triggers that list the resource, as the plan says.

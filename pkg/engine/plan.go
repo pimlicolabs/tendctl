@@ -825,9 +825,33 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return t != nil && t.ClaimsPath
 	}
 	last := len(items)
+	// clearedBy maps a record that manages a part of a file, not one that writes
+	// it whole, to the item that keeps the file off the host.
+	clearedBy := map[*state.Record]*item{}
+	for _, it := range items {
+		if !it.absent {
+			continue
+		}
+		files, _ := it.typ.OwnedFiles(c, it.spec) // an error failed checkFiles
+		for _, rec := range allRecords(st) {
+			t := e.Registry[rec.Type]
+			if t == nil || claims(rec) || forgets(rec) {
+				continue
+			}
+			var whole []string
+			if spec, err := t.Decode(rec.Spec); err == nil {
+				whole, _ = t.OwnedFiles(c, spec)
+			}
+			for _, p := range recordPaths(c, t, rec) {
+				if !slices.Contains(whole, p) && slices.ContainsFunc(files, func(f string) bool { return names.real[f] == names.real[p] }) {
+					clearedBy[rec] = it
+				}
+			}
+		}
+	}
 	// arrange gives the steps of the removals (deleteOrder), for the items in
-	// the order they are in, and, for each item that a removal goes before
-	// although it waits for a later item, that later one.
+	// the order they are in, and, for each item that a removal goes before, or
+	// should, although it waits for a later item, that later one.
 	//
 	// A record of a resource.DeleteLast type that leaves the config waits
 	// for the items, which may still use it. One that an item lists in
@@ -835,8 +859,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// trigger reacts to its removal, and a path that is refilled before the
 	// item that does so. One that depends on what someone deleted or changed
 	// by hand waits until the items have put that back: its removal may need
-	// it, as a cron_job's needs crontab.
+	// it, as a cron_job's needs crontab. A part of a file goes right before the
+	// item that keeps the file off the host, and never sooner for a trigger:
+	// what that item depends on may have to take over from it first, as another
+	// way to log in does from a key.
 	arrange := func() ([][]*state.Record, map[*item]*item) {
+		behind := map[*item]*item{}
 		triggering := map[string]int{}
 		leave := map[*state.Record]removal{}
 		for i, it := range slices.Backward(items) {
@@ -857,7 +885,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if claims(rec) || forgets(rec) {
 				return 0 // neither removing a path nor forgetting takes a tool
 			}
-			return repaired(rec)
+			return max(repaired(rec), slices.Index(items, clearedBy[rec])+1)
 		}
 		for _, rec := range allRecords(st) {
 			if taken[rec] {
@@ -887,6 +915,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 						rm.by = min(rm.by, i)
 					}
 				}
+				if i := slices.Index(items, clearedBy[rec]); i >= 0 {
+					if rm.by < i {
+						behind[items[rm.by]] = items[i]
+					}
+					rm.by = i
+				}
 			}
 			leave[rec] = rm
 		}
@@ -908,7 +942,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 		steps := deleteOrder(c, leave, last, e.Registry)
-		behind := map[*item]*item{}
 		for i, recs := range steps[:last] {
 			for _, rec := range recs {
 				if n := waits(rec); n > i+1 {
