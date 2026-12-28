@@ -463,13 +463,20 @@ func TestTriggerTheConfigDropsReplaced(t *testing.T) {
 
 		const install = "WantedBy=multi-user.target\n"
 		now := strings.Replace(h.reader("tend-dropped-new", dir, ""), install, install+"    Alias=tend-dropped-old.service\n", 1)
-		after := h.graph(now + file("conf", "two"))
+		// The file waits for the first read: launchd starts a job after it has loaded it.
+		after := h.graph(now + `exec "started" {
+  command      = "for i in $(seq 100); do test -s ` + dir + `/reads && exit; sleep 0.1; done; exit 1"
+  unless       = "test -s ` + dir + `/reads"
+  depends_on   = [` + svc + `]
+  irreversible = true
+}
+` + file("conf", "two"))
 		if _, _, err := h.tryApply(after); err == nil || !strings.Contains(err.Error(), svc) {
 			t.Fatalf("err = %v", err)
 		}
 		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/reads"), "one\n")
 		h.sh(readerProgram(dir))
-		want(t, "the plan", summary(h.apply(after)), strings.ReplaceAll("S:create file.conf:update S:trigger", "S:", svc+":"))
+		want(t, "the plan", summary(h.apply(after)), strings.ReplaceAll("S:create exec.started:create file.conf:update S:trigger", "S:", svc+":"))
 		want(t, "the new one read", h.reads(dir, "one\ntwo\n"), "one\ntwo\n")
 	})
 }
