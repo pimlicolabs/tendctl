@@ -172,9 +172,10 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - A type that writes or edits a file names it (`FileOwner`, `PathKeeper`), so a purging
   directory keeps it. One that follows a link there names every path the link leads
   through and the file at its end (`followLinks`), or the purge deletes that.
-- A `FileOwner` that also observes something else, such as whether a service runs, says
-  whether its files are as the last apply left them (`FileChecker`). They then stay
-  tend's own when another resource takes them over, whatever became of the rest.
+- A `FileOwner` whose ID is a name, not the path, and that also observes something else,
+  such as whether a service runs, says whether its files are as the last apply left them
+  (`FileChecker`). They then stay tend's own when another resource takes them over, whatever
+  became of the rest. A `Setting` needs none: its file can have been there before.
 - A missing parent of a path in the config is an error; only `directory` and `mount` make
   theirs. A missing system directory for tend's files (`/etc/sysctl.d`) is made and stays,
   as `~/.local/bin` does. A `~/.ssh` or mount point tend made goes when empty.

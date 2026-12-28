@@ -1056,6 +1056,7 @@ dnf_repository "` + addr + `" {
 // resources take over its old files: removing the old name, after that,
 // leaves them. Both at once are refused. The files are tend's own, also when
 // someone took the key out of the rpm keyring: removing them needs no decision.
+// When someone changed one of them, they are adopted.
 func TestDnfRepositoryRemovalKeepsManagedFiles(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		repo := func(name string) string {
@@ -1078,16 +1079,27 @@ file "key" {
   content = "mine"
 }`
 		h.refused(dnfRepoGraph(t, h, files+repo("tend-old")), "both manage "+dnfRepoRepoPath+"tend-old.repo: keep one")
-		for _, by := range []struct{ name, hand string }{{"nobody", "true"}, {"rpm", dnfRepoUntrust(dnfRepoKey2026)}} {
+		for _, by := range []struct{ name, hand, adopts string }{
+			{"nobody", "true", ""},
+			{"rpm", dnfRepoUntrust(dnfRepoKey2026), ""},
+			{"hand, the .repo file", "echo '# theirs' >> " + dnfRepoRepoPath + "tend-old.repo", "(adopt)"},
+			{"hand, the key file", "echo theirs >> " + dnfRepoKeyPath + "tend-old", "(adopt)"},
+		} {
 			h.apply(dnfRepoGraph(t, h, repo("tend-old")))
 			h.sh(by.hand)
-			if got := attrSorted(summary(h.apply(dnfRepoGraph(t, h, files+repo("tend-new"))))); got != "dnf_repository.r:replace file.key:create file.repo:create" {
-				t.Fatalf("changed by %s: got %s", by.name, got)
+			want := "dnf_repository.r:replace file.key:create" + by.adopts + " file.repo:create" + by.adopts
+			if got := attrSorted(summary(h.apply(dnfRepoGraph(t, h, files+repo("tend-new"))))); got != want {
+				t.Fatalf("changed by %s: got %s, want %s", by.name, got, want)
 			}
 			if got := h.sh("cat " + dnfRepoRepoPath + "tend-old.repo " + dnfRepoKeyPath + "tend-old"); got != "[tend-old]\nname=mine\nbaseurl=https://example.com/\nenabled=0\nmine" {
 				t.Fatalf("the files: %q", got)
 			}
-			h.apply(h.graph(""))
+			after := ""
+			if by.adopts != "" {
+				h.undecided(h.graph(""), "file.key", "file.repo")
+				after = removed("file.key", "delete") + removed("file.repo", "delete")
+			}
+			h.apply(h.graph(after))
 			dnfRepoAbsent(h, "tend-old")
 		}
 	})

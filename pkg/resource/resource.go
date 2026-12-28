@@ -460,8 +460,9 @@ type FileHider[S any] interface {
 	HidesFile(c *Ctx, s *S) (bool, error)
 }
 
-// FileChecker is implemented by FileOwner types that observe more than their files,
-// such as whether the service runs that a file describes.
+// FileChecker is implemented by FileOwner types whose ID is a name, not the path, and
+// that observe more than their files, such as whether the service runs that a file
+// describes. A Setting is never asked: its file can have been there before.
 //
 // FilesUnchanged reports whether the files are still those that the last apply left,
 // when it observed was. A link that someone put in the place of one is another file,
