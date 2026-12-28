@@ -277,8 +277,8 @@ type item struct {
 	// due is what was owed to the resource when the plan was made, or nil.
 	due *state.Due
 	// listed is what triggered it as of the last apply, each also at the address
-	// that it has in the config now, and listedActions what each fires. An apply
-	// begins with writing these in rec (rehome).
+	// that the config has for it now (setListed), and listedActions what each fires.
+	// An apply begins with writing these in rec (rehome).
 	listed        []string
 	listedActions map[string]string
 	// waits: what is due runs when every resource is done, and not at its turn
@@ -440,12 +440,19 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for _, rec := range allRecords(st) {
 		double[rec] = !taken[rec] && ids[rec.Type+" "+rec.ID] != ""
 	}
-	moved := map[string][]string{} // the new addresses, by each of the old one's graph.Names
+	// moved has, by each of the graph.Names of an address, where the config has what
+	// was there: under a new address, or as a resource of another type at its path.
+	moved := map[string][]string{}
 	for _, it := range items {
-		if it.movedFrom != "" {
-			for _, n := range graph.Names(it.movedFrom) {
-				moved[n] = append(moved[n], it.res.Address())
-			}
+		from := it.movedFrom
+		if it.prior != nil {
+			from = it.prior.Address
+		}
+		if from == "" {
+			continue
+		}
+		for _, n := range graph.Names(from) {
+			moved[n] = append(moved[n], it.res.Address())
 		}
 	}
 	for _, it := range items {
@@ -1199,8 +1206,9 @@ func (it *item) changesHost() bool {
 // setDue gives each item what the state says is owed to it, by its type and ID.
 // What is owed to a resource that no item is goes to the item at its address,
 // if that is new there or replaces it: the config can have named the wrong one
-// before. A source that has another address now (moved) counts there. It returns
-// the keys of what stays as it is: no item has it, or it is still on the host.
+// before. A source that the config has elsewhere now (moved) counts there. It
+// returns the keys of what stays as it is: no item has it, or it is still on the
+// host.
 func setDue(items []*item, st *state.State, moved map[string][]string) (none []string) {
 	recorded := map[string]bool{}
 	for _, rec := range allRecords(st) {
@@ -1232,7 +1240,6 @@ func setDue(items []*item, st *state.State, moved map[string][]string) (none []s
 				if owed.Action = it.typ.StrongestAction(was.Action, owed.Action); was.Since.Before(owed.Since) {
 					owed.Since = was.Since
 				}
-				owed.Late = owed.Late || was.Late
 			}
 			it.due.By[src] = owed
 		}
@@ -1241,7 +1248,7 @@ func setDue(items []*item, st *state.State, moved map[string][]string) (none []s
 }
 
 // setListed sets listed and listedActions from the item's record. A source that
-// has another address in the config now (moved) counts there as well.
+// the config has elsewhere now (moved) counts there as well.
 func (it *item) setListed(moved map[string][]string) {
 	if it.rec == nil {
 		return
@@ -1316,21 +1323,27 @@ func (it *item) fire(changed changes, left func(addr string) bool) bool {
 // starts reports whether the change of an item makes what is not on the host.
 func (it *item) starts() bool { return it.change != nil && !it.exists }
 
-// dueLater reports whether what is due to the item has to wait until every
-// resource is done: the source changes again after its turn, or an apply that
-// failed was to run the action then, and the config does not say since that the
-// source comes first.
+// dueLater reports whether what is due to the item waits until every resource is
+// done: a source of it is still to change after the item's turn, and that can put
+// right what made the action fail. It does not wait when a source that the config
+// lists asks for the action as well. The config says that this comes at the turn,
+// and what depends on the item may need it.
 func (it *item) dueLater(changed changes) bool {
 	if it.due == nil {
 		return false
 	}
-	for src, owed := range it.due.By {
-		if owed.Late && !holdsAny(it.res.TriggeredBy, graph.Names(src)) ||
-			slices.ContainsFunc(changed[src], func(ch changing) bool { return ch.addr == src && ch.late(it) }) {
-			return true
-		}
+	listed := func(src string) bool { return holdsAny(it.res.TriggeredBy, graph.Names(src)) }
+	if len(it.heard(changed, func(ch changing) bool { return ch.at <= it.at && listed(ch.addr) })) > 0 {
+		return false
 	}
-	return false
+	waits := false
+	for src := range it.due.By {
+		if listed(src) {
+			return false
+		}
+		waits = waits || slices.ContainsFunc(changed[src], func(ch changing) bool { return ch.addr == src && ch.late(it) })
+	}
+	return waits
 }
 
 // firesLate reports whether the item's trigger action runs once every resource is

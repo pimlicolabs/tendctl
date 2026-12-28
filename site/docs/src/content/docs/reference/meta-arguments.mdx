@@ -110,7 +110,8 @@ under a new name, or when a resource of another type takes its path. Nothing ord
 the two any more, though. If this resource comes first, the action runs at the end
 of the apply, after all other changes and so after what depends on this resource.
 The plan shows it there. If something else fired the action before, it runs a second
-time.
+time. A check that depends on this resource and needs the action fails in that apply.
+The next one runs the action first.
 
 The action does not run when a listed resource is only adopted, as the config says
 it already, or when tend itself starts this resource after the change. If the apply

@@ -331,16 +331,17 @@ func TestTriggerTheConfigDrops(t *testing.T) {
 	})
 }
 
-// TestTriggerTheConfigDropsFails: the apply fails after it changed a file that an
-// exec no longer lists and that comes after it. The next plan has the exec due, and
-// the next apply runs it, after all others.
+// TestTriggerTheConfigDropsFails: an exec no longer lists a file that changes after
+// it, and another one that comes in between needs what the first does. That fails in
+// the apply that changes the file. The next plan has the first exec due, before the
+// other, and its apply works.
 func TestTriggerTheConfigDropsFails(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		dir := h.scratch("dropped-fails")
-		cfg := func(content, listed, may string) *graph.Graph {
+		cfg := func(content, listed string) *graph.Graph {
 			return h.graph(`
 exec "reader" {
-  command = "cat ` + dir + `/conf ` + dir + `/may >> ` + dir + `/read"
+  command = "cat ` + dir + `/conf >> ` + dir + `/read"
   creates = "` + dir + `/read"
   undo    = "rm -f ` + dir + `/read"
 ` + listed + `
@@ -349,33 +350,29 @@ file "conf" {
   path    = "` + dir + `/conf"
   content = "` + content + `\n"
 }
-exec "may" {
-  command    = "` + may + `"
-  creates    = "` + dir + `/may-` + content + `"
-  undo       = "rm -f ` + dir + `/may-` + content + `"
-  depends_on = file.conf
+exec "check" {
+  command    = "grep -q ` + content + ` ` + dir + `/read && touch ` + dir + `/checked-` + content + `"
+  creates    = "` + dir + `/checked-` + content + `"
+  undo       = "rm -f ` + dir + `/checked-` + content + `"
+  depends_on = [exec.reader, file.conf]
 }`)
 		}
-		h.sh("echo - > " + dir + "/may")
-		may := func(content string) string {
-			return "echo " + content + " > " + dir + "/may && touch " + dir + "/may-" + content
-		}
-		h.apply(cfg("one", "  triggered_by = file.conf", may("one")))
-		want(t, "at first", h.sh("cat "+dir+"/read"), "one\n-\n")
+		h.apply(cfg("one", "  triggered_by = file.conf"))
+		want(t, "at first", h.sh("cat "+dir+"/read"), "one\n")
 
-		if _, _, err := h.tryApply(cfg("two", "", "false")); err == nil || !strings.Contains(err.Error(), "exec.may") {
+		if _, _, err := h.tryApply(cfg("two", "")); err == nil || !strings.Contains(err.Error(), "exec.check") {
 			t.Fatalf("err = %v", err)
 		}
-		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/read"), "two\none\n-\n")
+		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/read"), "two\none\n")
 
-		p := h.apply(cfg("two", "", may("two")))
-		if got := summary(p); !strings.HasSuffix(got, " exec.reader:trigger") {
+		p := h.apply(cfg("two", ""))
+		if got := summary(p); !strings.HasPrefix(got, "exec.reader:trigger exec.check:") {
 			t.Fatalf("got %s", got)
 		}
-		if c := p.Changes[len(p.Changes)-1]; len(c.Due) != 1 || c.Due["file.conf"].IsZero() {
+		if c := p.Changes[0]; len(c.Due) != 1 || c.Due["file.conf"].IsZero() {
 			t.Fatalf("due %v", c.Due)
 		}
-		want(t, "at the next apply", h.sh("cat "+dir+"/read"), "one\n-\ntwo\ntwo\n")
+		want(t, "at the next apply", h.sh("cat "+dir+"/read"), "one\ntwo\n")
 	})
 }
 

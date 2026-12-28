@@ -226,18 +226,18 @@ func TestDue(t *testing.T) {
 		}
 	}
 
-	st.Owe("svc a", "svc.a", "file.x", Owed{"reload", at(1), false})
+	st.Owe("svc a", "svc.a", "file.x", Owed{"reload", at(1)})
 	check(nil) // not written yet
 	st.Resources["file.x"] = &Record{Address: "file.x"}
 	commit("file.x")
-	st.Owe("svc a", "svc.a", "file.y", Owed{"restart", at(2), true})
-	st.Owe("svc b", "svc.b", "file.y", Owed{"", at(2), false})
+	st.Owe("svc a", "svc.a", "file.y", Owed{"restart", at(2)})
+	st.Owe("svc b", "svc.b", "file.y", Owed{"", at(2)})
 	// It changes again: due since the first time, with what it asks for now.
-	st.Owe("svc a", "svc.a", "file.x", Owed{"restart", at(3), false})
+	st.Owe("svc a", "svc.a", "file.x", Owed{"restart", at(3)})
 	commit()
 	want := map[string]*Due{
-		"svc a": {"svc.a", map[string]Owed{"file.x": {"restart", at(1), false}, "file.y": {"restart", at(2), true}}},
-		"svc b": {"svc.b", map[string]Owed{"file.y": {"", at(2), false}}},
+		"svc a": {"svc.a", map[string]Owed{"file.x": {"restart", at(1)}, "file.y": {"restart", at(2)}}},
+		"svc b": {"svc.b", map[string]Owed{"file.y": {"", at(2)}}},
 	}
 	check(want)
 	if err := s.Save(st); err != nil {
@@ -248,10 +248,10 @@ func TestDue(t *testing.T) {
 	// Settled and owed anew in one commit: only the last holds.
 	st.Settle("svc a")
 	st.Settle("svc none")
-	st.Owe("svc a", "svc.a", "file.z", Owed{"reload", at(4), false})
+	st.Owe("svc a", "svc.a", "file.z", Owed{"reload", at(4)})
 	st.Settle("svc b")
 	commit()
-	check(map[string]*Due{"svc a": {"svc.a", map[string]Owed{"file.z": {"reload", at(4), false}}}})
+	check(map[string]*Due{"svc a": {"svc.a", map[string]Owed{"file.z": {"reload", at(4)}}}})
 	st.Settle("svc a")
 	commit()
 	check(nil)

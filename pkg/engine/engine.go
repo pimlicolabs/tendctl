@@ -369,6 +369,12 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	deleted := func() {
 		if listed && !was.same(see(c, t, rec.Spec)) {
 			owe(st, pl, rec.Address, reacts)
+			if it := pl.clears[rec]; it != nil && it.prior == rec {
+				// Until that is made nothing is at the path, also when this apply
+				// ends before: the action is due for both.
+				names := graph.Names(rec.Address)
+				owe(st, pl, it.res.Address(), func(it *item) bool { return reacts(it) && it.lists(names) })
+			}
 		}
 	}
 	if why := pl.notIts(t, rec); why != "" {
@@ -506,7 +512,7 @@ func owe(st *state.State, pl *planned, src string, reacts func(*item) bool) {
 		if it.leaves {
 			addr = it.rec.Address
 		}
-		st.Owe(it.key(), addr, src, state.Owed{Action: it.firedBy(src, left, it.due), Since: since, Late: !it.leaves && it.at < pl.turn})
+		st.Owe(it.key(), addr, src, state.Owed{Action: it.firedBy(src, left, it.due), Since: since})
 	}
 }
 

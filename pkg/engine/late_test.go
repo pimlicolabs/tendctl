@@ -19,13 +19,38 @@ import (
 // two stand in the config.
 
 // newLateHost is a dueHost whose sources claim their path, with a second type of
-// them, link.
+// them, link, a type of directories that put back what is in them, archive, and one
+// that needs what the daemon d does, check.
 func newLateHost(t *testing.T) *dueHost {
 	h := newDueHost(t)
 	for _, typ := range []string{"kv", "link"} {
 		h.engine.Registry[typ] = resource.Define[kvSpec, kvObserved, kvData](typ, "", true, dueSource{h.kv(), h, typ})
 	}
+	h.engine.Registry["archive"] = resource.Define[kvSpec, kvObserved, kvData]("archive", "", true, refillSource{dueSource{h.kv(), h, "archive"}})
+	h.engine.Registry["check"] = resource.Define[kvSpec, kvObserved, kvData]("check", "", false, checkSource{dueSource{h.kv(), h, "check"}})
 	return h
+}
+
+type refillSource struct{ dueSource }
+
+func (refillSource) Refills() {}
+
+// checkSource fails until the daemon d has read its value, "<key>=<value>" of a
+// source, as an exec does that asks the service.
+type checkSource struct{ dueSource }
+
+func (k checkSource) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	if !slices.Contains(strings.Fields(k.h.read["d"]), s.Value) {
+		return kvData{}, fmt.Errorf("d has read %q, not %s", k.h.read["d"], s.Value)
+	}
+	return k.dueSource.Create(c, s, existing)
+}
+
+// health is a check that comes after svc.d. No daemon reads it.
+func health(t *testing.T, value string) graph.Resource {
+	r := resOfType(t, "check", "health", "dcheck", value)
+	r.DependsOn = []string{"svc.d"}
+	return r
 }
 
 // keyOf is the key of a resource of a kv type.
@@ -97,9 +122,12 @@ func TestLateTrigger(t *testing.T) {
 		{"the source has another path", listed, []graph.Resource{d(), named("conf", "conf2", "1")},
 			"kv.conf:replace svc.d:trigger", "svc.d restart by kv.conf", "restart d", "conf2=1"},
 		{"another type takes the path, first", listed, []graph.Resource{resOfType(t, "link", "conf", "conf", "2"), d()},
-			"kv.conf:delete link.conf:create svc.d:trigger", "svc.d restart by kv.conf", "restart d", "conf=2"},
+			"kv.conf:delete link.conf:create svc.d:trigger", "svc.d restart by kv.conf link.conf", "restart d", "conf=2"},
 		{"another type takes the path, last", listed, []graph.Resource{d(), resOfType(t, "link", "conf", "conf", "2")},
-			"kv.conf:delete link.conf:create svc.d:trigger", "svc.d restart by kv.conf", "restart d", "conf=2"},
+			"kv.conf:delete link.conf:create svc.d:trigger", "svc.d restart by kv.conf link.conf", "restart d", "conf=2"},
+		{"another type takes the path, which is cleared before", []graph.Resource{named("conf", "/a/conf", "1"), resOfType(t, "archive", "a", "/a", "1"), d("kv.conf restart")},
+			[]graph.Resource{resOfType(t, "archive", "a", "/a", "1"), d(), resOfType(t, "link", "conf", "/a/conf", "2")},
+			"kv.conf:delete svc.d:trigger link.conf:create svc.d:trigger", "svc.d restart by kv.conf, svc.d restart by link.conf", "restart d, restart d", "/a=1 /a/conf=2"},
 		{"the source is renamed, first", listed, []graph.Resource{named("settings", "conf", "2"), d()},
 			"kv.settings:update svc.d:trigger", "svc.d restart by kv.settings", "restart d", "conf=2"},
 		{"the source is renamed, last", listed, []graph.Resource{d(), named("settings", "conf", "2")},
@@ -172,6 +200,11 @@ func TestLateTriggerThatTurnsRound(t *testing.T) {
 	h.settled(after...)
 }
 
+// ofItsOwn returns what a daemon read without the source mid, which it never lists.
+func ofItsOwn(read string) string {
+	return strings.Join(slices.DeleteFunc(strings.Fields(read), func(s string) bool { return strings.HasPrefix(s, "mid=") }), " ")
+}
+
 // TestLateTriggerAfterAFailure: an apply ends somewhere around the change of a
 // source that the config no longer lists. The next one still runs the action, and
 // not before what it needs is there.
@@ -190,9 +223,10 @@ func TestLateTriggerAfterAFailure(t *testing.T) {
 		{"before the source changes", "update mid", []graph.Resource{d, mid("2"), conf(t, "2")}, "kv.mid:update kv.conf:update svc.d:trigger", ""},
 		{"before a renamed source changes", "update mid", []graph.Resource{d, mid("2"), settings}, "kv.mid:update kv.settings:update svc.d:trigger", ""},
 		{"before a renamed source changes, which comes first now", "update mid", []graph.Resource{mid("2"), settings, d}, "kv.mid:update kv.settings:update svc.d:trigger", ""},
-		{"after the source changed", "update mid", []graph.Resource{d, conf(t, "2"), mid("2")}, "kv.mid:update svc.d:trigger", "svc.d: restart for kv.conf"},
+		{"after the source changed", "update mid", []graph.Resource{d, conf(t, "2"), mid("2")}, "svc.d:trigger kv.mid:update", "svc.d: restart for kv.conf"},
 		{"after a new source is there beside the old one", "update mid", []graph.Resource{d, res(t, "conf", "conf2", "2"), mid("2")}, "kv.mid:update kv.conf:delete svc.d:trigger", "svc.d: restart for kv.conf"},
-		{"before another type is at the path", "create conf", []graph.Resource{d, link, mid("1")}, "link.conf:create svc.d:trigger", "svc.d: restart for kv.conf"},
+		{"before another type is at the path", "create conf", []graph.Resource{d, link, mid("1")}, "link.conf:create svc.d:trigger", "svc.d: restart for kv.conf link.conf"},
+		{"after another type is at the path", "update mid", []graph.Resource{d, link, mid("2")}, "svc.d:trigger kv.mid:update", "svc.d: restart for kv.conf link.conf"},
 		{"in the action", "trigger d", []graph.Resource{d, conf(t, "2"), mid("2")}, "svc.d:trigger", "svc.d: restart for kv.conf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,7 +247,7 @@ func TestLateTriggerAfterAFailure(t *testing.T) {
 				t.Errorf("planned %s, due %q", actions(p), due(p))
 			}
 			h.runs("restart d", tc.after...)
-			if h.read["d"] != h.sources() {
+			if ofItsOwn(h.read["d"]) != ofItsOwn(h.sources()) {
 				t.Errorf("read %q", h.read["d"])
 			}
 			h.runs("", tc.after...)
@@ -246,6 +280,75 @@ func TestDueWaitsForItsSource(t *testing.T) {
 			t.Errorf("due %q", due(p))
 		}
 		h.runs("restart d", after...)
+	}
+}
+
+// TestLateTriggerHoldsNothingBack: an action that is due waits for the end only when
+// its source is still to change after the turn of the daemon. What the config lists
+// does not wait even then. A resource that needs the action would fail in each apply
+// otherwise, before the end.
+func TestLateTriggerHoldsNothingBack(t *testing.T) {
+	d := func(by ...string) graph.Resource { return daemon(t, "d", "d", by...) }
+	x := func(v string) graph.Resource { return res(t, "x", "x", v) }
+	mid := func(v string) graph.Resource { return res(t, "mid", "mid", v) }
+	link := resOfType(t, "link", "conf", "conf", "2")
+	for _, tc := range []struct {
+		name         string
+		failing      string // nothing, for a first apply that fails at the check
+		first, after []graph.Resource
+		plan, due    string // of after
+		ran          string
+	}{
+		{"another source changes", "update mid",
+			[]graph.Resource{x("1"), d("kv.x restart"), conf(t, "2"), mid("2")},
+			[]graph.Resource{x("2"), d("kv.x restart"), conf(t, "2"), mid("2"), health(t, "x=2")},
+			"kv.x:update svc.d:trigger kv.mid:update check.health:create", "svc.d: restart for kv.conf", "restart d"},
+		{"another source changes, and it changes again", "update mid",
+			[]graph.Resource{x("1"), d("kv.x restart"), conf(t, "2"), mid("2")},
+			[]graph.Resource{x("2"), d("kv.x restart"), health(t, "x=2"), conf(t, "3"), mid("2")},
+			"kv.x:update svc.d:trigger check.health:create kv.conf:update kv.mid:update svc.d:trigger", "svc.d: restart for kv.conf", "restart d, restart d"},
+		{"another source is due, and it changes again", "update mid",
+			[]graph.Resource{x("2"), conf(t, "2"), mid("2"), d("kv.x restart", "kv.conf restart")},
+			[]graph.Resource{x("2"), mid("2"), d("kv.x restart"), health(t, "x=2"), conf(t, "3")},
+			"kv.mid:update svc.d:trigger check.health:create kv.conf:update svc.d:trigger", "svc.d: restart for kv.conf kv.x", "restart d, restart d"},
+		{"it has changed", "",
+			[]graph.Resource{x("1"), d(), conf(t, "2"), health(t, "conf=2")},
+			[]graph.Resource{x("1"), d(), conf(t, "2"), health(t, "conf=2")},
+			"svc.d:trigger check.health:create", "svc.d: restart for kv.conf", "restart d"},
+		{"another type has its path", "",
+			[]graph.Resource{x("1"), d(), link, health(t, "conf=2")},
+			[]graph.Resource{x("1"), d(), link, health(t, "conf=2")},
+			"svc.d:trigger check.health:create", "svc.d: restart for kv.conf link.conf", "restart d"},
+		{"another type was to have its path", "create conf",
+			[]graph.Resource{x("1"), d(), link, mid("1")},
+			[]graph.Resource{x("1"), d(), mid("2")},
+			"svc.d:trigger kv.mid:update", "svc.d: restart for kv.conf link.conf", "restart d"},
+		{"another type was to have its path, and it is back", "create conf",
+			[]graph.Resource{x("1"), d(), link, mid("1")},
+			[]graph.Resource{x("1"), d(), conf(t, "3"), mid("1")},
+			"kv.conf:create svc.d:trigger", "svc.d: restart for kv.conf link.conf", "restart d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLateHost(t)
+			h.apply(x("1"), conf(t, "1"), mid("1"), d("kv.conf restart", "kv.x restart"))
+			if tc.failing != "" {
+				h.fail[tc.failing] = "before"
+			}
+			h.fails(tc.first...)
+			if ran := h.ran(); ran != "" {
+				t.Fatalf("ran %q in the apply that failed", ran)
+			}
+			if p := h.plan(tc.after...); actions(p) != tc.plan || due(p) != tc.due {
+				t.Errorf("planned %s, due %q\nwant    %s, due %q", actions(p), due(p), tc.plan, tc.due)
+			}
+			if _, err := h.tryApply(tc.after...); err != nil {
+				t.Fatal(err)
+			}
+			if ran := h.ran(); ran != tc.ran || ofItsOwn(h.read["d"]) != ofItsOwn(h.sources()) {
+				t.Errorf("ran %q, read %q", ran, h.read["d"])
+			}
+			h.settled(tc.after...)
+		})
 	}
 }
 
@@ -285,7 +388,8 @@ func TestPlanDifferencesOfTwoChanges(t *testing.T) {
 // TestLateAtRandom applies random configs of two sources and two daemons, in any
 // order, with lists that come and go, sources that get another name or path, and
 // failures. The host tells: after an apply that worked, each daemon has read, or
-// run its action after, every change of what it listed, now or until now.
+// run its action after, every change of what it listed, now or until now. A resource
+// that comes after a daemon finds that it has read what it lists now.
 func TestLateAtRandom(t *testing.T) {
 	for seed := range uint64(300) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -331,6 +435,9 @@ func TestLateAtRandom(t *testing.T) {
 				}
 				rs = append(rs, daemon(t, first, "d"+first, lists()...))
 				rs = append(rs, daemon(t, second, "d"+second, lists("svc."+first)...))
+				user := res(t, "user", "duser", fmt.Sprint(r.IntN(3)))
+				user.DependsOn = []string{"svc." + first}
+				rs = append(rs, user)
 				r.Shuffle(len(rs), func(i, j int) { rs[i], rs[j] = rs[j], rs[i] })
 				clear(h.fail)
 				if r.IntN(2) == 0 {
@@ -338,10 +445,25 @@ func TestLateAtRandom(t *testing.T) {
 				}
 
 				began := h.clock
+				var faults []string
+				for _, s := range rs {
+					if s.Address() != "svc."+first {
+						continue
+					}
+					d := "svc d" + first
+					h.on["create duser"] = func() {
+						for _, src := range s.TriggeredBy {
+							at := h.changed[ids[src]]
+							if at > h.readAt[d] && (at > began || missed[d][ids[src]] > 0) {
+								faults = append(faults, fmt.Sprintf("%s has not read %s before what needs it", d, src))
+							}
+						}
+					}
+					h.on["update duser"] = h.on["create duser"]
+				}
 				p, err := h.tryApply(rs...)
 				ran := h.ran()
 				log = append(log, fmt.Sprintf("%d: [%s]: %s, %s; due %q, fail %v: ran %q, %v", step, configText(t, rs), actions(p), fires(p), due(p), h.fail, ran, err))
-				var faults []string
 				now := map[string]map[string]bool{}
 				for _, r := range rs {
 					if r.Type != "svc" {

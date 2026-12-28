@@ -94,10 +94,6 @@ type Owed struct {
 	Action string `json:"action,omitempty"`
 	// Since is when the source first changed without the action after it.
 	Since time.Time `json:"since"`
-	// Late is set when the source changed after the turn of the resource, so that
-	// the action was to run at the end of that apply. It does so in the next one,
-	// unless the config lists the source by then.
-	Late bool `json:"late,omitempty"`
 }
 
 // State is the full state of one host.
