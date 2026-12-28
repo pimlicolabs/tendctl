@@ -27,7 +27,7 @@ type UvToolSpec struct {
 	Version string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"0.14.4\"; as with ==, \"0.14\" is also 0.14.0. Omit it to accept any version, so upgrades are not drift; tend's own reinstalls keep the installed one, and a pin made with uv tool install."`
 	Extras  []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras of the package to install, such as [\"socks\"]."`
 	With    []string `hcl:"with,optional" json:"with,omitempty" doc:"Other packages for the tool's environment, such as plugins: a name, or name==version to pin it, such as [\"mkdocs-material==9.6.0\"]. It is the whole list: uv drops what an install does not name."`
-	Python  string   `hcl:"python,optional" json:"python,omitempty" doc:"Python version of the tool's environment, as major.minor, such as \"3.12\": a system Python, or one uv installed or may download. Omit it to let uv choose when it installs; tend's own reinstalls keep a --python given to uv tool install."`
+	Python  string   `hcl:"python,optional" json:"python,omitempty" doc:"Python version of the tool's environment, as major.minor, such as \"3.12\": a system Python, or one uv installed or may download. Omit it to let uv choose when it installs; tend's own reinstalls keep a --python given to uv tool install. Set it when the tool was installed with a --python that only your own shell finds."`
 	Source  string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as \"git+https://github.com/org/tool@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by. Without it, tend does not change or reinstall a tool that was installed from a file, a URL or git by hand: the apply fails, as the index can have another package of that name. It fails too for one from another index, until uv.toml has that index, and for one with constraints or overrides."`
 }
 
@@ -133,7 +133,7 @@ const uvPythonGone = "its Python is gone: bin/python is a broken link"
 const uvGone = "uv is not installed"
 
 // uvListed is a tool as uv tool list shows it, and what uv's receipt of it
-// asks for besides (listUvToolReceipt).
+// asks for besides, also of one whose Python is gone (listUvToolReceipt).
 type uvListed struct {
 	Version     string
 	Extras      []string
@@ -146,6 +146,8 @@ type uvListed struct {
 	// PythonRequest is the receipt's Python request, what --python asked
 	// for, such as "3.12"; empty for none.
 	PythonRequest string
+	// PythonGone is set for a tool that uv does not list, as its Python is gone.
+	PythonGone bool
 }
 
 var (
@@ -316,10 +318,11 @@ func listUvTool(c *resource.Ctx, sc scope, name string) (t uvListed, ok bool, er
 	return t, ok, nil
 }
 
-// listUvToolReceipt is listUvTool with what the receipt of a listed tool
-// asks for, for an install of s over it that keeps that. What such an install
-// would drop is an error (keepsUvOrigin), also for a tool that uv does not list
-// because its Python is gone.
+// listUvToolReceipt is listUvTool with what the receipt of the tool asks for, for
+// an install of s over it that keeps that. What such an install would drop is an
+// error (keepsUvOrigin). A tool whose Python is gone, which uv does not list, has
+// the version that its environment holds and the Python that it was made for, if
+// tend can read them, and is else as s says.
 func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok bool, err error) {
 	t, ok, err = listUvTool(c, sc, s.Name)
 	if err != nil {
@@ -331,6 +334,12 @@ func listUvToolReceipt(c *resource.Ctx, sc scope, s *UvToolSpec) (t uvListed, ok
 	}
 	if err := keepsUvOrigin(c, sc, s, asked); err != nil {
 		return uvListed{}, false, err
+	}
+	if env := uvToolEnv(sc, s.Name); !ok && uvEnvBroken(env) {
+		version := cmp.Or(installedDists(env)[s.Name], s.Version)
+		cfg, _ := parsePyvenvCfg(filepath.Join(env, "pyvenv.cfg"))
+		python := cmp.Or(cfg.Version, s.Python)
+		t, ok = uvListed{Version: version, Extras: s.Extras, With: s.With, Python: python, PythonGone: true}, true
 	}
 	if ok {
 		t.Specifier, t.PythonRequest = asked.Specifier, asked.Python
@@ -834,11 +843,11 @@ func uvScopeNote(sc scope) string {
 	return " (user " + sc.User + ")"
 }
 
-// uvSpecInstall is the install that converges s from what uv lists as t,
-// or did not list: each attribute as s says where current, what Read
+// uvSpecInstall is the install that converges s from the tool t, which is
+// there if listed says so: each attribute as s says where current, what Read
 // observed, differs from s, else as t has it, so an attribute the
 // lifecycle ignores stays as it is. What s does not set stays as uv's
-// receipt asks: an unpinned spec holds the listed version (keep) under the
+// receipt asks: an unpinned spec holds t's version (keep) under the
 // receipt's specifier, a person's pin included, and a spec without python
 // passes the receipt's Python request, which an install without --python
 // drops.
@@ -958,6 +967,19 @@ func uvToolConverged(o uvToolObserved, s *UvToolSpec) bool {
 }
 
 func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved, _ struct{}) error {
+	return uvReinstall(c, s, current, false)
+}
+
+// Trigger reinstalls the tool as it is: a wheel rebuilt under one version,
+// a git source at a moving ref, native code after a library changed. Its
+// commands are linked again.
+func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
+	return uvReinstall(c, s, uvToolObserved{Version: s.Version, Extras: s.Extras, With: s.With, Python: s.Python}, true)
+}
+
+// uvReinstall installs s over the tool that is there, which Read observed as
+// current (uvSpecInstall): with triggered, also when that changes nothing.
+func uvReinstall(c *resource.Ctx, s *UvToolSpec, current uvToolObserved, triggered bool) error {
 	sc, err := needScope(c, s.User)
 	if err != nil {
 		return err
@@ -970,7 +992,17 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 		return err
 	}
 	in, keep := uvSpecInstall(s, current, t, listed)
-	if err := uvToolInstall(c, sc, in, keep); err != nil {
+	in.Reinstall = in.Reinstall || triggered
+	install := func() error { return uvToolInstall(c, sc, in, keep) }
+	if t.PythonGone {
+		err = uvOrPutBack(c, sc, s.Name, install)
+	} else {
+		err = install()
+	}
+	if err != nil {
+		if s.Python == "" && t.PythonRequest != "" {
+			err = fmt.Errorf("%w\na reinstall keeps the --python given to uv tool install, %s: set python to install it on another", err, t.PythonRequest)
+		}
 		return err
 	}
 	if err := uvInstalled(c, sc, s); err != nil {
@@ -979,30 +1011,46 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	return uvPythonDropKept(c, sc)
 }
 
-// Trigger reinstalls the tool as it is: a wheel rebuilt under one version,
-// a git source at a moving ref, native code after a library changed. Its
-// commands are linked again.
-func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
-	sc, err := needScope(c, s.User)
-	if err != nil {
+// uvCopyScript copies a tool's environment $1, and what the directory of commands $2
+// has under the names in its bin, to $3, after removing what an earlier run left there.
+// uvPutBackScript puts the environment back, and of the commands those that are gone.
+const (
+	uvCopyScript = `rm -rf -- "$3" && mkdir -- "$3" "$3/bin" && cp -pPR -- "$1" "$3/env" || exit
+for c in "$1"/bin/*; do
+	c=$2/${c##*/}
+	if [ -L "$c" ] || [ -f "$c" ]; then cp -pPR -- "$c" "$3/bin/" || exit; fi
+done`
+	uvPutBackScript = `rm -rf -- "$1" && mv -- "$3/env" "$1" || exit
+for c in "$3"/bin/*; do
+	to=$2/${c##*/}
+	[ -L "$to" ] || [ -e "$to" ] && continue
+	if [ -L "$c" ] || [ -f "$c" ]; then cp -pPR -- "$c" "$to" || exit; fi
+done
+rm -rf -- "$3"`
+)
+
+// uvOrPutBack runs install over sc's tool name, whose Python is gone, and puts the
+// tool back when that fails. By the time a build can fail, uv has removed what is at
+// the tool's commands, also when a person put it there, and the environment with its
+// receipt: the next apply would find no tool, and install the newest version.
+func uvOrPutBack(c *resource.Ctx, sc scope, name string, install func() error) error {
+	_, tools, bin := uvDirs(sc.User, sc.Owner.Home)
+	env, copied := uvToolEnv(sc, name), filepath.Join(filepath.Dir(tools), ".tend-replaced-"+name)
+	run := func(script string) error {
+		_, err := c.Run(sc.command("sh", []string{"-c", script, "sh", env, bin, copied}))
 		return err
 	}
-	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
+	const drop = `rm -rf -- "$3"`
+	if err := run(uvCopyScript); err != nil {
+		return errors.Join(err, run(drop))
+	}
+	if err := install(); err != nil {
+		if perr := run(uvPutBackScript); perr != nil {
+			err = fmt.Errorf("%w\nputting %s back from %s failed: %v", err, name, copied, perr)
+		}
 		return err
 	}
-	t, listed, err := listUvToolReceipt(c, sc, s)
-	if err != nil {
-		return err
-	}
-	in, keep := uvSpecInstall(s, uvToolObserved{Version: s.Version, Extras: s.Extras, With: s.With, Python: s.Python}, t, listed)
-	in.Reinstall = true
-	if err := uvToolInstall(c, sc, in, keep); err != nil {
-		return err
-	}
-	if err := uvInstalled(c, sc, s); err != nil {
-		return err
-	}
-	return uvPythonDropKept(c, sc)
+	return run(drop)
 }
 
 // uvToolUninstall runs uv tool uninstall name in sc: its environment and
