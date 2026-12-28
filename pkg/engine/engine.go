@@ -294,19 +294,25 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 	// The items took over what `tend import` named.
 	st.Imports = nil
 	pl.turn = len(pl.items)
-	if last := pl.steps[pl.turn]; len(last) > 0 {
+	removeLast := func(recs []*state.Record) error {
+		for _, rec := range recs {
+			if err := remove(rec); err != nil {
+				return err
+			}
+		}
+		dropLeft()
+		return nil
+	}
+	if len(slices.Concat(pl.steps[pl.turn:]...)) > 0 {
 		// Every change is in the journal: the whole state is written here, and
 		// the journal emptied.
 		settleLeft(st)
 		if err := e.Store.Save(st); err != nil {
 			return pl.plan, err
 		}
-		for _, rec := range last {
-			if err := remove(rec); err != nil {
-				return pl.plan, err
-			}
-		}
-		dropLeft()
+	}
+	if err := removeLast(pl.steps[pl.turn]); err != nil {
+		return pl.plan, err
 	}
 	late, err := lateOrder(g, pl.items, func(it *item) bool { return st.Due[it.key()] != nil })
 	if err != nil {
@@ -331,6 +337,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 			return pl.plan, failed(addr, err)
 		}
 		e.emit(Event{Kind: "done", Address: addr, Action: Trigger})
+	}
+	if err := removeLast(pl.steps[pl.turn+1]); err != nil {
+		return pl.plan, err
 	}
 	// Nothing is left to do for what they listed until now (item.sources).
 	for _, it := range pl.items {

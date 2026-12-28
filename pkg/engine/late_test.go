@@ -352,6 +352,26 @@ func TestLateTriggerHoldsNothingBack(t *testing.T) {
 	}
 }
 
+// lastChecked is kvChecked as a type that leaves the config after everything else.
+type lastChecked struct{ kvChecked }
+
+func (lastChecked) DeleteLast() {}
+
+// What such an action may have to let go of is removed after it, and the check of
+// that removal knows.
+func TestLateTriggerBeforeWhatIsRemovedLast(t *testing.T) {
+	h := newLateHost(t)
+	var checked []string
+	h.engine.Registry["kv"] = resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, lastChecked{kvChecked{h.kv(), &checked}})
+	source := func(v string) graph.Resource { return resOfType(t, "link", "conf", "conf", v) }
+	h.apply(res(t, "tap", "tap", "1"), source("1"), daemon(t, "d", "d", "link.conf restart"))
+	after := []graph.Resource{daemon(t, "d", "d"), source("2")}
+	if p := h.plan(after...); actions(p) != "link.conf:update svc.d:trigger kv.tap:delete" || strings.Join(checked, ", ") != "tap+" {
+		t.Errorf("planned %s, checked %q", actions(p), checked)
+	}
+	h.runs("restart d", after...)
+}
+
 // Ctrl-C before the last actions leaves them due.
 func TestLateTriggerStopped(t *testing.T) {
 	h := newLateHost(t)

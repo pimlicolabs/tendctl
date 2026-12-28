@@ -385,6 +385,10 @@ func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
 		renamed := []graph.Resource{res(t, "repo", "r1", "1"), held("img", "i2", "kv.repo"), res(t, "conf", "c1", "1"),
 			daemon(t, "d", "d", typ+".img restart", "kv.conf restart")}
 		gone := []graph.Resource{res(t, "repo", "r1", "1"), res(t, "conf", "c1", "1"), daemon(t, "d", "d", "kv.conf restart")}
+		// The daemon has had its turn when they change.
+		unlisted := func(repo, image, conf string) []graph.Resource {
+			return append([]graph.Resource{daemon(t, "d", "d")}, sources(repo, image, conf)[:3]...)
+		}
 		for _, tc := range []struct {
 			name          string
 			failed, after []graph.Resource // the first in the action of the daemon
@@ -395,6 +399,12 @@ func TestReplacedGoesAfterWhatHoldsIt(t *testing.T) {
 				"kv.repo:replace TYPE.image:replace svc.d:trigger TYPE.image:delete kv.repo:delete"},
 			{"with one that nothing holds", nil, sources("r1", "i2", "c2"),
 				"TYPE.image:replace kv.conf:replace kv.conf:delete svc.d:trigger TYPE.image:delete"},
+			{"no longer listed", nil, unlisted("r1", "i2", "c1"), "TYPE.image:replace svc.d:trigger TYPE.image:delete"},
+			{"no longer listed, with what it is made from", nil, unlisted("r2", "i2", "c1"),
+				"kv.repo:replace TYPE.image:replace svc.d:trigger TYPE.image:delete kv.repo:delete"},
+			{"no longer listed, with one that nothing holds", nil, unlisted("r1", "i2", "c2"),
+				"TYPE.image:replace kv.conf:replace kv.conf:delete svc.d:trigger TYPE.image:delete"},
+			{"no longer listed, and left by a failed apply", unlisted("r1", "i2", "c1"), unlisted("r1", "i2", "c1"), "svc.d:trigger TYPE.image:delete"},
 			{"left by a failed apply", sources("r1", "i2", "c1"), sources("r1", "i2", "c1"), "svc.d:trigger TYPE.image:delete"},
 			{"left by a failed apply, and renamed", sources("r1", "i2", "c1"), renamed, "TYPE.img:move svc.d:trigger TYPE.image:delete"},
 			{"left by a failed apply, and gone from the config", sources("r1", "i2", "c1"), gone, "TYPE.image:delete svc.d:trigger TYPE.image:delete"},

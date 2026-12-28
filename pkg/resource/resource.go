@@ -420,8 +420,9 @@ type DeleteLast interface{ DeleteLast() }
 // record is otherwise removed before a resource whose triggered_by lists it is
 // applied, so that the trigger's action does not find the old beside the new.
 // One of this type, or of a DeleteLast type, is removed after the resources in
-// the config are applied, and what it depends on after it: that action can be
-// the restart that lets go of it, and a later resource the other one.
+// the config are applied and all actions have run, and what it depends on after
+// it: that action can be the restart that lets go of it, and a later resource the
+// other one.
 type DeleteUnused interface{ DeleteUnused() }
 
 // NeedsSystemd marks a type none of whose resources can be applied where

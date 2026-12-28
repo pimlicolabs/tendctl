@@ -92,7 +92,7 @@ type Change struct {
 	// is not on the host yet: one that tend starts itself needs no action, and
 	// whether something else has started it by then, as a package does its
 	// service, shows only in the apply. What fires it after the turn of the
-	// resource is in a second change of the resource, a trigger after all others.
+	// resource is in a second change of the resource, a trigger once all are done.
 	TriggeredBy []string `json:"triggered_by,omitempty"`
 	// Due holds those of TriggeredBy that changed in an earlier apply, after
 	// which the action has not run, and when they did.
@@ -315,7 +315,8 @@ type planned struct {
 	plan  *Plan
 	items []*item // desired resources in dependency order
 	// steps holds the records to remove, in order (deleteOrder): those of
-	// steps[i] right before items[i], those of the last step after them all.
+	// steps[i] right before items[i], those of the step after the last item once
+	// all are done, and those of one more after the trigger actions that run then.
 	steps [][]*state.Record
 	// clears maps a deleteFirst record to its item.
 	clears  map[*state.Record]*item
@@ -1076,20 +1077,26 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for i, it := range items {
 		it.at = i
 	}
+	// held has the records of the last step that an action may have to let go of
+	// first (resource.DeleteUnused, resource.DeleteLast), and those that go after one.
+	held := map[*state.Record]bool{}
+	for _, rec := range steps[last] {
+		t := e.Registry[rec.Type]
+		held[rec] = t != nil && (t.DeletesUnused() || t.DeletesLast()) ||
+			slices.ContainsFunc(before()[rec], func(other *state.Record) bool { return held[other] })
+	}
 	// madeAt returns changing.made for the removal of rec at a step. One that makes
 	// way for a resource of another type is not replaced, though its address can
-	// have another resource now. One that goes at the end because an action had to
-	// let go of it first fires none again.
+	// have another resource now. One that is held fires no action again.
 	madeAt := func(rec *state.Record, step int) int {
-		t, it := e.Registry[rec.Type], byAddr[rec.Address]
-		switch cleared := clears[rec]; {
-		case cleared != nil && cleared.prior == rec:
-		case t != nil && (t.DeletesUnused() || t.DeletesLast()):
+		it, cleared := byAddr[rec.Address], clears[rec]
+		switch {
+		case held[rec]:
 			return 0
-		case it != nil:
-			return min(it.at, step)
+		case it == nil || cleared != nil && cleared.prior == rec:
+			return step
 		}
-		return step
+		return min(it.at, step)
 	}
 	remove := func(step int) {
 		for _, rec := range steps[step] {
@@ -1123,6 +1130,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			ran.add(changing{it.res.Address(), last, last})
 		}
 	}
+	steps = append(steps, nil)
+	if len(ran) > 0 {
+		steps[last+1] = slices.DeleteFunc(slices.Clone(steps[last]), func(rec *state.Record) bool { return !held[rec] })
+		steps[last] = slices.DeleteFunc(steps[last], func(rec *state.Record) bool { return held[rec] })
+	}
 
 	for i, it := range items {
 		announce(steps[i])
@@ -1144,6 +1156,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			p.Changes = append(p.Changes, *it.late)
 		}
 	}
+	announce(steps[last+1])
 	for _, to := range dueToNone {
 		addr := st.Due[to].Address
 		if !slices.ContainsFunc(p.Changes, func(c Change) bool { return c.Address == addr }) {
@@ -1511,7 +1524,7 @@ func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
 	// before it.
 	for step, recs := range pl.steps {
 		for _, rec := range recs {
-			if i, replaced := place[rec.Address]; replaced && step > i || step > 0 && step == len(pl.items) {
+			if i, replaced := place[rec.Address]; replaced && step > i || step > 0 && step >= len(pl.items) {
 				c.RemovedLast[rec.Type+" "+rec.ID] = true
 			}
 		}

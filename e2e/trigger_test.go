@@ -194,6 +194,50 @@ systemd_service "s" {
 	})
 }
 
+// TestTriggerLetsGoAtTheEnd: a service runs as a user that the config replaces, in
+// the edit that stops listing the user and puts the service first. It restarts as
+// the new one at the end of the apply, and the old one goes after that.
+func TestTriggerLetsGoAtTheEnd(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		service := func(more string) string {
+			return `
+systemd_service "s" {
+  name      = "tend-held-late"
+  unit_file = <<-EOT
+    [Service]
+    ExecStart=/usr/bin/sleep infinity
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+` + more + `
+}`
+		}
+		sources := func(name string) string {
+			return `
+user "app" {
+  name = "tend-` + name + `"
+}
+directory "drop_ins" {
+  path = "/etc/systemd/system/tend-held-late.service.d"
+}
+file "drop_in" {
+  path    = "${directory.drop_ins.path}/user.conf"
+  content = "[Service]\nUser=${user.app.name}\n"
+}`
+		}
+		const listed = "  restarted_by = [user.app, file.drop_in]"
+		h.apply(h.graph(sources("old") + service(listed)))
+		runsAs := func() string { return h.sh("ps -o user= -p $(systemctl show -p MainPID --value tend-held-late)") }
+		want(t, "the service runs as", runsAs(), "tend-old\n")
+		want(t, "the plan", summary(h.apply(h.graph(service("")+sources("new")))), "user.app:replace file.drop_in:update systemd_service.s:trigger")
+		want(t, "the service runs as", runsAs(), "tend-new\n")
+		want(t, "what is left of the old", h.sh("getent passwd tend-old || true"), "")
+		// The service goes before its user after the test only when the config orders them.
+		h.apply(h.graph(sources("new") + service(listed)))
+	})
+}
+
 // TestTriggerLetsGoOfDirectories: a service writes in directories that the
 // config moves, makes one again that is gone, and has a filesystem mounted in
 // the first. The old ones can only go once it has restarted with the new ones.
