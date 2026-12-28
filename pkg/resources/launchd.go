@@ -748,6 +748,17 @@ func (launchdImpl) OwnedFiles(c *resource.Ctx, s *LaunchdServiceSpec) ([]string,
 	return []string{filepath.Join(a.Home, launchAgents, s.Name+".plist")}, nil
 }
 
+// FilesUnchanged: that the job was unloaded or disabled says nothing about its plist.
+func (launchdImpl) FilesUnchanged(c *resource.Ctx, s *LaunchdServiceSpec, was launchdObserved) (bool, error) {
+	j, ok, err := s.open(c)
+	if err != nil || !ok {
+		return false, err
+	}
+	defer j.dir.Close()
+	f, err := j.read()
+	return err == nil && f.there && f.link == "" && sha256Hex(f.content) == was.PlistSHA256, err
+}
+
 func (launchdImpl) Read(c *resource.Ctx, s *LaunchdServiceSpec) (launchdObserved, bool, error) {
 	var o launchdObserved
 	j, ok, err := s.open(c)

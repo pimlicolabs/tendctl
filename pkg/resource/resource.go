@@ -460,6 +460,18 @@ type FileHider[S any] interface {
 	HidesFile(c *Ctx, s *S) (bool, error)
 }
 
+// FileChecker is implemented by FileOwner types that observe more than their files,
+// such as whether the service runs that a file describes.
+//
+// FilesUnchanged reports whether the files are still those that the last apply left,
+// when it observed was. A link that someone put in the place of one is another file,
+// whatever it leads to. Of a type without this, all that it observes has to be as it
+// was. A resource of another type that takes over an unchanged file has it as tend's
+// own, so its removal deletes the file unasked. An error counts as a change.
+type FileChecker[S, O any] interface {
+	FilesUnchanged(c *Ctx, s *S, was O) (bool, error)
+}
+
 // FileEditor is implemented by types that edit part of the file at a path in
 // their spec, following a symlink there, and whose ID starts with that path.
 // Several resources can edit one file, a FileOwner's too, as long as they
@@ -666,6 +678,7 @@ type Type struct {
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	ownedFiles          func(c *Ctx, spec any) ([]string, error)
 	hidesFile           func(c *Ctx, spec any) (bool, error)
+	filesUnchanged      func(c *Ctx, spec any, was map[string]any) (bool, error)
 	editedFile          func(spec any) string
 	madeAt              func(data json.RawMessage) string
 	secretPaths         func(c *Ctx, spec any) []string
@@ -853,6 +866,15 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if fh, ok := impl.(FileHider[S]); ok {
 		t.hidesFile = func(c *Ctx, spec any) (bool, error) { return fh.HidesFile(c, spec.(*S)) }
 	}
+	if fc, ok := impl.(FileChecker[S, O]); ok {
+		t.filesUnchanged = func(c *Ctx, spec any, was map[string]any) (bool, error) {
+			o, err := fromMap[O](was)
+			if err != nil {
+				return false, err
+			}
+			return fc.FilesUnchanged(c, spec.(*S), o)
+		}
+	}
 	if fe, ok := impl.(FileEditor[S]); ok {
 		t.editedFile = func(spec any) string { return fe.EditedFile(spec.(*S)) }
 	}
@@ -903,12 +925,8 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if cc, ok := impl.(Concealer[S, O]); ok {
 		t.conceal = func(c *Ctx, from, to any, m map[string]any) (map[string]any, error) {
-			raw, err := json.Marshal(m)
+			o, err := fromMap[O](m)
 			if err != nil {
-				return nil, err
-			}
-			var o O
-			if err := json.Unmarshal(raw, &o); err != nil {
 				return nil, err
 			}
 			return toMap(cc.Conceal(c, from.(*S), to.(*S), o))
@@ -1153,6 +1171,16 @@ func (t *Type) HidesFile(c *Ctx, spec any) (bool, error) {
 	return t.hidesFile(c, spec)
 }
 
+// ChecksFiles reports whether the type is a FileChecker.
+func (t *Type) ChecksFiles() bool { return t.filesUnchanged != nil }
+
+// FilesUnchanged reports whether the files that a FileChecker type wrote for spec are
+// still as the last apply left them, which observed was.
+func (t *Type) FilesUnchanged(c *Ctx, spec any, was map[string]any) (bool, error) {
+	defer t.hiding(c, spec)()
+	return t.filesUnchanged(c, spec, was)
+}
+
 // EditedFile returns the path of the file a FileEditor type's spec edits, and
 // "" for other types.
 func (t *Type) EditedFile(spec any) string {
@@ -1245,6 +1273,16 @@ func toMap(v any) (map[string]any, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// fromMap is the observation of which toMap made m.
+func fromMap[O any](m map[string]any) (O, error) {
+	var o O
+	raw, err := json.Marshal(m)
+	if err == nil {
+		err = json.Unmarshal(raw, &o)
+	}
+	return o, err
 }
 
 // Registry holds the resource types tend knows, by name.

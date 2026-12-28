@@ -183,6 +183,46 @@ esac
 	}
 }
 
+// TestFilesUnchanged: the file of a service is the one that tend wrote as long as it has
+// the text of the last apply. What someone put in its place is not, also when it is a
+// link to that text.
+func TestFilesUnchanged(t *testing.T) {
+	units, jobs := unitDir, launchDaemons
+	t.Cleanup(func() { unitDir, launchDaemons = units, jobs })
+	unitDir, launchDaemons = t.TempDir(), t.TempDir()
+	c := &resource.Ctx{Context: context.Background()}
+	for _, k := range []struct {
+		typ        *resource.Type
+		spec       any
+		path, attr string
+	}{
+		{SystemdService, &SystemdServiceSpec{Name: "x.service", UnitFile: "text"}, filepath.Join(unitDir, "x.service"), "unit_sha256"},
+		{LaunchdService, &LaunchdServiceSpec{Name: "x", Plist: "text"}, filepath.Join(launchDaemons, "x.plist"), "plist_sha256"},
+	} {
+		was := map[string]any{k.attr: sha256Hex([]byte("text")), "enabled": true, "running": true}
+		beside := k.path + ".theirs"
+		for _, by := range []struct {
+			name      string
+			hand      func() error
+			unchanged bool
+		}{
+			{"nobody", func() error { return nil }, true},
+			{"another text", func() error { return os.WriteFile(k.path, []byte("theirs"), 0o644) }, false},
+			{"a link to the same text", func() error { return errors.Join(os.Rename(k.path, beside), os.Symlink(beside, k.path)) }, false},
+			{"deleted", func() error { return os.Remove(k.path) }, false},
+		} {
+			if err := errors.Join(os.RemoveAll(k.path), os.WriteFile(k.path, []byte("text"), 0o644), by.hand()); err != nil {
+				t.Fatal(err)
+			}
+			// An error, as for a link, counts as a change.
+			got, err := k.typ.FilesUnchanged(c, k.spec, was)
+			if got = got && err == nil; got != by.unchanged {
+				t.Errorf("%s, %s: unchanged %v, %v", k.typ.Name, by.name, got, err)
+			}
+		}
+	}
+}
+
 // TestConvergeUnitStarted: a unit that tend starts or restarts has read what its
 // triggers hold. One that something else has started may not have.
 func TestConvergeUnitStarted(t *testing.T) {

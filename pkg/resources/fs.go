@@ -1272,6 +1272,18 @@ func openRegular(path string) (f *os.File, fi os.FileInfo, err error) {
 	return f, fi, nil
 }
 
+// fileHas reports whether the regular file at path, not one that a link there leads
+// to, has content with this SHA-256, as sha256Hex gives it.
+func fileHas(path, sum string) (bool, error) {
+	f, _, err := openRegular(path)
+	if err != nil || f == nil {
+		return false, err
+	}
+	defer f.Close()
+	got, err := sha256Of(f)
+	return err == nil && got == sum, err
+}
+
 // fileKind names a file type that is neither a regular file, a directory
 // nor a symlink.
 func fileKind(m os.FileMode) string {

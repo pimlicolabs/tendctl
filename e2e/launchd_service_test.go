@@ -272,6 +272,54 @@ func TestLaunchdServicePlistDropped(t *testing.T) {
 	})
 }
 
+// TestLaunchdServicePlistToAFile: a plist that goes from the job to a file resource
+// stays tend's own, also when someone unloaded or disabled the job, which changes
+// nothing about the file: removing it needs no decision. One that someone changed is
+// adopted.
+func TestLaunchdServicePlistToAFile(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		const label, target, path = "dev.tend.e2e.launchd.outlined", "system/dev.tend.e2e.launchd.outlined", daemons + "dev.tend.e2e.launchd.outlined.plist"
+		const clean = "launchctl bootout --wait " + target + " 2>/dev/null; launchctl enable " + target + "; rm -f " + path
+		h.fixture("true", clean)
+		plist := jobPlist(label, "86036", keepAlive)
+		file := "file \"plist\" {\n  path = \"" + path + "\"\n  content = <<EOT\n" + plist + "EOT\n}\n"
+		for _, by := range []string{"true", "launchctl bootout --wait " + target, "launchctl disable " + target} {
+			for after, left := range map[string]string{
+				file + job(label, "", ""): "file.plist:delete launchd_service.j:delete",
+				file:                      "file.plist:delete",
+			} {
+				h.apply(h.graph(job(label, plist, "")))
+				h.sh(by)
+				if got := summary(h.apply(h.graph(after))); !strings.Contains(got, "file.plist:create") || strings.Contains(got, "adopt") {
+					t.Errorf("%s: got %s", by, got)
+				}
+				p := h.plan(h.graph(""))
+				if got := attrSorted(summary(p)); got != left || len(p.Problems) > 0 {
+					t.Errorf("%s: removed: got %s, problems %+v", by, got, p.Problems)
+					h.apply(h.graph(removed("file.plist", "delete")))
+				} else {
+					h.apply(h.graph(""))
+				}
+				if h.exists(path) {
+					t.Errorf("%s: plist left behind", by)
+				}
+				h.sh(clean)
+			}
+		}
+
+		h.apply(h.graph(job(label, plist, "")))
+		h.sh("launchctl bootout --wait " + target + "; sed -i s/86036/86037/ " + path)
+		if got := summary(h.apply(h.graph(file + job(label, "", "")))); !strings.Contains(got, "file.plist:create(adopt)") {
+			t.Fatalf("changed by hand: got %s", got)
+		}
+		h.undecided(h.graph(""), "file.plist")
+		h.apply(h.graph(removed("file.plist", "delete")))
+		if h.exists(path) {
+			t.Fatal("changed by hand: plist left behind")
+		}
+	})
+}
+
 // TestLaunchdServiceTakenBack: a plist that launchd does not load, or whose
 // program it cannot start, leaves what was there.
 func TestLaunchdServiceTakenBack(t *testing.T) {
