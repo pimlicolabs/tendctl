@@ -15,24 +15,33 @@ import (
 // starts.
 type socketStart struct {
 	// former are the services that the socket started with the file that systemd read
-	// before. They have its address open.
-	former []string
+	// before, and listened where it did so. They have that open.
+	former, listened []string
 	// stopped are the units that ran and may have stopped for the socket, first
 	// those that start a service.
 	stopped []string
-	// left are the ones of stopped that only a former service brings.
+	// left are the ones of stopped that only a former service brings. They may stay
+	// down when the socket runs without them.
 	left []string
 }
 
 // newSocketStart comes before anything that makes systemd read the unit's file again:
 // after that, systemd no longer tells which services the socket had.
 func newSocketStart(c *resource.Ctx, s *SystemdServiceSpec) (*socketStart, error) {
-	former, err := socketServices(c, s)
-	return &socketStart{former: former}, err
+	if !isSocket(s.Name) {
+		return &socketStart{}, nil
+	}
+	props, err := s.properties(c, s.Name, "Accept,Triggers,Listen")
+	return &socketStart{former: startedServices(props), listened: listenPorts(props)}, err
 }
 
 // run starts or restarts the unit. What stopped for it starts with again.
-func (st *socketStart) run(c *resource.Ctx, s *SystemdServiceSpec, verb string) error {
+func (st *socketStart) run(c *resource.Ctx, s *SystemdServiceSpec, verb string) (err error) {
+	defer func() {
+		if err != nil {
+			st.left = nil // no other service took over, so all that stopped is to run again
+		}
+	}()
 	if !isSocket(s.Name) {
 		_, err := s.systemctl(c, verb, s.Name)
 		return err
@@ -61,7 +70,7 @@ func (st *socketStart) run(c *resource.Ctx, s *SystemdServiceSpec, verb string) 
 	if err := startTogether(c, s, append([]string{s.Name}, st.stopped...)); err != nil {
 		return err
 	}
-	_, err := s.systemctl(c, "start", s.Name)
+	_, err = s.systemctl(c, "start", s.Name)
 	return err
 }
 
@@ -107,8 +116,8 @@ func (st *socketStart) halt(c *resource.Ctx, s *SystemdServiceSpec) error {
 	}
 	st.left = nil // a former service that does not start is an error now
 	units := slices.Clone(st.stopped)
-	services, err := socketServices(c, s)
-	for _, unit := range services {
+	props, err := s.properties(c, s.Name, "Accept,Triggers")
+	for _, unit := range startedServices(props) {
 		if !slices.Contains(units, unit) {
 			units = append(units, unit)
 		}
@@ -160,15 +169,26 @@ func startTogether(c *resource.Ctx, s *SystemdServiceSpec, units []string) error
 }
 
 // look returns what has to stop for the socket to start: its services, the former
-// ones, and the sockets and paths that would start them again at once. What runs of
-// these, and of the units that stop with them, it adds to stopped.
+// ones where it is to listen on a port they have, and the sockets and paths that
+// would start them again at once. What runs of these, and of the units that stop with
+// them, it adds to stopped.
 func (st *socketStart) look(c *resource.Ctx, s *SystemdServiceSpec) (stop []string, err error) {
-	w := socketWalk{services: slices.Clone(st.former)}
+	var former []string
+	if len(st.former) > 0 {
+		props, err := s.properties(c, s.Name, "Listen")
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(listenPorts(props), func(port string) bool { return slices.Contains(st.listened, port) }) {
+			former = st.former
+		}
+	}
+	w := socketWalk{services: slices.Clone(former)}
 	if err := w.visit(c, s, s.Name); err != nil {
 		return nil, err
 	}
 	own := slices.Clone(w.ran)
-	if err := w.visit(c, s, st.former...); err != nil {
+	if err := w.visit(c, s, former...); err != nil {
 		return nil, err
 	}
 	for _, unit := range w.ran {
@@ -243,15 +263,6 @@ func startersFirst(list []string, unit string) []string {
 	return append(list, unit)
 }
 
-// socketServices returns the services that the unit starts, if it is a socket.
-func socketServices(c *resource.Ctx, s *SystemdServiceSpec) ([]string, error) {
-	if !isSocket(s.Name) {
-		return nil, nil
-	}
-	props, err := s.properties(c, s.Name, "Accept,Triggers")
-	return startedServices(props), err
-}
-
 // startedServices returns the services that a socket with these properties starts.
 // With Accept, an instance serves one connection, such as the one tend came
 // through: it does not have the socket, and does not keep it from starting.
@@ -259,4 +270,17 @@ func startedServices(props map[string]string) []string {
 	return slices.DeleteFunc(showList(props["Triggers"]), func(unit string) bool {
 		return props["Accept"] == "yes" && strings.Contains(unit, "@")
 	})
+}
+
+// listenPorts returns where a socket with these properties listens, each with its
+// type: the port of an address, since a socket on that port of all addresses keeps
+// out one on a single address, and a path or a name as it is.
+func listenPorts(props map[string]string) []string {
+	ports := strings.Split(props["Listen"], "\n")
+	for i, addr := range ports {
+		if colon := strings.LastIndex(addr, ":"); colon >= 0 && !strings.ContainsAny(addr[:1], "/@") {
+			ports[i] = addr[colon:]
+		}
+	}
+	return ports
 }

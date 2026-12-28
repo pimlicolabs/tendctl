@@ -119,8 +119,9 @@ func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	return s.properties(c, s.Name, "LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload")
 }
 
-// properties reads properties of any unit. With SELinux, systemd denies access
-// to a loaded unit whose file was deleted, until it reads the unit files again.
+// properties reads properties of any unit. One that systemctl prints several times,
+// such as Listen, has a line for each. With SELinux, systemd denies access to a
+// loaded unit whose file was deleted, until it reads the unit files again.
 func (s *SystemdServiceSpec) properties(c *resource.Ctx, unit, names string) (map[string]string, error) {
 	args := []string{"show", unit, "-p", names}
 	out, err := s.systemctl(c, args...)
@@ -136,6 +137,9 @@ func (s *SystemdServiceSpec) properties(c *resource.Ctx, unit, names string) (ma
 	props := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
+			if before, more := props[k]; more {
+				v = before + "\n" + v
+			}
 			props[k] = v
 		}
 	}

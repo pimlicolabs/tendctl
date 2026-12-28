@@ -1894,7 +1894,8 @@ systemd_service "socket" {
 
 // A socket gets another service without a new unit_file: from a file resource, while
 // it runs and while it is down, and from a package's file that tend's hid. The one it
-// had stops for it too, since that has the address open.
+// had stops for it too, since that has the address open. With another address it runs
+// on, also when the socket does not start there.
 func TestSystemdServiceSocketGetsAnotherService(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const pkg = "/usr/lib/systemd/system/tend-next-pkg.socket"
@@ -1904,11 +1905,12 @@ printf '[Socket]\nListenStream=127.0.0.1:18126\nService=tend-next-a.service\n[In
 systemctl daemon-reload`,
 			`systemctl daemon-reload; systemctl disable --now tend-next-pkg.socket; systemctl stop tend-next.socket tend-next-a.service tend-next-b.service
 cd /etc/systemd/system; rm -f tend-next-a.service tend-next-b.service sockets.target.wants/tend-next.socket `+pkg+`; systemctl daemon-reload`)
-		cfg := func(service string) *graph.Graph {
+		const addr = "127.0.0.1:18125"
+		cfg := func(listen, service string) *graph.Graph {
 			return h.graph(`
 file "unit" {
   path    = "/etc/systemd/system/tend-next.socket"
-  content = "[Socket]\nListenStream=127.0.0.1:18125\nService=tend-next-` + service + `.service\n[Install]\nWantedBy=sockets.target\n"
+  content = "[Socket]\nListenStream=` + listen + `\nService=tend-next-` + service + `.service\n[Install]\nWantedBy=sockets.target\n"
 }
 
 systemd_service "socket" {
@@ -1933,19 +1935,35 @@ systemd_service "socket" {
 			}
 		}
 
-		h.apply(cfg("a"))
+		h.apply(cfg(addr, "a"))
 		pid := only("a")
-		if got := summary(h.apply(cfg("b"))); got != "file.unit:update systemd_service.socket:trigger" {
+		if got := summary(h.apply(cfg(addr, "b"))); got != "file.unit:update systemd_service.socket:trigger" {
 			t.Fatalf("plan: %s", got)
 		}
 		check("a trigger", "tend-next.socket", "b", "a", pid)
 
 		pid = only("b")
 		h.sh("systemctl stop tend-next.socket")
-		if got := summary(h.apply(cfg("a"))); got != "file.unit:update systemd_service.socket:update" {
+		if got := summary(h.apply(cfg(addr, "a"))); got != "file.unit:update systemd_service.socket:update" {
 			t.Fatalf("plan: %s", got)
 		}
 		check("a start", "tend-next.socket", "a", "b", pid)
+
+		// sshd has the port.
+		for _, before := range []string{"systemctl start tend-next.socket", "systemctl stop tend-next.socket"} {
+			h.apply(cfg(addr, "a"))
+			pid = only("a")
+			h.sh(before)
+			if err := mountApplyErr(h, cfg("127.0.0.1:22", "b")); err == nil {
+				t.Fatal("listens on a port in use")
+			}
+			if got := h.sh("systemctl show -p MainPID --value tend-next-a.service"); got != pid {
+				t.Fatalf("%s, and a port in use: the service it had: process %q, want %q", before, got, pid)
+			}
+			if got := listening(h, addr); got != addr {
+				t.Fatalf("%s, and a port in use: the service it had no longer listens", before)
+			}
+		}
 
 		hiding := func(unitFile string) *graph.Graph {
 			return h.graph(`
