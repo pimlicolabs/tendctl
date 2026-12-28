@@ -1,10 +1,13 @@
 package resources
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // TestSealDirRefusesDefaultACL: what root's build made in a directory with
@@ -33,5 +36,50 @@ func TestSealDirRefusesDefaultACL(t *testing.T) {
 	}
 	if got, err := getXattrAt(dir, "system.posix_acl_default"); err != nil || !strings.HasPrefix(got, grant[:4]) {
 		t.Fatalf("ACL %q, %v", got, err)
+	}
+}
+
+// TestBuildInGivesBackACLs: after a build that fails, the directory has the ACLs
+// it had, not those that its user gave it meanwhile, which would let them in for
+// good.
+func TestBuildInGivesBackACLs(t *testing.T) {
+	a := account{Name: "app", UID: os.Getuid(), GID: os.Getgid()}
+	if a.UID == 0 {
+		a.UID, a.GID = unnamedIDs(t)
+	}
+	grant := func(uid int) string {
+		return acl([3]int{aclUserObj, 7, -1}, [3]int{aclUser, 7, uid}, [3]int{aclGroupObj, 5, -1}, [3]int{aclMask, 7, -1}, [3]int{aclOther, 0, -1})
+	}
+	for _, had := range []string{"", grant(1)} {
+		dir := t.TempDir()
+		must(t, os.Chmod(dir, 0o770))
+		for _, name := range aclNames {
+			if had == "" {
+				break
+			}
+			if err := setXattrAt(dir, name, had); err != nil {
+				t.Skipf("no ACLs here: %v", err)
+			}
+		}
+		failed := errors.New("ensurepip is not available")
+		err := buildIn(&resource.Ctx{}, openTestVenv(t, dir), a, func() error {
+			for _, name := range aclNames {
+				if err := setXattrAt(dir, name, grant(65534)); err != nil {
+					t.Skipf("no ACLs here: %v", err)
+				}
+			}
+			return failed
+		})
+		if !errors.Is(err, failed) || err.Error() != failed.Error() {
+			t.Fatalf("err = %v", err)
+		}
+		for _, name := range aclNames {
+			if got, err := getXattrAt(dir, name); err != nil || got != had {
+				t.Errorf("%s: %q, want %q (%v)", name, got, had, err)
+			}
+		}
+		if fi, _ := os.Stat(dir); fi.Mode() != fs.ModeDir|0o770 {
+			t.Errorf("mode %v", fi.Mode())
+		}
 	}
 }

@@ -329,15 +329,21 @@ func (venvImpl) Create(c *resource.Ctx, s *PythonVenvSpec, existing *venvObserve
 }
 
 // buildVenv builds the environment where Read found nothing, or an empty
-// directory. When that fails nothing is left in it, nor the directory if
-// tend made it: Debian's venv without python3-venv leaves an environment
-// without pip, which the next plan would adopt.
+// directory. When that fails the directory is as it was, or gone if tend made
+// it: Debian's venv without python3-venv leaves an environment without pip,
+// which the next plan would adopt.
 func buildVenv(c *resource.Ctx, s *PythonVenvSpec, a account) error {
 	// venv would make missing parents, root's, which nothing removes.
 	if err := checkParent(s.Path); err != nil {
 		return err
 	}
 	if err := refuseRootBuild(s.Path, a.UID); err != nil {
+		return err
+	}
+	// First: for a missing or broken Python, nothing changes.
+	if _, err := interpreter(c, s.Python, s.User); resource.CommandMissing(err) {
+		return pythonMissing(s.Python, s.User)
+	} else if err != nil {
 		return err
 	}
 	fi, err := lstat(s.Path)
@@ -364,16 +370,63 @@ func buildVenv(c *resource.Ctx, s *PythonVenvSpec, a account) error {
 	}
 	if err == nil {
 		defer r.Close()
-		if err = handOver(r, a); err == nil {
-			if err = makeVenv(c, s); err != nil && !made {
-				err = errors.Join(err, clearIn(c, r))
-			}
-		}
+		err = buildIn(c, r, a, func() error { return makeVenv(c, s) })
 	}
 	if err != nil && made {
 		err = errors.Join(err, removeTree(s.Path))
 	}
 	return err
+}
+
+// buildIn gives the empty directory r to a (handOver) and runs build in it. When
+// either fails, r gets back the owner, group, mode and ACL that it had, and what
+// build left in it goes.
+func buildIn(c *resource.Ctx, r *os.Root, a account, build func() error) error {
+	d, err := r.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	had, err := d.Stat()
+	if err != nil {
+		return err
+	}
+	acl, err := aclOf(d)
+	if err != nil {
+		return err
+	}
+	uid, gid := int(statOf(had).Uid), int(statOf(had).Gid)
+	giveBack := func() error {
+		// The group first: what the ACL lets it do is not for a's.
+		err := d.Chown(-1, gid)
+		if err == nil {
+			err = ownWithACL(d, uid, acl)
+		}
+		if err == nil {
+			err = d.Chmod(had.Mode())
+		}
+		if err != nil {
+			return fmt.Errorf("give %s back to %s: %w", r.Name(), userName(uint32(uid)), err)
+		}
+		return nil
+	}
+	if err := handOver(r, a); err != nil {
+		now, serr := d.Stat()
+		if serr == nil && int(statOf(now).Uid) == uid && int(statOf(now).Gid) == gid && now.Mode() == had.Mode() {
+			return err // nothing to give back
+		}
+		return errors.Join(err, giveBack())
+	}
+	if err := build(); err != nil {
+		// Emptied while it is tend's alone, and only then given back: a adds nothing
+		// more to it, and nobody loses what they put in it once they can again.
+		aerr := ownWithACL(d, os.Geteuid(), nil)
+		if aerr == nil {
+			aerr = d.Chmod(0o700)
+		}
+		return errors.Join(err, aerr, clearIn(c, r), giveBack())
+	}
+	return nil
 }
 
 // handOver gives the directory r, where the environment is to be built, to

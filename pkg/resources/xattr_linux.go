@@ -73,44 +73,59 @@ func (e *entry) dropInherited(f *os.File, uid int, mode fs.FileMode) error { ret
 // inherited ACL.
 func (e *entry) makeAlone(make func(*entry) (*os.File, error)) (*os.File, error) { return make(e) }
 
+// aclOf is the ACLs of f, a file or directory, by their names (aclNames).
+func aclOf(f *os.File) (map[string][]byte, error) {
+	acls := map[string][]byte{}
+	for _, name := range aclNames {
+		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Fgetxattr(int(f.Fd()), name, b) })
+		switch {
+		case err == nil:
+			acls[name] = v
+		case !errors.Is(err, unix.ENODATA) && !unsupported(err):
+			return nil, fmt.Errorf("read %s of %s: %w", name, f.Name(), err)
+		}
+	}
+	return acls, nil
+}
+
+// setACL gives f the ACLs acls, by their names, and removes another that it has.
+// Without its access ACL it keeps the mode's bits: the group's become its own, not
+// a mask's.
+func setACL(f *os.File, acls map[string][]byte) error {
+	for _, name := range aclNames {
+		var err error
+		if v, ok := acls[name]; ok {
+			err = unix.Fsetxattr(int(f.Fd()), name, v, 0)
+		} else if err = unix.Fremovexattr(int(f.Fd()), name); errors.Is(err, unix.ENODATA) {
+			err = nil
+		}
+		if err != nil && !unsupported(err) {
+			return fmt.Errorf("set %s of %s: %w", name, f.Name(), err)
+		}
+	}
+	return nil
+}
+
 // copyACLs gives dst the ACLs of src: one that dst inherited from its
 // directory's default ACL is removed when src has none.
 func copyACLs(dst, src *os.File) error {
-	for _, acl := range aclNames {
-		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Fgetxattr(int(src.Fd()), acl, b) })
-		switch {
-		case err == nil:
-			err = unix.Fsetxattr(int(dst.Fd()), acl, v, 0)
-		case errors.Is(err, unix.ENODATA) || unsupported(err):
-			if err = unix.Fremovexattr(int(dst.Fd()), acl); errors.Is(err, unix.ENODATA) {
-				err = nil
-			}
-		}
-		if err != nil && !unsupported(err) {
-			return fmt.Errorf("%s: %w", acl, err)
-		}
+	acls, err := aclOf(src)
+	if err != nil {
+		return err
 	}
-	return nil
+	return setACL(dst, acls)
 }
 
-// dropACLs leaves f, a file or directory, without ACLs. It keeps the mode's
-// bits: the group's become its own, not a mask's.
-func dropACLs(f *os.File) error {
-	for _, acl := range aclNames {
-		if err := unix.Fremovexattr(int(f.Fd()), acl); err != nil && !errors.Is(err, unix.ENODATA) && !unsupported(err) {
-			return fmt.Errorf("remove %s from %s: %w", acl, f.Name(), err)
-		}
-	}
-	return nil
-}
+// dropACLs leaves f, a file or directory, without ACLs.
+func dropACLs(f *os.File) error { return setACL(f, nil) }
 
-// ownWithoutACLs gives the directory f to uid, without ACLs. Who owned it can set
-// one until it is uid's, so they go after that.
-func ownWithoutACLs(f *os.File, uid int) error {
+// ownWithACL gives the directory f to uid, with the ACLs acls and no others. Who
+// owned it can set one until it is uid's, so they come after that.
+func ownWithACL(f *os.File, uid int, acls map[string][]byte) error {
 	if err := f.Chown(uid, -1); err != nil {
 		return err
 	}
-	return dropACLs(f)
+	return setACL(f, acls)
 }
 
 // labelXattr is the extended attribute that holds the SELinux label. Unit

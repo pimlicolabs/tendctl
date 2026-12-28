@@ -549,6 +549,108 @@ exec python3 "$@"
 	})
 }
 
+// pvFails makes a Python in the directory dir and returns its path. Its venv fails
+// once it has written its files and let others in. A user other than root goes on
+// writing there, until they no longer can.
+func pvFails(h *host, dir string) string {
+	h.t.Helper()
+	const late = `#!/bin/sh
+case " $* " in *" venv "*)
+  python3 "$@"
+  for venv; do :; done
+  chmod 777 "$venv"
+  chmod +a 'everyone allow list,add_file,file_inherit' "$venv" 2>/dev/null || setfacl -m u:nobody:rwx,d:u:nobody:rwx "$venv"
+  if [ "$(id -u)" != 0 ]; then
+    { i=0; while [ $i -lt 100000 ] && echo > "$venv/late$i"; do i=$((i+1)); done; } >/dev/null 2>&1 &
+    sleep 0.2
+  fi
+  echo "tend-late fails" >&2
+  exit 1;;
+esac
+exec python3 "$@"
+`
+	python := dir + "/py/python3"
+	h.sh("mkdir " + dir + "/py && printf '%s' " + quote(late) + " > " + python + " && chmod 755 " + python)
+	return python
+}
+
+// An empty directory that was there keeps its owner, group, mode and ACL when the
+// build in it fails, whatever the environment's user did with it meanwhile, and
+// nothing that they still write while tend empties it stays there.
+func TestPythonVenvFailedBuild(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		h.user("tend-heir")
+		pvPython(h)
+		dir := h.scratch("venv-failed")
+		fails, missing := pvFails(h, dir), "/usr/local/bin/python3.99"
+		const notInstalled = "/usr/local/bin/python3.99 is not installed: install it first, with "
+
+		for i, c := range []struct {
+			user, owner, mode string
+			inherit           bool // an ACL that root refuses, once the directory is root's
+			python, want      string
+		}{
+			{"tend-tester", "root", "750", false, missing, notInstalled},
+			{"tend-tester", "root", "750", false, fails, "tend-late fails"},
+			{"tend-tester", "tend-heir", "700", true, fails, "tend-late fails"},
+			{"root", "tend-heir", "777", false, missing, notInstalled},
+			{"root", "tend-heir", "777", false, fails, "tend-late fails"},
+			{"root", "tend-heir", "775", true, fails, " to what root builds in it: remove it with "},
+		} {
+			venv := fmt.Sprintf("%s/%d", dir, i)
+			h.sh("mkdir -m " + c.mode + " " + venv + " && chown " + c.owner + ":" + h.group(c.owner) + " " + venv)
+			h.allow(venv, c.inherit)
+			look := func() string { return h.sh("stat -c '%U:%G %a' "+venv+" && ls -A "+venv) + h.acl(venv) }
+			before := look()
+			err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = %q
+  python = %q
+}`, venv, c.user, c.python)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%+v: err = %v", c, err)
+			}
+			if after := look(); after != before {
+				t.Errorf("%+v: the directory was\n%sand is\n%s", c, before, after)
+			}
+		}
+	})
+}
+
+// TestPythonVenvMacNoACLs: the directory gets its owner back also on a file system
+// that has owners but no ACLs, as one over NFS can be. The one macOS always has is
+// devfs, in which the build makes directories and no files.
+func TestPythonVenvMacNoACLs(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		pvPython(h)
+		python := pvFails(h, h.scratch("venv-no-acls"))
+		// Not in the scratch directory: what is mounted must not go with that.
+		const devfs, venv = macRoot + "/venv-devfs", macRoot + "/venv-devfs/venv"
+		h.fixture("mkdir "+devfs+" && mount -t devfs devfs "+devfs, "umount -f "+devfs+"; rmdir "+devfs)
+		h.sh("mkdir -m 750 " + venv)
+		if out, err := h.try("chmod +a 'daemon allow read' " + venv); err == nil || !strings.Contains(out, "not supported") {
+			t.Fatalf("devfs has ACLs: %v: %s", err, out)
+		}
+		look := func() string { return h.sh("stat -c '%U:%G %a' " + venv + " && ls -A " + venv) }
+		before := look()
+		err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = "tend-tester"
+  python = %q
+}`, venv, python)))
+		if err == nil || !strings.Contains(err.Error(), "tend-late fails") {
+			t.Errorf("err = %v", err)
+		}
+		if after := look(); after != before {
+			t.Errorf("the directory was\n%sand is\n%s", before, after)
+		}
+	})
+}
+
 // TestPythonVenvMacACL: root does not build where an ACL, which no mode limits on
 // macOS, lets a user swap what root would run. It says how to remove it, and
 // leaves it.
