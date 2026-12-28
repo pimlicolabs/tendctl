@@ -545,7 +545,7 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 		{
 			"replaced, and what it depends on leaves",
 			[]graph.Resource{typed(t, "kv.user", "user"), typed(t, "part.p", "/f", "kv.user")}, []graph.Resource{typed(t, "part.p", "/g"), gone("part.p")},
-			"part.p:replace gone.f:create kv.user:delete", "create /g, create /f, delete /f, delete user", "",
+			"part.p:replace kv.user:delete gone.f:create", "create /g, delete /f, delete user, create /f", "",
 		},
 		{
 			// What takes the place of a whole file finds the host clear.
@@ -567,6 +567,65 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 			if got := f.ran(); got != tc.triggers {
 				t.Errorf("triggers %q, want %q", got, tc.triggers)
 			}
+		})
+	}
+}
+
+// partSource is a source that is a part of the file at its key.
+type partSource struct{ dueSource }
+
+func (partSource) ManagedPaths(c *resource.Ctx, s *kvSpec) ([]string, error) {
+	return []string{s.Key}, nil
+}
+
+// TestOldPartGoesBeforeTheAbsentFile: the old one of a replaced part of a file goes
+// before what keeps the file off the host too, also when an earlier apply made the
+// new one. So the action that the plan says it fires finds something to react to.
+func TestOldPartGoesBeforeTheAbsentFile(t *testing.T) {
+	gone, err := graph.New("gone", "f", lineSpec{Key: "/f", Absent: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone.DependsOn = []string{"kv.first"}
+	first, d := res(t, "first", "first", "1"), daemon(t, "d", "d", "part.p reload")
+	part := func(key string) graph.Resource { return resOfType(t, "part", "p", key, "1") }
+	for _, tc := range []struct {
+		name          string
+		before, after []graph.Resource
+		fails         bool // to delete the old one
+		want          string
+	}{
+		{"replaced", []graph.Resource{part("/f"), d}, []graph.Resource{part("/g"), first, gone, d}, false,
+			"part.p:replace kv.first:create part.p:delete gone.f:create svc.d:trigger"},
+		{"replaced after the file", []graph.Resource{part("/f"), d}, []graph.Resource{first, gone, part("/g"), d}, false,
+			"kv.first:create part.p:delete gone.f:create part.p:replace svc.d:trigger"},
+		{"replaced by an apply that failed", []graph.Resource{part("/f"), daemon(t, "d", "d")}, []graph.Resource{part("/g"), first, gone, d}, true,
+			"kv.first:create part.p:delete gone.f:create svc.d:trigger"},
+		{"replaced by an apply that failed, and the trigger comes first", []graph.Resource{part("/f"), daemon(t, "d", "d")}, []graph.Resource{part("/g"), d, first, gone}, true,
+			"kv.first:create part.p:delete gone.f:create svc.d:trigger"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDueHost(t)
+			h.engine.Registry["part"] = resource.Define[kvSpec, kvObserved, kvData]("part", "", false, partSource{dueSource{h.kv(), h, "part"}})
+			h.engine.Registry["gone"] = resource.Define[lineSpec, lineObserved, struct{}]("gone", "", true, goneFile{goneImpl{lineImpl{host: h.host, calls: &h.calls}}})
+			h.apply(tc.before...)
+			if tc.fails {
+				h.fail["delete /f"] = "before"
+				if _, err := h.tryApply(part("/g"), tc.before[1]); err == nil {
+					t.Fatal("the apply did not fail")
+				}
+				clear(h.fail)
+			}
+			if got := fires(h.plan(tc.after...)); got != "svc.d reload by part.p" {
+				t.Errorf("planned %q", got)
+			}
+			if got, err := h.order(tc.after...); got != tc.want || err != nil {
+				t.Errorf("got  %s, %v\nwant %s", got, err, tc.want)
+			}
+			if ran := h.ran(); ran != "reload d" {
+				t.Errorf("ran %q", ran)
+			}
+			h.settled(tc.after...)
 		})
 	}
 }

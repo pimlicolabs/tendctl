@@ -989,10 +989,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// by hand waits until the items have put that back: its removal may need
 	// it, as a cron_job's needs crontab.
 	//
-	// A part of a file that leaves the config goes right before the item that keeps
-	// the file off the host. Neither goes sooner for a trigger: what comes before that
-	// item may have to take over from the part first, as another way to log in does
-	// from a key. The action of an item that had its turn by then runs at the end.
+	// A part of a file goes right before the item that keeps the file off the host,
+	// unless it is replaced and stays until the end. One that leaves the config goes
+	// no sooner for a trigger, and neither does that item: what comes before it may
+	// have to take over from the part first, as another way to log in does from a key.
+	// The action of an item that had its turn by then runs at the end.
 	arrange := func() (steps [][]*state.Record, behind [][2]int) {
 		leave := map[*state.Record]removal{}
 		for i, it := range items {
@@ -1060,11 +1061,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				if len(triggers) > 0 {
 					rm.by = min(rm.by, max(triggers[0], clearing(rec)))
 				}
-				if i := slices.Index(items, clearedBy[rec]); i >= 0 {
-					rm.by = i
-				}
 			} else {
 				rm.triggers = triggers
+			}
+			if i := slices.Index(items, clearedBy[rec]); i >= 0 && (orphan[rec] || rm.ready <= last) {
+				rm.by = i
 			}
 			leave[rec] = rm
 		}
