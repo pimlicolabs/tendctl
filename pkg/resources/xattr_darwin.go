@@ -142,12 +142,14 @@ func dropACLs(f *os.File) error {
 
 // ownWithACL gives the directory f to uid, with the ACL a, or none. Both at once:
 // who owned it can set an ACL until it is uid's, and take it back by one that is
-// still there after that.
+// still there after that. A volume can have owners without ACLs, as over NFS: macOS
+// then refuses both, and the owner is set alone.
 func ownWithACL(f *os.File, uid int, a acl) error {
-	if err := setSecurity(f, uint32(uid), keepMode, a); err != nil && !unsupported(err) {
-		return err
+	err := setSecurity(f, uint32(uid), keepMode, a)
+	if unsupported(err) {
+		return f.Chown(uid, -1)
 	}
-	return nil
+	return err
 }
 
 // defaultACL reports whether what is made in the directory f inherits an ACL.

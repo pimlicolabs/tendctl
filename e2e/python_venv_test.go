@@ -549,16 +549,11 @@ exec python3 "$@"
 	})
 }
 
-// An empty directory that was there keeps its owner, group, mode and ACL when the
-// build in it fails, whatever the environment's user did with it meanwhile.
-func TestPythonVenvFailedBuild(t *testing.T) {
-	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
-		h.user("tend-tester")
-		h.user("tend-heir")
-		pvPython(h)
-		dir := h.scratch("venv-failed")
-		// Its venv fails once it has written its files and let others in.
-		const late = `#!/bin/sh
+// pvFails makes a Python in the directory dir and returns its path. Its venv fails
+// once it has written its files and let others in.
+func pvFails(h *host, dir string) string {
+	h.t.Helper()
+	const late = `#!/bin/sh
 case " $* " in *" venv "*)
   python3 "$@"
   for venv; do :; done
@@ -569,8 +564,20 @@ case " $* " in *" venv "*)
 esac
 exec python3 "$@"
 `
-		h.sh("mkdir " + dir + "/py && printf '%s' " + quote(late) + " > " + dir + "/py/python3 && chmod 755 " + dir + "/py/python3")
-		fails, missing := dir+"/py/python3", "/usr/local/bin/python3.99"
+	python := dir + "/py/python3"
+	h.sh("mkdir " + dir + "/py && printf '%s' " + quote(late) + " > " + python + " && chmod 755 " + python)
+	return python
+}
+
+// An empty directory that was there keeps its owner, group, mode and ACL when the
+// build in it fails, whatever the environment's user did with it meanwhile.
+func TestPythonVenvFailedBuild(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		h.user("tend-heir")
+		pvPython(h)
+		dir := h.scratch("venv-failed")
+		fails, missing := pvFails(h, dir), "/usr/local/bin/python3.99"
 		const notInstalled = "/usr/local/bin/python3.99 is not installed: install it first, with "
 
 		for i, c := range []struct {
@@ -602,6 +609,38 @@ python_venv "app" {
 			if after := look(); after != before {
 				t.Errorf("%+v: the directory was\n%sand is\n%s", c, before, after)
 			}
+		}
+	})
+}
+
+// TestPythonVenvMacNoACLs: the directory gets its owner back also on a file system
+// that has owners but no ACLs, as one over NFS can be. The one macOS always has is
+// devfs, in which the build makes directories and no files.
+func TestPythonVenvMacNoACLs(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		pvPython(h)
+		python := pvFails(h, h.scratch("venv-no-acls"))
+		// Not in the scratch directory: what is mounted must not go with that.
+		const devfs, venv = macRoot + "/venv-devfs", macRoot + "/venv-devfs/venv"
+		h.fixture("mkdir "+devfs+" && mount -t devfs devfs "+devfs, "umount -f "+devfs+"; rmdir "+devfs)
+		h.sh("mkdir -m 750 " + venv)
+		if out, err := h.try("chmod +a 'daemon allow read' " + venv); err == nil || !strings.Contains(out, "not supported") {
+			t.Fatalf("devfs has ACLs: %v: %s", err, out)
+		}
+		look := func() string { return h.sh("stat -c '%U:%G %a' " + venv + " && ls -A " + venv) }
+		before := look()
+		err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = "tend-tester"
+  python = %q
+}`, venv, python)))
+		if err == nil || !strings.Contains(err.Error(), "tend-late fails") {
+			t.Errorf("err = %v", err)
+		}
+		if after := look(); after != before {
+			t.Errorf("the directory was\n%sand is\n%s", before, after)
 		}
 	})
 }
