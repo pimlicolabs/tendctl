@@ -1291,7 +1291,7 @@ file_line "allow" {
 		// Left out again by hand: its job is there, which only this user's
 		// crontab could tell.
 		h.sh("sed -i /tend-cron/d /etc/cron.allow")
-		h.unread(g, "the user may not use crontab", "cron_job.backup")
+		h.unread(g, "tend-cron may not use crontab", "cron_job.backup")
 		h.apply(g)
 		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 31 2 * true\n" {
 			t.Fatalf("crontab: %q", got)
@@ -1376,6 +1376,15 @@ cron_job "backup" {
 		h.apply(g)
 		if got := crontabOf(h, "tend-cron-app"); got != "MAILTO=\"\"\n# tend: backup\n0 0 31 2 * true\n" {
 			t.Fatalf("crontab: %q", got)
+		}
+
+		// The user deleted by hand, with the crontab: the plan says that it
+		// is the user who is missing, and the apply makes all three again.
+		byHand(h, "crontab -r -u tend-cron-app && userdel -r tend-cron-app")
+		h.unread(g, "user tend-cron-app does not exist", "cron_env.mailto", "cron_job.backup")
+		h.apply(g)
+		if got := crontabOf(h, "tend-cron-app"); got != "MAILTO=\"\"\n# tend: backup\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab after the user is back: %q", got)
 		}
 		h.apply(h.graph(""))
 		if h.exists(cronSpoolOf(h, "tend-cron-app")) {
