@@ -73,7 +73,7 @@ type pipImpl struct{}
 
 // PipPackage manages a Python package in a virtual environment.
 var PipPackage = resource.Define[PipPackageSpec, pipObserved, struct{}]("pip_package",
-	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggered_by reinstalls it: list the python_venv there, so a rebuilt environment gets it again. When the environment's pip is a pip_package too, those that run it list it in depends_on. Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other pip_package resources run.",
+	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggered_by reinstalls it: list the python_venv there, so a rebuilt environment gets it again. When the environment's pip is a pip_package too, those that run it list it in depends_on. Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other pip_package resources run. A package kept so stays also when a later apply removes what needed it: uninstall it by hand, or remove both in one apply.",
 	false, pipImpl{})
 
 func (pipImpl) Systems() []string { return linuxAndMacOS }

@@ -13,7 +13,7 @@ import (
 // FileSpec is a regular file with fixed content.
 type FileSpec struct {
 	Path    string `hcl:"path" json:"path" doc:"Absolute path of the file. Its parent directory must exist, unless absent is set."`
-	Content string `hcl:"content,optional" json:"content,omitempty" doc:"The file's full content, as UTF-8 text. Use file() or templatefile() to read it from the config directory. With neither content nor content_base64, the file is empty."`
+	Content string `hcl:"content,optional" json:"content,omitempty" doc:"The file's full content, as UTF-8 text. Use file() or templatefile() to read it from the config directory. With neither content nor content_base64, the file is empty. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead."`
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\", on macOS \"wheel\"."`

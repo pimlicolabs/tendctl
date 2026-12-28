@@ -261,10 +261,27 @@ func TestLaunchdServicePlistDropped(t *testing.T) {
 			t.Fatalf("left %s, plist %v", got, h.exists(file))
 		}
 
+		// The plan says so, prevent_destroy refuses it, and with plist back it is
+		// tend's own.
+		h.apply(with)
+		h.apply(h.graph(job(label, "", "  lifecycle {\n    prevent_destroy = true\n  }")))
+		h.refused(h.graph(""), "launchd_service.j: removed from config, but it has prevent_destroy")
+		h.apply(without)
+		if got := summary(h.apply(h.graph(job(label, jobPlist(label, "86033", keepAlive), "")))); got != "launchd_service.j:update" {
+			t.Fatalf("plist is back: got %s", got)
+		}
+		h.process(target, "root", "86033")
+		h.apply(without)
+		if p := h.apply(h.graph("")); stays(t, p, "launchd_service.j") || h.exists(file) {
+			t.Fatalf("removed: %+v, plist %v", p.Changes, h.exists(file))
+		}
+
 		h.jobFixture(label, jobPlist(label, "86032", keepAlive))
 		h.apply(with)
 		h.apply(without)
-		h.apply(h.graph(""))
+		if p := h.apply(h.graph("")); !stays(t, p, "launchd_service.j") {
+			t.Fatalf("a plist that was there before: %+v", p.Changes)
+		}
 		h.process(target, "root", "86031")
 		if !h.exists(file) {
 			t.Fatal("a plist that was there before was deleted")

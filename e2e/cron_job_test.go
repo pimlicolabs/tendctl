@@ -831,6 +831,9 @@ cron_env "mailto" {
 		if got := crontabOf(h, "tend-cron"); got != "MAILTO=\"\"\n" {
 			t.Fatalf("crontab: %q", got)
 		}
+		show := h.hide("crontab")
+		h.unread(h.graph(mailto("")), "crontab is not installed", "cron_env.mailto")
+		show()
 		editCrontab(h, "tend-cron", `s/^MAILTO=""$/MAILTO=me@example.com/`)
 		p := h.plan(h.graph(mailto("")))
 		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "value" || p.Drift[0].Diff[0].New != "me@example.com" {
@@ -1098,6 +1101,11 @@ cron_job "backup" {
 			t.Fatalf("crontab: %q", got)
 		}
 
+		// Without crontab, the plan does not know that the job is gone.
+		show := h.hide("crontab")
+		h.unread(h.graph(cronPackages+job), "crontab is not installed", "cron_job.backup")
+		show()
+
 		// crontab removed by hand, the spool file left: removing the job
 		// needs crontab back. Debian 13's apt puts cronie in cron's place,
 		// so this runs on the RHEL family.
@@ -1280,6 +1288,11 @@ file_line "allow" {
 		if got := summary(h.apply(g)); got != "file_line.allow:create cron_job.backup:create" {
 			t.Fatalf("got %s", got)
 		}
+		// Left out again by hand: its job is there, which only this user's
+		// crontab could tell.
+		h.sh("sed -i /tend-cron/d /etc/cron.allow")
+		h.unread(g, "tend-cron may not use crontab", "cron_job.backup")
+		h.apply(g)
 		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 31 2 * true\n" {
 			t.Fatalf("crontab: %q", got)
 		}
@@ -1363,6 +1376,15 @@ cron_job "backup" {
 		h.apply(g)
 		if got := crontabOf(h, "tend-cron-app"); got != "MAILTO=\"\"\n# tend: backup\n0 0 31 2 * true\n" {
 			t.Fatalf("crontab: %q", got)
+		}
+
+		// The user deleted by hand, with the crontab: the plan says that it
+		// is the user who is missing, and the apply makes all three again.
+		byHand(h, "crontab -r -u tend-cron-app && userdel -r tend-cron-app")
+		h.unread(g, "user tend-cron-app does not exist", "cron_env.mailto", "cron_job.backup")
+		h.apply(g)
+		if got := crontabOf(h, "tend-cron-app"); got != "MAILTO=\"\"\n# tend: backup\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab after the user is back: %q", got)
 		}
 		h.apply(h.graph(""))
 		if h.exists(cronSpoolOf(h, "tend-cron-app")) {

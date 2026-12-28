@@ -258,10 +258,10 @@ func fstabPreview(c *resource.Ctx, r lineRule) (resource.Preview, error) {
 	if ignored(c, "fstab") {
 		return resource.Preview{}, nil
 	}
-	current, _, err := readText(fstabPath)
+	current, exists, err := readText(fstabPath)
 	if err != nil {
 		return resource.Preview{}, err
 	}
 	converged, _ := convergeLines(current, r)
-	return textPreview(fstabPath, fstabRedactAll(current), fstabRedactAll(converged), hidden(c, fstabPath)), nil
+	return edits(textPreview(fstabPath, fstabRedactAll(current), fstabRedactAll(converged), hidden(c, fstabPath)), exists), nil
 }

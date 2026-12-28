@@ -24,7 +24,7 @@ import (
 // LaunchdServiceSpec is a launchd job, optionally with its plist.
 type LaunchdServiceSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"The job's label, such as \"dev.example.sync\"."`
-	Plist   string `hcl:"plist,optional" json:"plist,omitempty" doc:"Content of the job's property list, as XML: /Library/LaunchDaemons/<name>.plist, or ~/Library/LaunchAgents/<name>.plist with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides. Taken out of the config, it leaves the file in place until the resource is removed."`
+	Plist   string `hcl:"plist,optional" json:"plist,omitempty" doc:"Content of the job's property list, as XML: /Library/LaunchDaemons/<name>.plist, or ~/Library/LaunchAgents/<name>.plist with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Whose job it is: a LaunchAgent of this user, which runs as them while they are logged in at the Mac. Their home directory must exist. While they are not logged in, tend writes the file, and launchd loads the job at their next login. Omit it for a LaunchDaemon, which runs as root, or as the plist's UserName, from boot on."`
 	Enabled *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Load the job at boot, or when the user logs in. It counts whatever the plist's Disabled key says. Default true."`
 	Running *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep the job loaded now. What launchd does with a loaded job is up to its plist: it keeps it running (KeepAlive), runs it once (RunAtLoad), or waits for its time, socket or path. So a job that waits for its schedule counts as running, and tend does not start it. false unloads the job, which stops it. Default true."`
@@ -125,7 +125,7 @@ type launchdImpl struct{}
 
 // LaunchdService manages a launchd job.
 var LaunchdService = resource.Define[LaunchdServiceSpec, launchdObserved, launchdData]("launchd_service",
-	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. So is a job that launchd has from another plist than the one on disk. Another plist with the job's label in launchd's directories is a problem too, which an apply leaves to you: launchd loads only one of the two. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is.",
+	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. So is a job that launchd has from another plist than the one on disk. Another plist with the job's label in launchd's directories is a problem too, which an apply leaves to you: launchd loads only one of the two. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is. When plist was taken out of the config earlier and tend made the file, that job is unloaded and its file deleted too, unless another resource manages the file by then. The plan says what happens.",
 	false, launchdImpl{})
 
 func (launchdImpl) Systems() []string { return []string{"darwin"} }
@@ -964,6 +964,27 @@ func (launchdImpl) Trigger(c *resource.Ctx, s *LaunchdServiceSpec, _ string) err
 	return j.converge(c, path, nil, running, true)
 }
 
+// Deletes: a plist that tend wrote goes with its job, also once plist has left
+// the spec.
+func (launchdImpl) Deletes(c *resource.Ctx, s *LaunchdServiceSpec, d launchdData) (bool, error) {
+	if s.Plist != "" {
+		return true, nil
+	}
+	j, ok, err := s.open(c)
+	if err != nil || !ok {
+		return false, err
+	}
+	defer j.dir.Close()
+	return j.wrotePlist(c, d)
+}
+
+// wrotePlist reports whether the job's file is one tend wrote for this resource
+// and no other resource, such as a file, has taken over.
+func (j *launchdJob) wrotePlist(c *resource.Ctx, d launchdData) (bool, error) {
+	f, err := j.read()
+	return f.mine && !d.HadFile && !c.Managed[j.path()] && !forgottenFile(c, j.path()), err
+}
+
 // Delete unloads the job and deletes its plist. Without plist it leaves the job
 // as it is, unless tend wrote its file while plist was set. A job that
 // launchctl disabled is enabled again, as the next one of its name would
@@ -975,12 +996,8 @@ func (launchdImpl) Delete(c *resource.Ctx, s *LaunchdServiceSpec, d launchdData)
 	}
 	defer j.dir.Close()
 	if s.Plist == "" {
-		f, err := j.read()
-		if err != nil {
+		if wrote, err := j.wrotePlist(c, d); err != nil || !wrote {
 			return err
-		}
-		if !f.mine || d.HadFile || c.Managed[j.path()] || forgottenFile(c, j.path()) {
-			return nil
 		}
 	}
 	if err := j.unload(c); err != nil {

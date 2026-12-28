@@ -49,6 +49,7 @@ func TestSocketStart(t *testing.T) {
 		name, unit string
 		units      map[string]string // their properties
 		former     []string          // the services that the socket started before
+		listened   string            // where it did
 		refused    bool              // systemd refuses to start the socket while a service runs
 		cmds       string
 		stopped    string
@@ -73,14 +74,20 @@ func TestSocketStart(t *testing.T) {
 		{name: "connections that have a service each", units: map[string]string{"x.socket": "Triggers=x@1.service x@2.service\nAccept=yes\n", "x@1.service": running, "x@2.service": running}, refused: true,
 			cmds: "restart x.socket, reset-failed x.socket, start x.socket"},
 		{name: "a service that it started before", units: map[string]string{
-			"x.socket":     "Triggers=x.service\n",
+			"x.socket":     "Triggers=x.service\nListen=[::]:80 (Stream)\nListen=/run/x.sock (Stream)\n",
 			"x.service":    down,
 			"y.service":    "ActiveState=active\nTriggeredBy=z.socket\nConsistsOf=part.service\n",
 			"z.socket":     "ActiveState=active\nTriggers=y.service\n",
 			"part.service": "ActiveState=active\n",
-		}, former: []string{"y.service"}, refused: true,
+		}, former: []string{"y.service"}, listened: ":80 (Stream)", refused: true,
 			cmds:    "restart x.socket, stop z.socket y.service, reset-failed x.socket z.socket y.service part.service, together x.socket z.socket, start x.socket",
 			stopped: "z.socket y.service part.service", left: "y.service part.service"},
+		{name: "a service that it started before, elsewhere", units: map[string]string{
+			"x.socket":  "Triggers=x.service\nListen=127.0.0.1:81 (Stream)\nListen=127.0.0.1:80 (Datagram)\n",
+			"x.service": running,
+			"y.service": "ActiveState=active\n",
+		}, former: []string{"y.service"}, listened: ":80 (Stream)", refused: true,
+			cmds: "restart x.socket, stop x.service, reset-failed x.socket x.service, start x.socket", stopped: "x.service"},
 		{name: "a path whose file is there", units: map[string]string{
 			"x.socket":  "Triggers=x.service\n",
 			"x.service": "ActiveState=active\nTriggeredBy=x.socket x.path\n",
@@ -119,7 +126,7 @@ func TestSocketStart(t *testing.T) {
 			if k.unit != "" {
 				s.Name = k.unit
 			}
-			st := socketStart{former: k.former}
+			st := socketStart{former: k.former, listened: []string{k.listened}}
 			if err := st.run(&resource.Ctx{Context: t.Context()}, &s, "restart"); err != nil {
 				t.Fatal(err)
 			}
@@ -133,6 +140,43 @@ func TestSocketStart(t *testing.T) {
 				t.Errorf("left %q, want %q", got, k.left)
 			}
 		})
+	}
+}
+
+// TestSocketStartFails: when the socket does not start, no other service has taken
+// over, so one that it started before does not stay down without an error.
+func TestSocketStartFails(t *testing.T) {
+	c, s := &resource.Ctx{Context: t.Context()}, &SystemdServiceSpec{Name: "x.socket"}
+	cmds := fakeSockets(t, map[string]string{
+		"x.socket":  "Triggers=x.service\nListen=127.0.0.1:80 (Stream)\n",
+		"x.service": "ActiveState=inactive\n",
+		"y.service": "ActiveState=active\n",
+	}, true, "x.socket", "y.service")
+	st := socketStart{former: []string{"y.service"}, listened: []string{":80 (Stream)"}}
+	if err := st.run(c, s, "restart"); err == nil {
+		t.Fatal("the socket started")
+	}
+	if err := st.again(c, s); err == nil {
+		t.Error("the service stays down without an error")
+	}
+	const want = "restart x.socket, stop y.service, reset-failed x.socket y.service, start x.socket, start y.service"
+	if got := cmds(); got != want {
+		t.Errorf("ran %q, want %q", got, want)
+	}
+}
+
+// TestListenPorts: what one socket has open is known by its port or path.
+func TestListenPorts(t *testing.T) {
+	for listen, want := range map[string]string{
+		"127.0.0.1:80 (Stream)":                 ":80 (Stream)",
+		"[::]:80 (Datagram)":                    ":80 (Datagram)",
+		"/run/a:80.sock (Stream)":               "/run/a:80.sock (Stream)",
+		"@a:80 (Stream)":                        "@a:80 (Stream)",
+		"/run/x.fifo (FIFO)\n[::1]:22 (Stream)": "/run/x.fifo (FIFO)|:22 (Stream)",
+	} {
+		if got := strings.Join(listenPorts(map[string]string{"Listen": listen}), "|"); got != want {
+			t.Errorf("%q: got %q, want %q", listen, got, want)
+		}
 	}
 }
 
@@ -163,22 +207,30 @@ func TestSocketStartAgain(t *testing.T) {
 }
 
 // TestSocketHalt: for the old file to go back, all that a connection can have
-// started stops, and the socket then starts with the others of its service. When
-// nothing stopped for it, nothing else does.
+// started stops, and the socket then starts with the others of its service. The
+// service of the old file stops for that too, when it ran on until then. When nothing
+// stopped for the socket, nothing else does.
 func TestSocketHalt(t *testing.T) {
 	c, s := &resource.Ctx{Context: t.Context()}, &SystemdServiceSpec{Name: "x.socket"}
 	units := map[string]string{"x.socket": "Triggers=new.service\n", "new.service": "ActiveState=inactive\nTriggeredBy=x.socket\n"}
 	cmds := fakeSockets(t, units, false)
-	st := socketStart{stopped: []string{"y.socket", "old.service"}, left: []string{"old.service"}}
+	st := socketStart{stopped: []string{"y.socket", "part.service"}, left: []string{"part.service"}}
 	if err := st.halt(c, s); err != nil {
 		t.Fatal(err)
 	}
+	if got, want := cmds(), "stop x.socket, stop y.socket part.service new.service, reset-failed x.socket y.socket part.service"; got != want {
+		t.Errorf("ran %q, want %q", got, want)
+	}
+
+	cmds = fakeSockets(t, map[string]string{"x.socket": "Triggers=old.service\n", "old.service": "ActiveState=active\nTriggeredBy=x.socket\n"}, false)
 	if err := st.run(c, s, "start"); err != nil {
 		t.Fatal(err)
 	}
-	const want = "stop x.socket, stop y.socket old.service new.service, reset-failed x.socket y.socket old.service, together x.socket y.socket, start x.socket"
-	if got := cmds(); got != want || st.left != nil {
-		t.Errorf("ran %q, want %q; left %q", got, want, st.left)
+	if got, want := cmds(), "stop old.service, reset-failed x.socket y.socket part.service old.service, together x.socket y.socket, start x.socket"; got != want {
+		t.Errorf("the old file: ran %q, want %q", got, want)
+	}
+	if got := strings.Join(st.stopped, " "); got != "y.socket part.service old.service" || st.left != nil {
+		t.Errorf("stopped %q, left %q", got, st.left)
 	}
 
 	cmds = fakeSockets(t, units, false)

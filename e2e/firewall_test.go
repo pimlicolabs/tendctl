@@ -312,6 +312,10 @@ firewall_port "pre" {
 		}
 		wantRules(h, before, added)
 
+		show := h.hide(fwProgram(h))
+		h.unread(g, map[string]string{"debian": "ufw", "rhel": "firewalld"}[h.family]+" is not installed", "firewall_port.telnet", "firewall_port.pre")
+		show()
+
 		// Deleted by hand: gone, and added again.
 		if h.family == "debian" {
 			h.sh("ufw delete allow 23/tcp >/dev/null")
@@ -474,13 +478,11 @@ firewall_port "telnet" {
 			// Only firewalld: on Fedora's containers, removing ipset fails.
 			h.sh("rpm -e firewalld")
 		}
-		// Absent while the tool is missing.
-		if p := h.plan(h.graph(`
+		// Its rules cannot be read while the tool is missing.
+		h.unread(h.graph(`
 firewall_port "telnet" {
   port = 23
-}`)); summary(p) != "firewall_port.telnet:create" || !slices.Equal(fwDrift(p), []string{"firewall_port.telnet gone"}) {
-			t.Fatalf("plan: %s, drift %q", summary(p), fwDrift(p))
-		}
+}`), tool+" is not installed", "firewall_port.telnet")
 		want := tool + ` is needed to remove firewall_port "23/tcp": remove it before ` + tool + ` (depends_on), or forget it with a removed block (on_remove = "forget")`
 		if err := fwApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("got %v, want %q", err, want)
@@ -996,6 +998,9 @@ firewall "fw" {
 			t.Fatalf("got %s", got)
 		}
 		fwWantOn(h)
+		show := h.hide(fwProgram(h))
+		h.unread(v1, map[string]string{"debian": "ufw", "rhel": "firewalld"}[h.family]+" is not installed", "firewall.fw", "firewall_port.http")
+		show()
 		for _, port := range []string{"22", "80", "443"} {
 			if !fwLive(h, port) {
 				t.Fatalf("%s is not live", port)

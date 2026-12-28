@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -13,15 +14,15 @@ import (
 )
 
 // linkedUnit is x.service in a directory of units of the test's, for which systemctl
-// enables and disables there.
+// enables and disables there. Others can be there too, or in usr/lib.
 type linkedUnit struct {
 	t *testing.T
 	c *resource.Ctx
 	s *SystemdServiceSpec
 	// args are the calls of systemctl, and id is a file with the name that it has for
-	// the unit, when that is not x.service. While there is a file at fails, the unit does
-	// not start.
-	args, id, fails string
+	// the unit, when that is not its own. While there is a file at fails, no unit starts.
+	// active is a directory with a file for each unit that runs.
+	args, id, fails, active string
 }
 
 func newLinkedUnit(t *testing.T) *linkedUnit {
@@ -35,22 +36,43 @@ func newLinkedUnit(t *testing.T) *linkedUnit {
 	old := unitDir
 	unitDir = filepath.Join(root, "etc/systemd/system")
 	t.Cleanup(func() { unitDir = old })
-	id, fails := filepath.Join(dir, "id"), filepath.Join(dir, "fails")
-	args := fakeTool(t, dir, "systemctl", `case "$*" in
+	id, fails, active := filepath.Join(dir, "id"), filepath.Join(dir, "fails"), filepath.Join(dir, "active")
+	if err := os.Mkdir(active, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args := fakeTool(t, dir, "systemctl", `unit=$(readlink "`+unitDir+`/$2" || echo "$2") # an alias leads to another
+unit=${unit##*/}
+file="`+unitDir+`/$unit"
+[ -e "$file" ] || file="`+root+`/usr/lib/systemd/system/$unit"
+case "$*" in
 --root=*) exec `+real+` "$@" ;;
-cat*) exec cat `+unitDir+`/x.service $(ls `+unitDir+`/x.service.d/*.conf 2>/dev/null) ;;
-"show -p UnitPath") echo "UnitPath=`+unitDir+`" ;;
-show*) printf 'Id=%s\nLoadState=loaded\nActiveState=inactive\nFragmentPath=`+unitDir+`/x.service\nUnitFileState=%s\n' "$(cat `+id+` 2>/dev/null || echo x.service)" "$(`+real+` --root=`+root+` is-enabled x.service)" ;;
+cat*) exec cat "$file" $(ls `+unitDir+`/$unit.d/*.conf 2>/dev/null) ;;
+"show -p UnitPath") echo "UnitPath=`+unitDir+` `+root+`/usr/lib/systemd/system" ;;
+show*) printf 'Id=%s\nLoadState=loaded\nActiveState=%s\nFragmentPath=%s\nUnitFileState=%s\n' "$(cat `+id+` 2>/dev/null || echo $unit)" "$([ -e `+active+`/$unit ] && echo active || echo inactive)" "$file" "$(`+real+` --root=`+root+` is-enabled $unit)" ;;
 enable*|disable*|is-enabled*) exec `+real+` --root=`+root+` "$@" ;;
-start*|restart*) [ ! -e `+fails+` ] ;;
+start*|restart*) [ ! -e `+fails+` ] && touch `+active+`/$unit ;;
+reload*) [ -e `+active+`/$unit ] || { echo "$unit is not active, cannot reload." >&2; exit 1; } ;;
 esac
 `)
 	yes, no := true, false
 	c := &resource.Ctx{Context: t.Context(), DataDir: filepath.Join(dir, "data")}
-	return &linkedUnit{t, c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: &no}, args, id, fails}
+	return &linkedUnit{t, c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: &no}, args, id, fails, active}
 }
 
-// write writes a file in the directory of units, as someone else than the service does.
+// running are the units that run.
+func (u *linkedUnit) running() string {
+	u.t.Helper()
+	entries, err := os.ReadDir(u.active)
+	u.must(err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, " ")
+}
+
+// write writes a file, by its path from the directory of units, as someone else than the
+// service does.
 func (u *linkedUnit) write(name, text string) {
 	u.t.Helper()
 	path := filepath.Join(unitDir, name)
@@ -317,6 +339,153 @@ func TestUnitLinksOfAName(t *testing.T) {
 		"a.target.wants/x.service old.service y.service z.service")
 	u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
 	u.want("after the trigger", true, "b.target.wants/x.service y.service z.service")
+}
+
+// ownUnit gives y.service, an alias of x.service until then, a unit of its own.
+func (u *linkedUnit) ownUnit() {
+	u.t.Helper()
+	u.write("../../../usr/lib/systemd/system/y.service", "[Service]\nExecStart=/bin/y\n[Install]\nWantedBy=b.target\n")
+}
+
+const (
+	aliasLeft = "the link y.service is left of an earlier [Install] section"
+	ownLink   = "b.target.wants/y.service->y.service" // of ownUnit
+)
+
+// TestUnitLinksHidesUnit: such an alias goes when there is a unit of its own by that name,
+// which a package can bring with the same change: the link would hide it. That unit then
+// is the one that the config has by the name.
+func TestUnitLinksHidesUnit(t *testing.T) {
+	const inA = "a.target.wants/x.service"
+	for _, k := range []struct {
+		name, action string // the config has y too, or alone
+		ignored      bool   // whether it runs is not tend's
+		links, runs  string
+	}{
+		{"x.service", triggerRestart, false, inA + " z.service", "x.service"},
+		{"y.service", triggerRestart, false, inA + " " + ownLink + " z.service", "x.service y.service"},
+		{"y.service", triggerReload, false, inA + " " + ownLink + " z.service", "x.service y.service"},
+		{"y.service", triggerRestart, true, inA + " " + ownLink + " z.service", "x.service"},
+	} {
+		t.Run(fmt.Sprintf("%s, %s, running ignored %v", k.name, k.action, k.ignored), func(t *testing.T) {
+			u := newLinkedUnit(t)
+			yes := true
+			u.s.Name, u.s.Running = k.name, &yes
+			u.c.Declared = map[string]any{"systemd_service y.service": u.s, "systemd_service z.service": u.s}
+			u.write("x.service", "[Install]\nWantedBy=a.target\nAlias=y.service z.service\n")
+			for _, path := range []string{inA, "y.service", "z.service"} {
+				u.link(path, "x.service")
+			}
+			_, err := unitImpl{}.Create(u.c, u.s, &unitObserved{Enabled: true})
+			u.must(err)
+
+			u.write("x.service", "[Install]\nWantedBy=a.target\n")
+			u.ownUnit()
+			u.want("before the trigger", aliasLeft, inA+" y.service z.service")
+			if k.ignored {
+				u.c.Ignored = map[string]any{"running": true}
+			}
+			u.must(unitImpl{}.Trigger(u.c, u.s, k.action))
+			u.want("after the trigger", true, k.links)
+			if got := u.running(); got != k.runs {
+				t.Errorf("%s runs, want %s", got, k.runs)
+			}
+		})
+	}
+}
+
+// TestUnitLinksHidesUnitLater: an alias that stayed for lack of another unit of its name is
+// still known for one that a section named. It goes when such a unit comes later, also in
+// the same apply, where the service of the name is the next to be seen to, or when the
+// config has no service by the name any more.
+func TestUnitLinksHidesUnitLater(t *testing.T) {
+	const inA, inC = "a.target.wants/x.service", "c.target.wants/x.service"
+	start := func(t *testing.T) (*linkedUnit, *SystemdServiceSpec) {
+		u := newLinkedUnit(t)
+		yes := true
+		own := &SystemdServiceSpec{Name: "y.service", Enabled: &yes, Running: &yes}
+		u.write("x.service", "[Install]\nWantedBy=a.target\nAlias=y.service\n")
+		_, err := unitImpl{}.Create(u.c, u.s, nil)
+		u.must(err)
+		u.c.Declared = map[string]any{"systemd_service x.service": u.s, "systemd_service y.service": own}
+		u.write("x.service", "[Install]\nWantedBy=a.target\n")
+		for range 2 {
+			u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+			u.want("no unit of the name", true, inA+" y.service")
+		}
+		return u, own
+	}
+
+	t.Run("a unit", func(t *testing.T) {
+		u, _ := start(t)
+		u.ownUnit()
+		u.want("a unit of the name", aliasLeft, inA+" y.service")
+		u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+		u.want("after the trigger", true, inA)
+	})
+	t.Run("a unit and a new unit_file", func(t *testing.T) {
+		u, _ := start(t)
+		u.ownUnit()
+		u.must(beforeNewFile(u.c, u.s)) // and tend is killed
+		u.write("x.service", "[Install]\nWantedBy=c.target\n")
+		u.want("a new file", "the link "+inC+" is missing; the link "+inA+" is left of an earlier [Install] section; "+aliasLeft, inA+" y.service")
+		u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+		u.want("after the trigger", true, inC)
+	})
+	t.Run("a unit and its service", func(t *testing.T) {
+		u, own := start(t)
+		u.ownUnit()
+		u.s = own
+		u.want("read by the alias", aliasLeft, inA+" y.service")
+		existing, _, err := unitImpl{}.Read(u.c, own)
+		u.must(err)
+		_, err = unitImpl{}.Create(u.c, own, &existing)
+		u.must(err)
+		u.want("created", true, inA+" "+ownLink)
+		if got := u.running(); got != "y.service" {
+			t.Errorf("%s runs", got)
+		}
+	})
+	t.Run("no service of the name", func(t *testing.T) {
+		u, _ := start(t)
+		delete(u.c.Declared, "systemd_service y.service")
+		u.want("no service of the name", aliasLeft, inA+" y.service")
+		u.must(unitImpl{}.Update(u.c, u.s, unitObserved{Enabled: []string{aliasLeft}}, unitData{}))
+		u.want("after the update", true, inA)
+	})
+}
+
+// TestUnitLinksSpecifiers: a section can name the machine and its distribution, which
+// systemctl reads from files of the host.
+func TestUnitLinksSpecifiers(t *testing.T) {
+	u := newLinkedUnit(t)
+	var id string
+	for _, name := range []string{"os-release", "machine-id"} {
+		text, err := os.ReadFile("/etc/" + name)
+		if err != nil {
+			t.Skip(err)
+		}
+		u.write("../../"+name, string(text))
+		id = strings.TrimSpace(string(text))
+	}
+	u.write("x.service", "[Install]\nWantedBy=a-%m.target\nAlias=y-%o.service\n")
+	_, err := unitImpl{}.Create(u.c, u.s, nil)
+	u.must(err)
+	made := u.links()
+	inA, inB := "a-"+id+".target.wants/x.service", "b-"+id+".target.wants/x.service"
+	alias, ok := strings.CutPrefix(made, inA+" y-")
+	if !ok {
+		t.Fatalf("links %q", made)
+	}
+
+	u.must(os.RemoveAll(u.c.DataDir)) // what tend keeps leaves out the links that enabling did not make
+	u.want("adopted", true, made)
+	_, err = unitImpl{}.Create(u.c, u.s, &unitObserved{Enabled: true})
+	u.must(err)
+	u.write("x.service", "[Install]\nWantedBy=b-%m.target\nAlias=y-%o.service\n")
+	u.want("another target", "the link "+inB+" is missing; the link "+inA+" is left of an earlier [Install] section", made)
+	u.must(unitImpl{}.Trigger(u.c, u.s, triggerRestart))
+	u.want("after the trigger", true, inB+" y-"+alias)
 }
 
 // TestUnitLinksTakenBack: a new unit file that fails leaves what tend keeps of the links

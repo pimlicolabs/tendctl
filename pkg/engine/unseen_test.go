@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -10,12 +11,12 @@ import (
 )
 
 // kvServed is the kv type whose keys under "db/" a server has, which runs while
-// the host has the key "server": without it, nothing can look for them.
+// the host's key "server" is "up": without it, nothing can look for them.
 type kvServed struct{ kvImpl }
 
 func (k kvServed) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
-	if k.host["server"] == "" && strings.HasPrefix(s.Key, "db/") {
-		c.Unseen = true
+	if k.host["server"] != "up" && strings.HasPrefix(s.Key, "db/") {
+		c.Unseen, c.Unmet.Now = true, "the server is down"
 		return kvObserved{}, false, nil
 	}
 	return k.kvImpl.Read(c, s)
@@ -88,5 +89,54 @@ func TestOwnershipOfWhatThePlanDidNotSee(t *testing.T) {
 				t.Errorf("problems %+v", p.Problems)
 			}
 		})
+	}
+}
+
+// TestUnseenIsNotGone: the plan says of what it cannot look for that it could not
+// be read, and why, and not that it was deleted. It still plans to create it, since
+// the apply can start the server, and goes on with what is there then.
+func TestUnseenIsNotGone(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvServed{f.kv()})
+	server := res(t, "server", "server", "up")
+	role := func(value string) graph.Resource {
+		r := res(t, "role", "db/role", value)
+		r.DependsOn = []string{"kv.server"}
+		return r
+	}
+	f.apply(server, role("v"))
+	gone := Drift{Address: "kv.server", ID: "server", Gone: true}
+	unread := Drift{Address: "kv.role", ID: "db/role", Reason: "could not be read: the server is down"}
+	for _, value := range []string{"v", "new"} { // the second is read as the last apply had it, too
+		delete(f.host, "server")
+		p := f.plan(server, role(value))
+		if want := []Drift{gone, unread}; !reflect.DeepEqual(p.Drift, want) {
+			t.Errorf("%s: drift %+v, want %+v", value, p.Drift, want)
+		}
+		if got := actions(p); got != "kv.server:create kv.role:create" {
+			t.Errorf("%s: planned %s", value, got)
+		}
+		f.apply(server, role(value))
+		if p := f.plan(server, role(value)); !p.Done() || p.HasDrift() || f.host["db/role"] != value {
+			t.Errorf("%s: not converged: %s, drift %+v, host %v", value, actions(p), p.Drift, f.host)
+		}
+	}
+	// With the server up, what is not there was deleted.
+	delete(f.host, "db/role")
+	if p := f.plan(server, role("new")); !reflect.DeepEqual(p.Drift, []Drift{{Address: "kv.role", ID: "db/role", Gone: true}}) {
+		t.Errorf("deleted by hand: drift %+v", p.Drift)
+	}
+}
+
+// TestUnseenAfterApply: neither does an apply say that what it made does not exist,
+// when the server went down with that.
+func TestUnseenAfterApply(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvServed{f.kv()})
+	server, role := res(t, "server", "server", "up"), res(t, "role", "db/role", "v")
+	role.DependsOn = []string{"kv.server"}
+	f.sideEffects["db/role"] = "server"
+	if _, err := f.tryApply(server, role); err == nil || !strings.HasSuffix(err.Error(), "kv.role: could not be read: the server is down") {
+		t.Errorf("err = %v", err)
 	}
 }

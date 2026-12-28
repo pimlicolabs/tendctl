@@ -235,6 +235,18 @@ func (n pathNames) mark(set map[string]bool, path string) {
 	}
 }
 
+// without is c in which nothing manages paths.
+func (n pathNames) without(c *resource.Ctx, paths []string) *resource.Ctx {
+	v := *c
+	v.Managed = maps.Clone(c.Managed)
+	for _, path := range paths {
+		for _, p := range n.of(path) {
+			delete(v.Managed, p)
+		}
+	}
+	return &v
+}
+
 func (n pathNames) add(name, real string) {
 	if _, ok := n.real[name]; !ok {
 		n.real[name] = real

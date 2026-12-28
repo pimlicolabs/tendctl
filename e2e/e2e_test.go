@@ -579,6 +579,20 @@ func (h *host) absent(pkgs ...string) {
 	}
 }
 
+// hide takes a program that root has on the PATH away from there, as a fixture,
+// and returns what puts it back.
+func (h *host) hide(program string) (show func()) {
+	h.t.Helper()
+	path := strings.TrimSpace(h.sh("command -v " + program))
+	hidden := path + ".tend-hidden"
+	back := "if [ -L " + hidden + " ] || [ -e " + hidden + " ]; then mv " + hidden + " " + path + "; fi"
+	h.fixture("mv "+path+" "+hidden+" && ! command -v "+program, back)
+	return func() {
+		h.t.Helper()
+		h.sh(back)
+	}
+}
+
 // reboot reboots the droplet and waits until it is back: ssh answers with
 // a new boot ID, cloud-init has finished, and the facts are read again.
 // Containers do not boot: on one, reboot skips the test. The Mac is never
@@ -771,6 +785,40 @@ func (h *host) undecided(g *graph.Graph, addrs ...string) *engine.Plan {
 		h.t.Fatalf("applied a plan that needs decisions: %v", err)
 	}
 	return p
+}
+
+// unread checks that the plan of g says of the resources at addrs that they could
+// not be read, for why, and not that they were deleted, and that it creates them.
+func (h *host) unread(g *graph.Graph, why string, addrs ...string) {
+	h.t.Helper()
+	p := h.plan(g)
+	for _, addr := range addrs {
+		drift := slices.DeleteFunc(slices.Clone(p.Drift), func(d engine.Drift) bool { return d.Address != addr })
+		if len(drift) != 1 || drift[0].Gone || drift[0].Reason != "could not be read: "+why {
+			h.t.Errorf("%s: drift %+v, want that %s", addr, drift, why)
+		}
+		if !strings.Contains(" "+summary(p)+" ", " "+addr+":create ") {
+			h.t.Errorf("%s: planned %s", addr, summary(p))
+		}
+	}
+}
+
+// stays reports whether the plan says that the value of the resource at addr
+// stays when it is removed, or its old one's when it is replaced, and not that it
+// is deleted.
+func stays(t *testing.T, p *engine.Plan, addr string) bool {
+	t.Helper()
+	for _, c := range p.Changes {
+		switch {
+		case c.Address != addr:
+		case c.Action == engine.Delete:
+			return c.Setting
+		case c.Action == engine.Replace && c.OldAction == engine.Delete:
+			return c.OldSetting
+		}
+	}
+	t.Fatalf("the plan does not remove %s: %+v", addr, p.Changes)
+	return false
 }
 
 // removed is a removed block: h.graph(removed("file.x", "forget")).
@@ -1420,8 +1468,8 @@ file "conf" {
 }
 
 // TestExecTriggerDropped: a file that changes in the apply in which an exec
-// stops listing it still triggers it when the config has the file first. When
-// it has the exec first, the plan does not announce a trigger that never runs.
+// stops listing it still triggers it, after the change, whichever of the two the
+// config has first.
 func TestExecTriggerDropped(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("true", "rm -f /var/log/tend-dropped")
@@ -1446,10 +1494,10 @@ file "conf" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(h.graph(file("v2") + listed))
-		if got := summary(h.apply(h.graph(exec("") + file("v3")))); got != "file.conf:update" {
+		if got := summary(h.apply(h.graph(exec("") + file("v3")))); got != "file.conf:update exec.reload:trigger" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat /var/log/tend-dropped"); got != "v1v2" {
+		if got := h.sh("cat /var/log/tend-dropped"); got != "v1v2v3" {
 			t.Fatalf("log: %q", got)
 		}
 	})
