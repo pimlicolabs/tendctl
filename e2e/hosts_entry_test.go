@@ -156,6 +156,11 @@ func TestHostsEntry(t *testing.T) {
 			}
 		}
 
+		// The plan prints the line that a new entry adds.
+		out, err := h.tend(h.config(heEntry("db", "10.0.0.10", "db.tend.test", "tend-db")), "plan")
+		if err != nil || !strings.Contains(out, "\n        +10.0.0.10 db.tend.test tend-db\n") {
+			t.Fatalf("tend plan: %v\n%s", err, out)
+		}
 		if got := summary(h.apply(cfg("10.0.0.10", "db.tend.test", "tend-db"))); got != "hosts_entry.db:create" {
 			t.Fatalf("got %s", got)
 		}

@@ -623,6 +623,9 @@ type Preview struct {
 	// TextDiff is a unified diff of the content the change writes, empty
 	// when the content does not change or is not text.
 	TextDiff string
+	// Edits is set when TextDiff changes a part of a file that is there, and is
+	// not the whole of a new one. The plan of a create then prints it.
+	Edits bool
 	// Sensitive is set when the content must not be shown.
 	Sensitive bool
 	// Takes names what the change deletes along with the resource, such as

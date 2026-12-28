@@ -248,6 +248,43 @@ Plan: 1 to create, 1 to update, 3 to trigger, 1 to move.
 	}
 }
 
+// What is new in a file that is there shows the lines that it changes, and none of
+// its attributes. The whole of a new file, and what replaces something, does not:
+// the diff of the second is against a file that still has the old one.
+func TestRenderEdits(t *testing.T) {
+	const diff = "--- /f\n+++ /f\n@@ -1 +1,2 @@\n old\n+new\n"
+	attrs := []engine.FieldDiff{{Attr: "sha256", New: "aa"}}
+	p := &engine.Plan{Changes: []engine.Change{
+		{Address: "file_block.a", ID: "/f: a", Action: engine.Create, Diff: attrs, TextDiff: diff, Edits: true},
+		{Address: "file_block.b", ID: "/new: b", Action: engine.Create, Diff: attrs, TextDiff: "--- /new\n+++ /new\n@@ -0,0 +1 @@\n+new\n"},
+		{Address: "file_block.c", ID: "/f: c", Action: engine.Create, Diff: attrs, Sensitive: true},
+		{Address: "file_block.d", ID: "/f: d2", OldID: "/f: d1", Action: engine.Replace, OldAction: engine.Delete, Diff: attrs, TextDiff: diff, Edits: true},
+		{Address: "file_block.e", ID: "/f: e", Action: engine.Create, Adopt: true, Diff: attrs, TextDiff: diff, Edits: true},
+	}}
+	var out strings.Builder
+	renderPlan(&out, p)
+	want := `Changes:
+  + file_block.a (/f: a)
+        @@ -1 +1,2 @@
+         old
+        +new
+  + file_block.b (/new: b)
+  + file_block.c (/f: c)
+      content: (sensitive)
+  -/+ file_block.d (/f: d2, replacing /f: d1: deleted)
+  + file_block.e (/f: e), adopting what is there
+      sha256: (none) → "aa"
+        @@ -1 +1,2 @@
+         old
+        +new
+
+Plan: 4 to create, 1 to replace.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
 // A plan that stops at problems does not say that the host matches the config.
 func TestRenderProblemsAlone(t *testing.T) {
 	var out strings.Builder
