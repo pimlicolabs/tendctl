@@ -14,7 +14,7 @@ A systemd unit: its unit file, whether it starts at boot and whether it runs.
 
 A new unit file whose unit does not start is taken back.
 
-Removing it stops, disables and deletes a unit with `unit_file`, and leaves one without it as it is.
+Removing it stops, disables and deletes a unit with `unit_file`, and leaves one without it as it is. When `unit_file` was taken out of the config earlier and tend made the file, that unit is stopped, disabled and deleted too, unless another resource manages the file by then. The plan says what happens.
 
 Works on Linux.
 
@@ -61,7 +61,7 @@ Unit name. Without a suffix, `".service"` is added.
 
 ### `unit_file`
 
-Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place until the resource is removed.
+Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good.
 
 </Attribute>
 
@@ -93,9 +93,10 @@ Manage the unit in this user's service manager (systemctl `--user`) instead of t
 
 What a change to another resource does to this one: list that resource in the
 argument of the action, or name the action in its
-[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire in one
-apply, only the last of them in this order runs, once: it does everything that
-those before it do.
+[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire
+together, only the last of them in this order runs: it does everything that those
+before it do. One that comes [at the end of the
+apply](/docs/reference/meta-arguments/#triggered_by) runs as well.
 
 <Attribute type="list of resources">
 
