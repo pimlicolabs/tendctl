@@ -1064,7 +1064,8 @@ func TestNpmPackageBundledScripts(t *testing.T) {
 	}{
 		{"nothing", `[]`, "", ""},
 		{"install scripts", `[{"pkgid":"b@1.0.0","location":"node_modules/x/node_modules/b","scripts":{"postinstall":"node install.js"}},
-			{"pkgid":"@s/a@2.0.0","location":"node_modules/x/node_modules/o/node_modules/@s/a","scripts":{"preinstall":"true","postinstall":"make"}}]`, none, "  @s/a@2.0.0 (preinstall: true; postinstall: make)\n  b@1.0.0 (postinstall: node install.js)"},
+			{"pkgid":"@s/o@1.0.0","location":"node_modules/x/node_modules/@s/o"},
+			{"pkgid":"@s/a@2.0.0","location":"node_modules/x/node_modules/@s/o/node_modules/@s/a","scripts":{"preinstall":"true","postinstall":"make"}}]`, none, "  @s/a@2.0.0 (preinstall: true; postinstall: make)\n  b@1.0.0 (postinstall: node install.js)"},
 		{"a binding.gyp", `[{"pkgid":"gyp@1.0.0","location":"node_modules/x/node_modules/gyp"}]`, none, "  gyp@1.0.0 (install: node-gyp rebuild)"},
 		{"a binding.gyp that npm does not build", `[{"pkgid":"gyp@1.0.0","location":"node_modules/x/node_modules/gyp","gypfile":false}]`, "", ""},
 		{"other scripts", `[{"pkgid":"b@1.0.0","location":"node_modules/x/node_modules/b","scripts":{"prepare":"tsc","test":"true"}}]`, "", ""},
@@ -1105,6 +1106,24 @@ func TestNpmPackageBundledScripts(t *testing.T) {
 		if _, exists, err := g.Read(c, x); err != nil || exists != (want == "") {
 			t.Errorf("%s: x is there: %v, %v", tc.name, exists, err)
 		}
+	}
+
+	// What a dependency bundles and x does not: npm would run the script when it
+	// installs x, and never when it builds x again.
+	n.set("bundled", `[{"pkgid":"b@1.0.0","location":"node_modules/x/node_modules/@s/o/node_modules/b","scripts":{"install":"true"}}]`)
+	n.set("config", none)
+	npmWriteFile(t, n.modules+"/x/package.json", `{"name":"x","version":"1.0.0"}`)
+	if err := g.Update(c, kept, npmObserved{Version: "2.0.0"}, struct{}{}); err != nil {
+		t.Errorf("rebuild with a dependency's bundle: %v", err)
+	}
+	if got := n.ran(); !slices.Equal(got, []string{npmBundledX, "rebuild --strict-allow-scripts x"}) {
+		t.Errorf("rebuild with a dependency's bundle: %q", got)
+	}
+	if err := g.Update(c, x, npmObserved{Version: "0.9.0"}, struct{}{}); err == nil || !strings.Contains(err.Error(), "\n  b@1.0.0 (install: true)\n") {
+		t.Errorf("update with a dependency's bundle: %v", err)
+	}
+	if got := n.ran(); !slices.Equal(got, []string{npmInstallX, npmCheckX, npmBundledX, config, "uninstall x"}) {
+		t.Errorf("update with a dependency's bundle: %q", got)
 	}
 
 	// npm itself is not asked: it may now be one that does not know the question,

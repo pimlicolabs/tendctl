@@ -563,15 +563,16 @@ func npmLeftOut(c *resource.Ctx, pl npmPlace, npm npmProgram, name, target strin
 	if err := npmRun(c, pl.sc, npm.path, "install", check...); err != nil {
 		return err
 	}
-	return npmBundledScripts(c, pl, npm, name)
+	return npmBundledScripts(c, pl, npm, name, false)
 }
 
 // npmBundledScripts is the error for packages with install scripts among those
 // that the package name, which is installed, and its dependencies bring along
 // (bundleDependencies). npm 12 and later do not run these scripts, whichever
 // packages .npmrc allows, unless all scripts may run, and npmStrict does not
-// tell.
-func npmBundledScripts(c *resource.Ctx, pl npmPlace, npm npmProgram, name string) error {
+// tell. For a rebuild only what the package itself bundles counts: npm never
+// builds the rest again.
+func npmBundledScripts(c *resource.Ctx, pl npmPlace, npm npmProgram, name string, rebuild bool) error {
 	out, err := c.Output(npmCommand(pl.sc, npm.path, "query", `[name="`+name+`"] .bundled`))
 	if err != nil {
 		return err
@@ -590,11 +591,20 @@ func npmBundledScripts(c *resource.Ctx, pl npmPlace, npm npmProgram, name string
 		return err
 	}
 	defer d.Close()
+	at := map[string]bool{}
+	for _, b := range bundled {
+		at[b.Location] = true
+	}
 	var left []string
 	for _, b := range bundled {
 		// Another package can depend on one of this name.
 		dir, ok := strings.CutPrefix(b.Location, "node_modules/"+name+"/")
 		if !ok {
+			continue
+		}
+		// The package bundles all that is in a package it bundles.
+		top, _, _ := strings.Cut(dir, "/node_modules/")
+		if rebuild && !at["node_modules/"+name+"/"+top] {
 			continue
 		}
 		var has []string
@@ -810,7 +820,7 @@ func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, current npmObserved) (err 
 		// The source holds another version than the one there, and the
 		// registry may hold another package of this name.
 		if npm.strict() {
-			if err := npmBundledScripts(c, pl, npm, s.Name); err != nil {
+			if err := npmBundledScripts(c, pl, npm, s.Name, true); err != nil {
 				return err
 			}
 		}

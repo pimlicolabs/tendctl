@@ -1257,7 +1257,7 @@ npm_package "p" {
 // has another version, which a trigger builds again: there npm looks at the
 // scripts of every package in node_modules; a binding.gyp, which npm sees only
 // once it has unpacked the tarball; and a bundled package, whose script npm leaves
-// out and does not tell.
+// out and does not tell, also when it builds the package that bundles it again.
 func TestNpmPackageNpm12(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		nodeInLocal(h)
@@ -1343,8 +1343,9 @@ npm_package "p" {
 }`)
 		}
 		const bundle = npmFiles + "/src/tend-npm-bundle-1.0.0/package/node_modules"
+		const bundles = `,"dependencies":{"tend-npm-post":"1.0.0"},"bundleDependencies":["tend-npm-post"]`
 		h.sh("mkdir -p " + bundle + " && cp -R " + npmFiles + "/src/tend-npm-post-1.0.0/package " + bundle + "/tend-npm-post" +
-			" && " + npmPack("tend-npm-bundle", "1.0.0", `{"tend-npm-bundle":"bin/cmd.js"}`, "1.0.0", `,"dependencies":{"tend-npm-post":"1.0.0"},"bundleDependencies":["tend-npm-post"]`))
+			" && " + npmPack("tend-npm-bundle", "1.0.0", `{"tend-npm-bundle":"bin/cmd.js"}`, "1.0.0", bundles))
 		h.sh(npmPack("tend-npm-gyp", "1.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "1.0.0", "") +
 			" && mkdir -p " + npmFiles + "/src/tend-npm-gyp-2.0.0/package && echo '{\"targets\":[]}' > " + npmFiles + "/src/tend-npm-gyp-2.0.0/package/binding.gyp" +
 			" && " + npmPack("tend-npm-gyp", "2.0.0", `{"tend-npm-gyp":"bin/cmd.js"}`, "2.0.0", "") +
@@ -1370,6 +1371,28 @@ npm_package "p" {
 		if got := s.run("cat " + nm + "/tend-npm-bundle/node_modules/tend-npm-post/ran"); got != "ran\n" {
 			t.Fatalf("bundled: %q", got)
 		}
+		h.apply(h.graph(npm12))
+
+		// A trigger builds again what the package itself bundles, and not what a
+		// dependency of it does: tend-npm-outer depends on tend-npm-bundle.
+		more := `,"dependencies":{"tend-npm-bundle":"file:` + npmFiles + `/tend-npm-bundle-1.0.0.tgz"}`
+		h.sh(npmPack("tend-npm-outer", "1.0.0", `{"tend-npm-outer":"bin/cmd.js"}`, "1.0.0", more) +
+			" && " + npmPack("tend-npm-outer", "2.0.0", `{"tend-npm-outer":"bin/cmd.js"}`, "2.0.0", more) +
+			" && cp -R " + npmFiles + "/src/tend-npm-bundle-1.0.0 " + npmFiles + "/src/tend-npm-bundle-2.0.0" +
+			" && " + npmPack("tend-npm-bundle", "2.0.0", `{"tend-npm-bundle":"bin/cmd.js"}`, "2.0.0", bundles))
+		ran := nm + "/tend-npm-outer/node_modules/tend-npm-bundle/node_modules/tend-npm-post/ran"
+		h.apply(kept("tend-npm-outer", "build_scripts = true", "1"))
+		byHand("tend-npm-outer")
+		s.run("rm " + ran)
+		if got := summary(h.apply(kept("tend-npm-outer", "", "2"))); got != trigger {
+			t.Fatalf("got %s", got)
+		}
+		if npmPresent(h, ran) {
+			t.Fatal("npm rebuild ran the script of what a dependency bundles")
+		}
+		h.apply(kept("tend-npm-bundle", "build_scripts = true", "2"))
+		byHand("tend-npm-bundle")
+		npmRefuses(h, kept("tend-npm-bundle", "", "3"), "tend-npm-post@1.0.0")
 	})
 }
 
