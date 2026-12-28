@@ -741,7 +741,7 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, st
 	if err != nil {
 		return err
 	}
-	if err := convergeEnabled(c, s, change, props); err != nil {
+	if props, err = convergeEnabled(c, s, change, props); err != nil {
 		return err
 	}
 	switch {
@@ -759,38 +759,47 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, st
 	return err
 }
 
-// convergeEnabled sets whether the unit with these properties starts at boot.
-func convergeEnabled(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, props map[string]string) error {
+// convergeEnabled sets whether the unit with these properties starts at boot. It returns
+// them, or those of another unit that has the name now: one that an alias hid, which is
+// gone. That unit is then the one to start at boot, and to run.
+func convergeEnabled(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, props map[string]string) (map[string]string, error) {
 	enabled := startsAtBoot(props)
 	var links *unitLinks
 	if *s.Enabled && change.links {
 		var err error
 		if links, err = lookLinks(c, s, props); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if enabled != *s.Enabled || links != nil && len(links.problems()) > 0 {
 		if links != nil && links.refused != nil {
-			return links.refused
+			return nil, links.refused
 		}
 		if !enabled {
 			if can, err := canEnable(c, s); err != nil {
-				return err
+				return nil, err
 			} else if !can {
-				return errNothingToEnable(s)
+				return nil, errNothingToEnable(s)
 			}
 		}
 		if err := change.setEnabled(c, s, enabled, links); err != nil {
-			return err
+			return nil, err
+		}
+		if links != nil && slices.ContainsFunc(fileNames(s.Name), func(name string) bool { return slices.Contains(links.left, name) }) {
+			props, err := show(c, s)
+			if err != nil {
+				return nil, err
+			}
+			return convergeEnabled(c, s, change, props)
 		}
 	}
 	switch {
 	case links != nil:
-		return links.keep(c, s)
+		return props, links.keep(c, s)
 	case change.links:
-		return removeNamedLinks(c, s) // it has none now
+		return props, removeNamedLinks(c, s) // it has none now
 	}
-	return nil
+	return props, nil
 }
 
 // Update leaves an attribute that cur shows as converged as it is on the
@@ -845,7 +854,7 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 		return err
 	}
 	if boots {
-		if err := convergeEnabled(c, s, &unitChange{links: true}, props); err != nil {
+		if props, err = convergeEnabled(c, s, &unitChange{links: true}, props); err != nil {
 			return err
 		}
 	}
