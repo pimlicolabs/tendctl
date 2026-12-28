@@ -61,6 +61,14 @@ func TestACL(t *testing.T) {
 		if change != c.change || inherit != c.inherit || denied != c.denied {
 			t.Errorf("%q: change %v, inherit %v, denied %v", c.entries, change, inherit, denied)
 		}
+		// By the path, also of a link, which has none.
+		must(t, os.Symlink(d, d+".link"))
+		for path, want := range map[string]bool{d: c.change, d + ".link": false, d + ".none": false} {
+			if got, err := aclLetsChangeAt(path, nil); err != nil || got != want {
+				t.Errorf("%q: %s: change %v, %v", c.entries, path, got, err)
+			}
+		}
+		must(t, os.Remove(d+".link"))
 		// On another file, and off again.
 		to, err := os.OpenFile(f, os.O_RDWR, 0)
 		must(t, err)

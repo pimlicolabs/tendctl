@@ -129,6 +129,11 @@ func TestFileTendMadeIsNotAdopted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	stop := func(t *testing.T, root string) {
+		if err := os.Remove(root + "/up"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
 		name          string
 		host          map[string]string // files made by hand first
@@ -158,6 +163,10 @@ func TestFileTendMadeIsNotAdopted(t *testing.T) {
 			plan: "unit.a_key:delete unit.a:delete repo.a:create"},
 		{name: "one of its files, and no other is there", before: rs{r("unit", "a.key", "v")}, after: rs{r("repo", "a", "v")},
 			plan: "unit.a_key:delete repo.a:create"},
+		{name: "from a service that someone stopped", before: rs{r("svc", "a", "v")}, meanwhile: stop,
+			after: rs{file("/etc/a")}, plan: "svc.a:delete file.f:create"},
+		{name: "from a service that someone stopped, which stays without it", before: rs{r("svc", "a", "v")}, meanwhile: stop,
+			after: rs{r("svc", "a", ""), file("/etc/a")}, plan: "svc.a:update file.f:create"},
 
 		{name: "a file adopted before", host: map[string]string{"/etc/a": byHand}, before: rs{file("/etc/a")},
 			after: rs{onRemove("delete", file("/etc/b")), r("unit", "a", "v")}, plan: "file.f:replace unit.a:create(adopt)", adopted: "unit.a"},
@@ -176,6 +185,15 @@ func TestFileTendMadeIsNotAdopted(t *testing.T) {
 			plan:  "unit.a:replace file.f:create(adopt)", adopted: "file.f"},
 		{name: "a file someone put in the place of what leaves it", before: rs{r("prog", "a", "v")}, meanwhile: theirs,
 			after: rs{file("/etc/a")}, plan: "prog.a:delete file.f:create(adopt)", adopted: "file.f"},
+		{name: "a file someone put in the place of a service's", before: rs{r("svc", "a", "v")}, meanwhile: theirs,
+			after: rs{r("svc", "a", ""), file("/etc/a")}, plan: "file.f:create(adopt)", adopted: "file.f"},
+		{name: "a link to the same text in the place of a service's file", before: rs{r("svc", "a", "v")},
+			meanwhile: func(t *testing.T, root string) {
+				if err := errors.Join(os.Rename(root+"/etc/a", root+"/theirs"), os.Symlink("../theirs", root+"/etc/a")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			after: rs{r("svc", "a", ""), r("lax", "a", "v")}, plan: "lax.a:create(adopt)", adopted: "lax.a"},
 		{name: "a setting until now, with a file someone put there", before: rs{file("/etc/a"), r("unit", "a", "")}, meanwhile: theirs,
 			after: rs{r("unit", "a", "v")}, plan: "file.f:delete unit.a:update(adopt)", adopted: "unit.a"},
 		{name: "a link someone put in its place", before: rs{file("/etc/a")},
@@ -219,6 +237,7 @@ func TestFileTendMadeIsNotAdopted(t *testing.T) {
 				"lax":  laxImpl{disk(false, root+"/etc/KEY")},
 				"prog": progImpl{disk(false, root+"/etc/KEY")},
 				"over": overImpl{disk(false, root+"/etc/KEY")},
+				"svc":  daemonImpl{laxImpl{disk(false, root+"/etc/KEY")}, root + "/up"},
 			} {
 				f.engine.Registry[name] = resource.Define[kvSpec, kvObserved, placedData](name, "", name == "file", impl)
 			}
@@ -466,6 +485,45 @@ func (overImpl) HidesFile(*resource.Ctx, *kvSpec) (bool, error) { return true, n
 func (o overImpl) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
 	live, _, err := o.diskImpl.Read(c, s)
 	return live, err == nil, err
+}
+
+// daemonImpl is laxImpl whose file is that of a service, which runs while there is a
+// file up. Its value is the file's text, and attributes says whether it runs.
+type daemonImpl struct {
+	laxImpl
+	up string
+}
+
+func (d daemonImpl) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	o, exists, err := d.laxImpl.Read(c, s)
+	if s.Value == "" {
+		o.Value = ""
+	}
+	if _, err := os.Stat(d.up); err == nil {
+		o.Attributes = []string{"up"}
+	}
+	return o, exists, err
+}
+
+func (d daemonImpl) Desired(_ *resource.Ctx, s *kvSpec) (kvObserved, error) {
+	return kvObserved{Value: s.Value, Attributes: []string{"up"}}, nil
+}
+
+func (d daemonImpl) Create(c *resource.Ctx, s *kvSpec, _ *kvObserved) (placedData, error) {
+	return placedData{}, d.Update(c, s, kvObserved{}, placedData{})
+}
+
+func (d daemonImpl) Update(c *resource.Ctx, s *kvSpec, _ kvObserved, data placedData) error {
+	return errors.Join(os.WriteFile(d.up, nil, 0o644), d.laxImpl.Update(c, s, kvObserved{}, data))
+}
+
+func (d daemonImpl) FilesUnchanged(_ *resource.Ctx, s *kvSpec, was kvObserved) (bool, error) {
+	path := d.files(s.Key)[0]
+	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+		return false, err
+	}
+	b, err := os.ReadFile(path)
+	return string(b) == was.Value, err
 }
 
 // relink points the link at path to target.

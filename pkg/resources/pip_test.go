@@ -350,7 +350,8 @@ func sameCommand(a, b resource.Command) bool {
 // dry run exits with <dir>/dry.rc; show prints the next file of
 // <dir>/shows, else <dir>/show.txt; uninstall takes the next file of
 // <dir>/gones, else <dir>/gone.json, as the new list. As Python, it prints
-// <dir>/dists.json for pyDistsScript and <dir>/probe.txt for probeScript.
+// <dir>/dists.json for pyDistsScript, <dir>/direct_url.json, if it is there, for
+// directURLScript and <dir>/probe.txt for probeScript.
 // It returns the venv and the log of the arguments it ran with.
 func fakeVenv(t *testing.T) (venv, dir, args string) {
 	t.Helper()
@@ -383,6 +384,7 @@ case "$*" in
   f=$(ls $d/gones | head -n 1)
   if [ -n "$f" ]; then mv $d/gones/$f $d/list.json; else cp $d/gone.json $d/list.json; fi ;;
 "-I -c import json"*) cat $d/dists.json ;;
+"-I -c import os, re, sys"*) cat $d/direct_url.json 2>/dev/null || true ;;
 "-I -c import os,sys"*) cat $d/probe.txt ;;
 *) echo "unexpected: $*" >&2; exit 3 ;;
 esac
@@ -392,7 +394,8 @@ esac
 
 // pipRan is the fake's argument log, without the lists and the probes of
 // its Python's version, which every operation but Desired runs: what was
-// installed, shown or uninstalled, and "dists" for pyDistsScript.
+// installed, shown or uninstalled, "dists" for pyDistsScript and "origin" for
+// directURLScript.
 func pipRan(t *testing.T, args string) []string {
 	t.Helper()
 	b, err := os.ReadFile(args)
@@ -408,6 +411,8 @@ func pipRan(t *testing.T, args string) []string {
 		case l == "-I -m pip list --format json", !strings.HasPrefix(l, "-I "), strings.HasPrefix(l, "-I -c import os,sys"):
 		case strings.HasPrefix(l, "-I -c import json"):
 			out = append(out, "dists")
+		case strings.HasPrefix(l, "-I -c import os, re, sys"):
+			out = append(out, "origin")
 		default:
 			out = append(out, strings.TrimPrefix(l, "-I -m pip "))
 		}
@@ -641,9 +646,29 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	if err := (pipImpl{}).Trigger(c, spec(PipPackageSpec{Name: "six"})); err != nil {
 		t.Fatal(err)
 	}
-	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q --force-reinstall --no-deps --no-cache-dir six==1.17.0"}) {
+	if got := pipRan(t, args); !slices.Equal(got, []string{"origin", "install -q --force-reinstall --no-deps --no-cache-dir six==1.17.0"}) {
 		t.Fatalf("trigger ran %q", got)
 	}
+	// One that a person installed from elsewhere is not taken from the index,
+	// also with another version set, unless source says where from.
+	direct := filepath.Join(dir, "direct_url.json")
+	writeTestFile(t, direct, `{"url": "https://t0ken@github.com/org/six", "vcs_info": {"vcs": "git", "commit_id": "987c", "requested_revision": "v1"}}`)
+	for _, version := range []string{"", "1.16.0", "1.17.0"} {
+		err := (pipImpl{}).Trigger(c, spec(PipPackageSpec{Name: "six", Version: version}))
+		if err == nil || err.Error() != "six was installed from git+https://****@github.com/org/six@v1, which a reinstall by tend would replace with the package of that name on the index: set source, or uninstall it first" {
+			t.Fatalf("trigger, version %q: %v", version, err)
+		}
+		if got := pipRan(t, args); !slices.Equal(got, []string{"origin"}) {
+			t.Fatalf("trigger, version %q ran %q", version, got)
+		}
+	}
+	if err := (pipImpl{}).Trigger(c, spec(PipPackageSpec{Name: "six", Source: "git+https://github.com/org/six@v1"})); err != nil {
+		t.Fatal(err)
+	}
+	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q --force-reinstall --no-deps --no-cache-dir six @ git+https://github.com/org/six@v1"}) {
+		t.Fatalf("trigger with a source ran %q", got)
+	}
+	os.Remove(direct)
 	// Gone, as from a rebuilt venv: installed with its dependencies.
 	list(none)
 	installs(six16)
@@ -844,17 +869,23 @@ func TestPipPackageWhenPythonMoved(t *testing.T) {
 	}
 }
 
-// TestPipPackageNeedsPip: a package pip installs needs the pip_package of its
-// venv's pip, which so comes first and is removed last; one uv installs, and
-// pip itself, need none.
-func TestPipPackageNeedsPip(t *testing.T) {
-	got := PipPackage.Needs(&PipPackageSpec{Venv: "/v", Name: "six", Installer: "pip"})
-	if len(got) != 1 || got[0].Type != PipPackage.Name || got[0].ID != PipPackage.ID(&PipPackageSpec{Venv: "/v", Name: "pip"}) || got[0].What != "the pip it runs" {
-		t.Fatalf("needs %+v", got)
-	}
-	for _, s := range []PipPackageSpec{{Venv: "/v", Name: "six", Installer: "uv"}, {Venv: "/v", Name: "pip", Installer: "pip"}} {
-		if got := PipPackage.Needs(&s); got != nil {
-			t.Fatalf("%+v needs %+v", s, got)
+// TestPipPackageNeeds: a package needs the python_venv of its environment, which
+// can rebuild it, and one that pip installs the pip_package of its venv's pip too,
+// which so come first and are removed last.
+func TestPipPackageNeeds(t *testing.T) {
+	const venv = "/opt/app/venv"
+	env := resource.Need{Type: PythonVenv.Name, ID: PythonVenv.ID(&PythonVenvSpec{Path: venv}), What: "the environment it is in"}
+	pip := resource.Need{Type: PipPackage.Name, ID: PipPackage.ID(&PipPackageSpec{Venv: venv, Name: "pip"}), What: "the pip it runs"}
+	for _, tc := range []struct {
+		name, installer string
+		want            []resource.Need
+	}{
+		{"six", "pip", []resource.Need{env, pip}},
+		{"pip", "pip", []resource.Need{env}},
+		{"six", "uv", []resource.Need{env}},
+	} {
+		if got := PipPackage.Needs(&PipPackageSpec{Venv: venv, Name: tc.name, Installer: tc.installer}); !slices.Equal(got, tc.want) {
+			t.Errorf("%s with %s needs %+v, want %+v", tc.name, tc.installer, got, tc.want)
 		}
 	}
 }

@@ -30,7 +30,7 @@ import (
 
 // Protocol is the version of the protocol, the schema included. tend and a
 // provider work together only when theirs are the same.
-const Protocol = 5
+const Protocol = 6
 
 // Schema describes a provider: what schema.json holds.
 type Schema struct {

@@ -19,7 +19,7 @@ import (
 type DnfRepositorySpec struct {
 	Name           string `hcl:"name" json:"name" doc:"Names the repository, as dnf --repo takes it, and its files: /etc/yum.repos.d/<name>.repo and /etc/pki/rpm-gpg/RPM-GPG-KEY-<name>."`
 	URL            string `hcl:"url" json:"url" doc:"Repository URL: the directory that holds repodata/ (dnf's baseurl). dnf expands $releasever and $basearch in it. It holds no credentials: plans show it."`
-	Key            string `hcl:"key" json:"key" doc:"The ASCII-armored signing key, or several. Keep it in the config, with file(), so it is pinned and reviewed. The rpm keyring trusts each key that has not expired while the repository exists, and holds all this copy says of it, such as a renewal, a revocation or a new subkey."`
+	Key            string `hcl:"key" json:"key" doc:"The ASCII-armored signing key, or several. Keep it in the config, with file(), so it is pinned and reviewed. The rpm keyring trusts each key that has not expired while the repository exists, and holds all this copy says of it, such as a renewal, a revocation or a new subkey. It keeps what earlier copies said too: going back to an older copy does not undo a revocation. To start over, delete the key with rpmkeys --delete, which EL10 and Fedora have; the rpm of EL8 and EL9 does not heed a revocation."`
 	Enabled        *bool  `hcl:"enabled,optional" json:"enabled" doc:"Use the repository in every dnf command; false keeps it for dnf --enablerepo=<name>. Default true."`
 	RepoGPGCheck   bool   `hcl:"repo_gpgcheck,optional" json:"repo_gpgcheck,omitempty" doc:"Also check the signature of the repository's metadata (repodata/repomd.xml.asc) with the key, for repositories that sign it. Default false: dnf checks each package's signature."`
 	ModuleHotfixes bool   `hcl:"module_hotfixes,optional" json:"module_hotfixes,omitempty" doc:"Let its packages replace those of module streams, as nginx.org's and MariaDB's repositories need on EL8. Default false."`
@@ -191,6 +191,15 @@ func (dnfRepoImpl) OwnedFiles(c *resource.Ctx, s *DnfRepositorySpec) ([]string, 
 	return []string{s.repoPath(), s.keyPath()}, nil
 }
 
+// FilesUnchanged: that the rpm keyring lost a key says nothing about the files.
+func (dnfRepoImpl) FilesUnchanged(_ *resource.Ctx, s *DnfRepositorySpec, was dnfRepoObserved) (bool, error) {
+	repo, err := fileHas(s.repoPath(), was.RepoSHA256)
+	if err != nil || !repo {
+		return false, err
+	}
+	return fileHas(s.keyPath(), was.KeySHA256)
+}
+
 func (dnfRepoImpl) Read(c *resource.Ctx, s *DnfRepositorySpec) (dnfRepoObserved, bool, error) {
 	o := dnfRepoObserved{Trusted: []string{}}
 	if err := requireFamily("dnf_repository", "rhel"); err != nil {
@@ -300,6 +309,11 @@ func namesKeyFile(gpgkey, path string) bool {
 	}
 	match, _ := filepath.Match(dnfVar.ReplaceAllString(filepath.Clean(p), "*"), path)
 	return match
+}
+
+// Follows: a key is no longer to be trusted once it has expired.
+func (dnfRepoImpl) Follows() map[string][]string {
+	return map[string][]string{"trusted": {"key"}}
 }
 
 func (dnfRepoImpl) Desired(c *resource.Ctx, s *DnfRepositorySpec) (dnfRepoObserved, error) {

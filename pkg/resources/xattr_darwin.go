@@ -140,14 +140,16 @@ func dropACLs(f *os.File) error {
 	return setACL(f, nil)
 }
 
-// ownWithoutACLs gives the directory f to uid, without an ACL. Both at once: who
-// owned it can set an ACL until it is uid's, and take it back by one that is
-// still there after that.
-func ownWithoutACLs(f *os.File, uid int) error {
-	if err := setSecurity(f, uint32(uid), keepMode, nil); err != nil && !unsupported(err) {
-		return err
+// ownWithACL gives the directory f to uid, with the ACL a, or none. Both at once:
+// who owned it can set an ACL until it is uid's, and take it back by one that is
+// still there after that. A volume can have owners without ACLs, as over NFS: macOS
+// then refuses both, and the owner is set alone.
+func ownWithACL(f *os.File, uid int, a acl) error {
+	err := setSecurity(f, uint32(uid), keepMode, a)
+	if unsupported(err) {
+		return f.Chown(uid, -1)
 	}
-	return nil
+	return err
 }
 
 // defaultACL reports whether what is made in the directory f inherits an ACL.
@@ -164,9 +166,30 @@ const refusedACL = "an ACL that gives other users access to it, or to what root 
 // f or what is in it, which its mode does not show.
 func aclLetsChange(f *os.File) (bool, error) {
 	a, err := aclOf(f)
+	return a.letsChange(), err
+}
+
+func (a acl) letsChange() bool {
 	return a.has(func(kind, flags, rights uint32) bool {
 		return kind == aclPermit && flags&aclOnly == 0 && rights&^aclLooks != 0
-	}), err
+	})
+}
+
+// aclLetsChangeAt is aclLetsChange for what is at path, also a file, not following
+// a link there.
+func aclLetsChangeAt(path string, _ *unix.Stat_t) (bool, error) {
+	p, err := unix.BytePtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	a, err := readACL(path, func(list, buf unsafe.Pointer, size uintptr) unix.Errno {
+		_, _, errno := unix.Syscall6(unix.SYS_GETATTRLIST, uintptr(unsafe.Pointer(p)), uintptr(list), uintptr(buf), size, unix.FSOPT_NOFOLLOW, 0)
+		return errno
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return a.letsChange(), err
 }
 
 // aclDeniesRead reports whether an ACL keeps somebody from reading what is open
