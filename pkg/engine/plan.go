@@ -247,6 +247,9 @@ type item struct {
 	// could not look for (resource.Ctx.Unseen) is adopted, and a resource that
 	// is made again stays what it was.
 	found state.Ownership
+	// takes holds the files that tend made through other records and that the
+	// item makes its own (madeFilesOf).
+	takes map[*state.Record][]string
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, at an address that left the config or now has
 	// another identity.
@@ -361,7 +364,9 @@ type planned struct {
 	// leaving stands for the records that no item goes on with, of types with a
 	// trigger action.
 	leaving []*item
-	kept    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	// kept holds records that are deleted, but stay in the state until the apply
+	// ends (resource.Ctx.Left), or until an item has its turn (awaited).
+	kept []*state.Record
 	// turn is the item that an apply is at, and toRun has those whose trigger action
 	// can still run: all of them, as it runs at the end for what changes after the
 	// turn of one, and then those after the one it is at (lateOrder).
@@ -678,11 +683,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	fileRecords := sync.OnceValue(func() map[string][]*state.Record { return e.fileRecords(c, st) })
-	// made reports whether tend made file, and does not forget it now: each
-	// record of it says so.
-	made := func(file string) bool {
+	// made returns the records of file when tend made it, and does not forget it
+	// now: each of them says so.
+	made := func(file string) []*state.Record {
 		recs := fileRecords()[file]
-		return len(recs) > 0 && !slices.ContainsFunc(recs, func(rec *state.Record) bool { return forgets(rec) || !e.madeFile(c, rec) })
+		if slices.ContainsFunc(recs, func(rec *state.Record) bool { return forgets(rec) || !e.madeFile(c, rec) }) {
+			return nil
+		}
+		return recs
 	}
 
 	if c.Reveal {
@@ -735,20 +743,25 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
 		imports := it.exists && !it.setting && it.imp != nil
 		wasSetting := it.continues() && e.isSetting(c, it.rec)
-		ours := made
-		if adopts && wasSetting {
-			// The files are also tend's when removing the setting would have
-			// deleted them, as a unit file whose unit_file left the config and is
-			// back now.
-			leaves, err := e.leavesValue(names.without(c, it.paths), it.rec)
-			if err != nil {
-				return nil, err
+		if adopts && (!it.continues() || wasSetting) {
+			ours := made
+			if wasSetting {
+				// The files are also tend's when removing the setting would have
+				// deleted them, as a unit file whose unit_file left the config and is
+				// back now. A resource that had them in between made them too: its
+				// record is taken over like any other.
+				leaves, err := e.leavesValue(names.without(c, it.paths), it.rec)
+				if err != nil {
+					return nil, err
+				}
+				if !leaves {
+					ours = func(file string) []*state.Record { return append(slices.Clone(made(file)), it.rec) }
+				}
 			}
-			ours = func(file string) bool { return !leaves || made(file) }
+			it.takes = madeFilesOf(c, it, links, ours)
 		}
-		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, ours)
 		it.ownership, it.found = state.Owned, state.Owned
-		if adopts && !imports && !takesOver {
+		if adopts && !imports && it.takes == nil {
 			it.ownership = state.Adopted
 		}
 		if it.unseen && !it.setting && !it.typ.NeedsImport() && it.imp == nil {

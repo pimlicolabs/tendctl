@@ -337,6 +337,54 @@ func TestLaunchdServicePlistToAFile(t *testing.T) {
 	})
 }
 
+// TestLaunchdServicePlistFromAFile: a plist that goes from a file resource to
+// plist is tend's own, also when an apply fails in between: removing the job then
+// needs no decision. Nor does removing the file, when the old config comes back.
+func TestLaunchdServicePlistFromAFile(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		const label, target, path = "dev.tend.e2e.launchd.between", "system/dev.tend.e2e.launchd.between", daemons + "dev.tend.e2e.launchd.between.plist"
+		dir := h.scratch("between")
+		h.fixture("true", "launchctl bootout --wait "+target+" 2>/dev/null; rm -f "+path)
+		before := h.graph("file \"plist\" {\n  path = \"" + path + "\"\n  content = <<EOT\n" + jobPlist(label, "86071", keepAlive) + "EOT\n}\n" +
+			job(label, "", "  depends_on = [file.plist]"))
+		for _, sleep := range []string{"86071", "86072"} {
+			after := h.graph(`
+exec "prepare" {
+  command      = "test -e ` + dir + `/ready"
+  unless       = "test -e ` + dir + `/ready"
+  irreversible = true
+}
+` + job(label, jobPlist(label, sleep, keepAlive), "  depends_on = [exec.prepare]"))
+			h.sh("rm -f " + dir + "/ready")
+			h.apply(before)
+			for range 2 {
+				h.fails(after, "exec.prepare")
+			}
+			h.process(target, "root", "86071")
+			h.sh("touch " + dir + "/ready")
+			if got := summary(h.apply(after)); strings.Contains(got, "adopt") {
+				t.Fatalf("got %s", got)
+			}
+			h.process(target, "root", sleep)
+			h.apply(h.graph("")) // no decision
+			if got := h.launchdJob(target); got != "unloaded" || h.exists(path) {
+				t.Fatalf("left %s, plist %v", got, h.exists(path))
+			}
+
+			// Back to the old config after the failure, when the job had made the
+			// plist before the file resource did.
+			h.sh("rm -f " + dir + "/ready")
+			h.apply(h.graph(job(label, jobPlist(label, "86071", keepAlive), "")))
+			h.apply(before)
+			h.fails(after, "exec.prepare")
+			if got := summary(h.apply(before)); got != "" {
+				t.Fatalf("the old config: %s", got)
+			}
+			h.apply(h.graph("")) // no decision
+		}
+	})
+}
+
 // TestLaunchdServiceTakenBack: a plist that launchd does not load, or whose
 // program it cannot start, leaves what was there.
 func TestLaunchdServiceTakenBack(t *testing.T) {

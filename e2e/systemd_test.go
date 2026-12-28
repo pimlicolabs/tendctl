@@ -482,6 +482,118 @@ systemd_service "s" {
 	})
 }
 
+// A unit file goes from a file resource to unit_file, and the apply fails in
+// between: tend still knows that it made the file. Whether the service was in the
+// config before or not, and also when it is the service that does not start, it
+// becomes tend's own once an apply works, and goes without a decision. When the
+// apply fails after the service, the file is the service's already.
+func TestSystemdUnitFileFromAFileAfterAFailure(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const path = "/etc/systemd/system/tend-between.service"
+		dir := h.scratch("between")
+		h.fixture("true", "systemctl disable --now tend-between; rm -f "+path+"; systemctl daemon-reload")
+		unit := func(start string) string {
+			return `"[Service]\nType=exec\nExecStart=` + start + `\n[Install]\nWantedBy=multi-user.target\n"`
+		}
+		const same, other = "/usr/bin/sleep 10001", "/usr/bin/sleep 10002"
+		file := `
+file "unit" {
+  path    = "` + path + `"
+  content = ` + unit(same) + `
+}
+
+exec "reload" {
+  command      = "systemctl daemon-reload"
+  unless       = "systemctl cat tend-between"
+  irreversible = true
+  depends_on   = [file.unit]
+}
+`
+		service := `
+systemd_service "s" {
+  name       = "tend-between"
+  depends_on = [exec.reload]
+}
+`
+		// prepare fails until the file ready is there.
+		prepare := func(after string) string {
+			return `
+exec "prepare" {
+  command      = "test -e ` + dir + `/ready"
+  unless       = "test -e ` + dir + `/ready"
+  irreversible = true
+  depends_on   = [` + after + `]
+}
+`
+		}
+		withText := func(start, after string) string {
+			return `
+systemd_service "s" {
+  name       = "tend-between"
+  unit_file  = ` + unit(start) + `
+  depends_on = [` + after + `]
+}
+`
+		}
+		moved := func(start string) string { return prepare("") + withText(start, "exec.prepare") }
+		for _, tc := range []struct {
+			name, before, start string
+			broken              string // what the service has first, which does not start
+		}{
+			{name: "the same text", before: file + service, start: same},
+			{name: "another text", before: file + service, start: other},
+			{name: "a text that does not start", before: file + service, start: other, broken: "/usr/bin/tend-missing"},
+			{name: "a new service", before: file, start: same},
+			{name: "a new service that does not start", before: file, start: other, broken: "/usr/bin/tend-missing"},
+		} {
+			h.sh("rm -f " + dir + "/ready")
+			h.apply(h.graph(tc.before))
+			for range 2 {
+				h.fails(h.graph(moved(tc.start)), "exec.prepare")
+			}
+			// The service that was in the config runs on from the file.
+			if there := tc.before != file; h.exists(path) != there || there && sleeping(h, "tend-between") != "10001" {
+				t.Fatalf("%s: after the failure, the file is there: %v, sleeps for %q", tc.name, h.exists(path), sleeping(h, "tend-between"))
+			}
+			h.sh("touch " + dir + "/ready")
+			if tc.broken != "" {
+				h.fails(h.graph(moved(tc.broken)), "systemd_service.s")
+			}
+			if got := summary(h.apply(h.graph(moved(tc.start)))); strings.Contains(got, "adopt") {
+				t.Fatalf("%s: got %s", tc.name, got)
+			}
+			if got := "/usr/bin/sleep " + sleeping(h, "tend-between"); got != tc.start {
+				t.Fatalf("%s: runs %s", tc.name, got)
+			}
+			h.apply(h.graph("")) // no decision
+			if got := strings.TrimSpace(h.sh("systemctl show -p LoadState --value tend-between")); got != "not-found" || h.exists(path) {
+				t.Fatalf("%s: left: %s", tc.name, got)
+			}
+		}
+
+		// Back to the old config after the failure: only the command that had left
+		// it is new. The file is still the file resource's, also when the service had
+		// made it before that.
+		h.sh("rm -f " + dir + "/ready")
+		for _, first := range []string{withText(same, ""), file + service} {
+			h.apply(h.graph("")) // no decision
+			h.apply(h.graph(first))
+			h.apply(h.graph(file + service))
+			h.fails(h.graph(moved(other)), "exec.prepare")
+			if got := summary(h.apply(h.graph(file + service))); got != "exec.reload:create" {
+				t.Fatalf("the old config, after %q: %s", first, got)
+			}
+		}
+
+		// A failure after the service leaves no removal of the file pending, which
+		// would delete it once the service no longer has the text.
+		h.fails(h.graph(withText(other, "")+prepare("systemd_service.s")), "exec.prepare")
+		if got := summary(h.apply(h.graph(`systemd_service "s" { name = "tend-between" }`))); got != "" || !h.exists(path) || sleeping(h, "tend-between") != "10002" {
+			t.Fatalf("without the text: %s, sleeps for %q", got, sleeping(h, "tend-between"))
+		}
+	})
+}
+
 // A unit file that does not start is taken back: a new unit leaves nothing
 // behind, so the next apply makes it as tend's own, and one that was there
 // runs on from its own file, also when it is tend's or a package's.

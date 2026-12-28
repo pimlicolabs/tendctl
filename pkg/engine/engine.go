@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -249,7 +250,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 			it.change = it.trigger() // by what no plan could see, as recheck finds
 		}
 		if it.change == nil {
-			if err := e.refreshRecord(st, it); err != nil {
+			if err := e.refreshRecord(st, pl, it); err != nil {
 				return pl.plan, stop(err)
 			}
 			continue
@@ -359,8 +360,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 }
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
-// the end of the apply (resource.Ctx.Left). One to forget only moves to the
-// state's forgotten records. What it triggers is owed its action.
+// the end of the apply (resource.Ctx.Left) or to the item that makes its file
+// its own (awaited). One to forget only moves to the state's forgotten records.
+// What it triggers is owed its action.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	if pl.actions[recKey(rec)] == Forget {
 		drop(st, rec)
@@ -402,6 +404,10 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	for _, p := range wanted {
 		delete(c.Leaving, p)
 	}
+	if pl.awaited(rec, pl.turn) {
+		pl.kept = append(pl.kept, rec)
+		return e.Store.Commit(st)
+	}
 	if c.Left {
 		pl.kept = append(pl.kept, rec)
 		if st.Resources[rec.Address] != nil {
@@ -424,6 +430,32 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 		}
 	}
 	return e.Store.Commit(st, rec.Address)
+}
+
+// awaited reports whether an item whose turn comes at step or later makes its
+// own a file that tend made through rec and that is still there. Until that
+// turn only rec says that tend made it, which the next apply must know if this
+// one ends before.
+func (pl *planned) awaited(rec *state.Record, step int) bool {
+	return slices.ContainsFunc(pl.items[step:], func(it *item) bool {
+		return slices.ContainsFunc(it.takes[rec], func(file string) bool {
+			_, err := os.Lstat(file)
+			return err == nil
+		})
+	})
+}
+
+// dropTaken drops the deleted records that stayed for the item alone, now that
+// its own says whose their files are, and returns their addresses.
+func (pl *planned) dropTaken(st *state.State, it *item) []string {
+	var addrs []string
+	for _, rec := range pl.kept {
+		if it.takes[rec] != nil && !pl.awaited(rec, it.at+1) {
+			drop(st, rec)
+			addrs = append(addrs, rec.Address)
+		}
+	}
+	return addrs
 }
 
 // drop takes rec out of the state.
@@ -494,7 +526,7 @@ func (e *Engine) keep(c *resource.Ctx, st *state.State, pl *planned, batch []*it
 			continue
 		}
 		oweFor(st, pl, it)
-		if rerr := e.record(c, st, it, it.ownership, nil, nil, serial(st, it)); rerr != nil {
+		if rerr := e.record(c, st, pl, it, it.ownership, nil, nil, serial(st, it)); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("%s: %w", it.res.Address(), rerr))
 			continue
 		}
@@ -660,7 +692,7 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 				return e.create(c, st, pl, it, changed)
 			}
 		}
-		if err := e.refreshRecord(st, it); err != nil {
+		if err := e.refreshRecord(st, pl, it); err != nil {
 			return err
 		}
 	case ch.Action == Update:
@@ -685,11 +717,11 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 		if c.Started {
 			st.Settle(it.key())
 		}
-		if err := e.record(c, st, it, it.ownership, old.Data, old.Observed, old.Serial); err != nil {
+		if err := e.record(c, st, pl, it, it.ownership, old.Data, old.Observed, old.Serial); err != nil {
 			return err
 		}
 	case ch.Action == Move || ch.Action == Trigger || ch.Action == Import:
-		if err := e.refreshRecord(st, it); err != nil {
+		if err := e.refreshRecord(st, pl, it); err != nil {
 			return err
 		}
 	}
@@ -704,7 +736,7 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 		return err
 	} else if came {
 		c.Logf(leftForPlan, it.id)
-		return e.record(c, st, it, it.ownership, nil, nil, serial(st, it))
+		return e.record(c, st, pl, it, it.ownership, nil, nil, serial(st, it))
 	}
 	data, before, err := t.Create(c, it.spec)
 	if err != nil {
@@ -743,7 +775,7 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	if c.Started {
 		st.Settle(it.key())
 	}
-	if err := e.record(c, st, it, own, data, nil, serial(st, it)); err != nil {
+	if err := e.record(c, st, pl, it, own, data, nil, serial(st, it)); err != nil {
 		return err
 	}
 	return e.pay(c, st, pl, it, changed)
@@ -819,7 +851,7 @@ func (pl *planned) disturbed(it *item, changed map[string]bool) bool {
 // it was meant to be, and the error returned: without the record, the next
 // plan would take tend's own work for what was there before, and the data
 // its removal needs would be lost.
-func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
+func (e *Engine) record(c *resource.Ctx, st *state.State, pl *planned, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
 	// The change is made: it is recorded even when the run was stopped since,
 	// or the next plan would take the resource for one that was there before.
 	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
@@ -857,7 +889,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Lifecycle:      it.res.Lifecycle,
 		Serial:         serial,
 	}
-	return errors.Join(err, e.Store.Commit(st, it.res.Address()))
+	return errors.Join(err, e.Store.Commit(st, append(pl.dropTaken(st, it), it.res.Address())...))
 }
 
 // absentAfter is the error of a resource that Read, right before this, reported
@@ -886,14 +918,14 @@ func (e *Engine) absentAfter(c *resource.Ctx, it *item) error {
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
 // into its record. A record this changes is committed, as a changed
 // resource's is: it holds even when a later resource fails.
-func (e *Engine) refreshRecord(st *state.State, it *item) error {
+func (e *Engine) refreshRecord(st *state.State, pl *planned, it *item) error {
 	rec, changed, err := refreshed(it)
 	if err != nil || !changed {
 		return err
 	}
 	rec.TriggeredBy, rec.TriggerActions = it.sources()
 	*it.rec = rec
-	return e.Store.Commit(st, rec.Address)
+	return e.Store.Commit(st, append(pl.dropTaken(st, it), rec.Address)...)
 }
 
 // sources returns what triggers the item, and the actions, as its record has them
