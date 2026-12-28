@@ -296,8 +296,8 @@ type Setting[S any] interface {
 // Deletes reports whether Delete would delete it now, and changes nothing. A
 // removal that deletes is planned as one, also of a Setting, and prevent_destroy
 // refuses it. The path of a removal that leaves it is then free for a directory
-// that purges (Ctx.Leaving). The plan asks a type that claims its path before c.Managed is complete,
-// so such a type goes by s and data alone.
+// that purges (Ctx.Leaving). The plan asks a type that claims its path before
+// c.Managed is complete, so such a type goes by s and data alone.
 type Deleter[S, D any] interface {
 	Deletes(c *Ctx, s *S, data D) (bool, error)
 }
