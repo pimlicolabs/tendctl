@@ -188,6 +188,10 @@ runs once for what changed, and is not lost:
 - **What tend only adopts,** and finds as the config says, is no change. Taking
   over a host where everything is right restarts nothing.
 
+An action is lost only when tend itself ends on the host in the middle of a change, as
+after a `kill -9` or, when tend manages the machine it runs on, a
+[second Ctrl-C](#stopping-a-run) or a closed terminal. Restart the service yourself then.
+
 tend knows only the changes it makes. After you edit a file by hand, the service
 is reloaded when the next apply puts the file back.
 
@@ -202,6 +206,11 @@ is reloaded when the next apply puts the file back.
 | `?` | It left the config and needs a decision. |
 | `!` | Run its trigger action, such as reloading or restarting a service. |
 | `>` | Record its new name, or that it is now tend's own. The host is not touched. |
+
+For an entry in a shared file or list, such as a `hosts_entry`, a `known_host` or a
+`file_line`, `-/+` removes the old entry before it writes the new one. The plan is made
+before that, so it can say that it adopts tend's own old entry, and its diff can still
+show a part of that.
 
 An action that is due from an earlier apply says since when:
 

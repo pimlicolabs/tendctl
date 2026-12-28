@@ -14,7 +14,7 @@ A launchd job on macOS: its plist, whether launchd loads it at boot or login, an
 
 With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. So is a job that launchd has from another plist than the one on disk. Another plist with the job's label in launchd's directories is a problem too, which an apply leaves to you: launchd loads only one of the two.
 
-Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is.
+Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is. When plist was taken out of the config earlier and tend made the file, that job is unloaded and its file deleted too, unless another resource manages the file by then. The plan says what happens.
 
 Works on macOS.
 
@@ -67,7 +67,7 @@ The job's label, such as `"dev.example.sync"`.
 
 ### `plist`
 
-Content of the job's property list, as XML: /Library/LaunchDaemons/&lt;name>.plist, or `~/Library/LaunchAgents/<name>.plist` with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides. Taken out of the config, it leaves the file in place until the resource is removed.
+Content of the job's property list, as XML: /Library/LaunchDaemons/&lt;name>.plist, or `~/Library/LaunchAgents/<name>.plist` with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good.
 
 </Attribute>
 
