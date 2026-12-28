@@ -255,9 +255,9 @@ func TestLateTriggerAfterAFailure(t *testing.T) {
 	}
 }
 
-// A daemon that the same edit replaces: until the new one is there, the old one's
-// record alone has the list, through any number of applies that fail. It also does
-// when the old one goes first, as a source that it listed leaves the config.
+// A daemon that the same edit replaces: until the new one is there, no record of it
+// has the list, through any number of applies that fail. The old one can be gone by
+// then, as when a source that it listed leaves the config: it is not deleted again.
 func TestLateTriggerOfAReplacedDaemonAfterAFailure(t *testing.T) {
 	mid := func(v string) graph.Resource { return res(t, "mid", "mid", v) }
 	d := func(key string) graph.Resource { return daemon(t, "d", key) }
@@ -276,14 +276,16 @@ func TestLateTriggerOfAReplacedDaemonAfterAFailure(t *testing.T) {
 		{"when it is made, with a renamed source", []string{"create d2", "create d2"}, []graph.Resource{mid("2"), d("d2"), settings}, "svc.d:create kv.settings:update svc.d:delete svc.d:trigger"},
 		{"before the source changes", []string{"update conf"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "kv.conf:update svc.d:delete svc.d:trigger"},
 		{"when it is made and before the source changes", []string{"create d2", "update conf"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "kv.conf:update svc.d:delete svc.d:trigger"},
-		{"when it is made, after another source left", []string{"create d2"}, []graph.Resource{d("d2"), conf(t, "2")}, "svc.d:replace kv.conf:update svc.d:trigger"},
-		{"when it is made, after another source left, twice", []string{"create d2", "create d2"}, []graph.Resource{d("d2"), conf(t, "2")}, "svc.d:create kv.conf:update svc.d:delete svc.d:trigger"},
+		{"when it is made, after another source left", []string{"create d2"}, []graph.Resource{d("d2"), conf(t, "2")}, "svc.d:create kv.conf:update svc.d:trigger"},
+		{"when it is made, after another source left, twice", []string{"create d2", "create d2"}, []graph.Resource{d("d2"), conf(t, "2")}, "svc.d:create kv.conf:update svc.d:trigger"},
 		{"when it is made, after another source left and the old one was forgotten", []string{"create d2", "create d2"}, []graph.Resource{forgets, conf(t, "2")}, "svc.d:create kv.conf:update svc.d:trigger"},
 		{"in the action", []string{"trigger d2"}, []graph.Resource{mid("2"), d("d2"), conf(t, "2")}, "svc.d:trigger"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLateHost(t)
 			h.apply(conf(t, "1"), mid("1"), daemon(t, "d", "d", "kv.conf restart", "kv.mid restart"))
+			deleted := 0
+			h.on["delete d"] = func() { deleted++ }
 			for _, what := range tc.failing {
 				h.fail[what] = "before"
 				h.fails(tc.after...)
@@ -294,6 +296,111 @@ func TestLateTriggerOfAReplacedDaemonAfterAFailure(t *testing.T) {
 			h.runs("restart d2", tc.after...)
 			if h.read["d2"] != h.sources() {
 				t.Errorf("read %q", h.read["d2"])
+			}
+			if deleted > 1 {
+				t.Errorf("deleted the old one %d times", deleted)
+			}
+		})
+	}
+}
+
+// Edits that differ, each in an apply that fails, and the last one in one that works:
+// what the daemon listed when an apply last worked, or in an edit since, still counts.
+func TestLateTriggerAfterDifferentFailures(t *testing.T) {
+	mid, z := res(t, "mid", "mid", "1"), func(v string) graph.Resource { return res(t, "z", "z", v) }
+	for _, on := range []string{graph.OnRemoveDelete, graph.OnRemoveForget} {
+		d := func(key string, by ...string) graph.Resource {
+			r := daemon(t, "d", key, by...)
+			r.Lifecycle.OnRemove = on
+			return r
+		}
+		type edit struct {
+			failing string
+			rs      []graph.Resource
+		}
+		for name, tc := range map[string]struct {
+			first []graph.Resource
+			edits []edit
+		}{
+			"replaced twice, and listed in between": {
+				[]graph.Resource{conf(t, "1"), mid, z("1"), d("d", "kv.mid restart")},
+				[]edit{
+					{"update z", []graph.Resource{conf(t, "1"), mid, d("d2", "kv.conf restart"), z("2")}},
+					{"create d3", []graph.Resource{d("d3"), conf(t, "2"), z("1")}},
+				},
+			},
+			"replaced twice, and more listed in between": {
+				[]graph.Resource{conf(t, "1"), mid, z("1"), d("d", "kv.mid restart")},
+				[]edit{
+					{"update z", []graph.Resource{conf(t, "1"), mid, d("d2", "kv.conf restart", "kv.mid restart"), z("2")}},
+					{"create d3", []graph.Resource{d("d3"), conf(t, "2"), z("1")}},
+				},
+			},
+			"the source renamed once the old one is gone": {
+				[]graph.Resource{conf(t, "1"), mid, d("d", "kv.conf restart", "kv.mid restart")},
+				[]edit{
+					{"create d3", []graph.Resource{d("d3"), conf(t, "2")}},
+					{"create d3", []graph.Resource{d("d3"), res(t, "settings", "conf", "2")}},
+				},
+			},
+			"the daemon out of the config in between": {
+				[]graph.Resource{conf(t, "1"), mid, z("1"), d("d", "kv.conf restart", "kv.mid restart")},
+				[]edit{
+					{"create d3", []graph.Resource{d("d3"), conf(t, "2"), z("1")}},
+					{"update z", []graph.Resource{z("2"), conf(t, "1")}},
+					{"update z", []graph.Resource{z("2"), d("d3"), conf(t, "2")}},
+				},
+			},
+		} {
+			t.Run(name+", "+on, func(t *testing.T) {
+				h := newLateHost(t)
+				h.apply(tc.first...)
+				for _, e := range tc.edits {
+					h.fail[e.failing] = "before"
+					h.fails(e.rs...)
+				}
+				last := tc.edits[len(tc.edits)-1].rs
+				h.runs("restart d3", last...)
+				if h.read["d3"] != h.sources() {
+					t.Errorf("read %q, there is %q", h.read["d3"], h.sources())
+				}
+			})
+		}
+	}
+}
+
+// Once the old daemon is gone and the new one could not be made, a plan says nothing
+// about the old one: tend deleted it itself. What it listed is dropped when the config
+// has no daemon there any more.
+func TestLateTriggerOfADaemonThatIsGone(t *testing.T) {
+	old := daemon(t, "d", "d", "kv.conf restart", "kv.mid restart")
+	for name, tc := range map[string]struct {
+		next []graph.Resource
+		plan string
+	}{
+		"the edit is taken back":                   {[]graph.Resource{conf(t, "1"), daemon(t, "d", "d", "kv.conf restart")}, "svc.d:create"},
+		"nothing says what happens to the old one": {[]graph.Resource{daemon(t, "d", "d2"), conf(t, "1")}, "svc.d:create"},
+		"the daemon leaves the config":             {[]graph.Resource{conf(t, "1")}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newLateHost(t)
+			h.host["d"] = "up" // so tend adopts it
+			h.apply(conf(t, "1"), res(t, "mid", "mid", "1"), old)
+			h.ran()
+			d2 := daemon(t, "d", "d2")
+			d2.Lifecycle.OnRemove = graph.OnRemoveDelete
+			h.fail["create d2"] = "before"
+			h.fails(d2, conf(t, "1"))
+			p := h.plan(tc.next...)
+			if actions(p) != tc.plan || p.HasDrift() || len(p.Problems) > 0 {
+				t.Errorf("planned %s, drift %+v, problems %+v", actions(p), p.Drift, p.Problems)
+			}
+			if tc.plan == "" && !slices.Equal(p.Unrecorded, []string{"svc.d"}) {
+				t.Errorf("unrecorded %v", p.Unrecorded)
+			}
+			h.runs("", tc.next...)
+			if st := h.state(); len(st.Listed) > 0 {
+				t.Errorf("the state still has %+v", st.Listed)
 			}
 		})
 	}
@@ -451,7 +558,7 @@ func TestPlanDifferencesOfTwoChanges(t *testing.T) {
 
 // TestLateAtRandom applies random configs of two sources and two daemons, in any
 // order, with lists that come and go, sources that get another name or path, daemons
-// that are replaced, and failures. The host tells: after an apply that worked, each
+// that are replaced and deleted or forgotten, and failures. The host tells: after an apply that worked, each
 // daemon has read, or run its action after, every change of what it listed, now or
 // until now. A resource that comes after a daemon finds that it has read what it lists
 // now.
@@ -467,7 +574,7 @@ func TestLateAtRandom(t *testing.T) {
 			// it listed as of the last apply that worked, and tried also what one that
 			// failed since had. By its "<type> <key>", missed has when what it has not
 			// read yet changed.
-			daemons := map[string][]string{"svc.a": {"svc da", "svc da2"}, "svc.b": {"svc db", "svc db2"}}
+			daemons := map[string][]string{"svc.a": {"svc da", "svc da2", "svc da3"}, "svc.b": {"svc db", "svc db2", "svc db3"}}
 			known, tried, missed := map[string]map[string]bool{}, map[string]map[string]bool{}, map[string]map[string]int{}
 			for d, keys := range daemons {
 				known[d], tried[d] = map[string]bool{}, map[string]bool{}
@@ -479,7 +586,7 @@ func TestLateAtRandom(t *testing.T) {
 			for step := range 12 {
 				ids := map[string]string{}
 				for _, d := range []string{"svc.a", "svc.b"} {
-					ids[d] = pick(daemons[d][0], daemons[d][0], daemons[d][0], daemons[d][1])
+					ids[d] = pick(daemons[d][0], daemons[d][0], daemons[d][0], daemons[d][1], daemons[d][2])
 				}
 				var rs []graph.Resource
 				for _, k := range []string{"x", "y"} {
@@ -508,7 +615,7 @@ func TestLateAtRandom(t *testing.T) {
 				}
 				daemonOf := func(name string, by []string) graph.Resource {
 					d := daemon(t, name, strings.TrimPrefix(ids["svc."+name], "svc "), by...)
-					d.Lifecycle.OnRemove = graph.OnRemoveDelete // also of one that a failed apply made
+					d.Lifecycle.OnRemove = pick(graph.OnRemoveDelete, graph.OnRemoveDelete, graph.OnRemoveForget) // also of one that a failed apply made
 					return d
 				}
 				rs = append(rs, daemonOf(first, lists()), daemonOf(second, lists("svc."+first)))
@@ -518,7 +625,7 @@ func TestLateAtRandom(t *testing.T) {
 				r.Shuffle(len(rs), func(i, j int) { rs[i], rs[j] = rs[j], rs[i] })
 				clear(h.fail)
 				if r.IntN(2) == 0 {
-					h.fail[pick("create", "update", "trigger", "delete")+" "+pick("x", "y", "x2", "y2", "da", "db", "da2", "db2")] = pick("before", "after")
+					h.fail[pick("create", "update", "trigger", "delete")+" "+pick("x", "y", "x2", "y2", "da", "db", "da2", "db2", "da3", "db3")] = pick("before", "after")
 				}
 
 				// One that a failed create left running has no record. When the config
@@ -608,6 +715,14 @@ func TestLateAtRandom(t *testing.T) {
 				there = map[string]bool{}
 				for _, rec := range allRecords(st) {
 					there[rec.Type+" "+rec.ID] = true
+				}
+				// One that tend forgot is someone else's to remove.
+				for _, c := range p.Changes {
+					for _, k := range daemons[c.Address] {
+						if (c.Action == Forget || c.OldAction == Forget) && k != ids[c.Address] && !there[k] {
+							delete(h.host, strings.TrimPrefix(k, "svc "))
+						}
+					}
 				}
 				for d := range daemons {
 					if err == nil {

@@ -211,10 +211,14 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		return nil
 	}
 	touched := append(rehome(st, pl), takeLifecycles(st, g, pl.items)...)
-	if rehomeDue(st, pl) || len(touched) > 0 {
-		if err := e.Store.Commit(st, touched...); err != nil {
-			return pl.plan, err
-		}
+	owed := rehomeDue(st, pl)
+	if keepListed(st, pl) {
+		err = e.Store.Save(st)
+	} else if owed || len(touched) > 0 {
+		err = e.Store.Commit(st, touched...)
+	}
+	if err != nil {
+		return pl.plan, err
 	}
 	// batch holds the items that were made in one go with the one Apply is
 	// at, and have no record yet: that one, then those whose turn is still to
@@ -346,7 +350,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		rec := st.Resources[it.res.Address()]
 		rec.TriggeredBy, rec.TriggerActions = it.res.TriggeredBy, it.res.TriggerActions
 	}
-	st.Forgotten = nil
+	st.Forgotten, st.Listed = nil, nil
 	settleLeft(st)
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
@@ -355,8 +359,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 }
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
-// the end of the apply (resource.Ctx.Left, onlyLists). One to forget only moves
-// to the state's forgotten records. What it triggers is owed its action.
+// the end of the apply (resource.Ctx.Left). One to forget only moves to the
+// state's forgotten records. What it triggers is owed its action.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	if pl.actions[recKey(rec)] == Forget {
 		drop(st, rec)
@@ -398,7 +402,7 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	for _, p := range wanted {
 		delete(c.Leaving, p)
 	}
-	if c.Left || pl.onlyLists(rec) {
+	if c.Left {
 		pl.kept = append(pl.kept, rec)
 		if st.Resources[rec.Address] != nil {
 			return e.Store.Commit(st)
@@ -420,15 +424,6 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 		}
 	}
 	return e.Store.Commit(st, rec.Address)
-}
-
-// onlyLists reports whether rec alone has what triggered a resource until now
-// (item.listed): its replacement is still to be made, and this apply can fail
-// before that.
-func (pl *planned) onlyLists(rec *state.Record) bool {
-	return len(rec.TriggeredBy) > 0 && slices.ContainsFunc(pl.items, func(it *item) bool {
-		return it.res.Address() == rec.Address && !it.there
-	})
 }
 
 // drop takes rec out of the state.
@@ -901,13 +896,19 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 // until the apply is done: also what the config no longer lists. That can change
 // after the item's turn, and in the next apply when this one fails before.
 func (it *item) sources() (by []string, actions map[string]string) {
-	by, actions = slices.Clip(it.res.TriggeredBy), maps.Clone(it.res.TriggerActions)
-	for _, src := range it.listed {
+	return alsoListed(it.res.TriggeredBy, it.res.TriggerActions, it.listed, it.listedActions)
+}
+
+// alsoListed returns what triggers a resource, and the actions, with what triggered
+// it before and is not among it.
+func alsoListed(now []string, nowActions map[string]string, before []string, beforeActions map[string]string) (by []string, actions map[string]string) {
+	by, actions = slices.Clip(now), maps.Clone(nowActions)
+	for _, src := range before {
 		if slices.Contains(by, src) {
 			continue
 		}
 		by = append(by, src)
-		if a, ok := it.listedActions[src]; ok {
+		if a, ok := beforeActions[src]; ok {
 			if actions == nil {
 				actions = map[string]string{}
 			}
@@ -991,6 +992,28 @@ func rehome(st *state.State, pl *planned) []string {
 		}
 	}
 	return touched
+}
+
+// keepListed notes in the state what listed the items that have no record yet, and
+// reports whether that changed anything. It stays there until an apply is done.
+func keepListed(st *state.State, pl *planned) bool {
+	listed := maps.Clone(st.Listed)
+	for _, it := range pl.items {
+		addr := it.res.Address()
+		delete(listed, addr)
+		if it.continues() || len(it.listed) == 0 {
+			continue
+		}
+		if listed == nil {
+			listed = map[string]state.Triggers{}
+		}
+		listed[addr] = state.Triggers{By: it.listed, Actions: it.listedActions}
+	}
+	if maps.EqualFunc(listed, st.Listed, func(a, b state.Triggers) bool { return slices.Equal(a.By, b.By) && maps.Equal(a.Actions, b.Actions) }) {
+		return false
+	}
+	st.Listed = listed
+	return true
 }
 
 // rehomeDue gives what is owed in the state to the items that setDue found for

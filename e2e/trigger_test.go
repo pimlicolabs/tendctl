@@ -440,7 +440,8 @@ exec "check" {
 // listing its two files, takes one of them away and changes the other, which comes
 // after the service. The new service has no program at first, so that apply fails,
 // after it removed the old one. The next apply starts the new one, and restarts it
-// for the file that it changes then.
+// for the file that it changes then. It does not remove the old one again: on Linux
+// the new one answers to that name too, so that would stop and disable it.
 func TestTriggerTheConfigDropsReplaced(t *testing.T) {
 	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
 		dir := h.scratch("dropped-replaced")
@@ -460,13 +461,15 @@ func TestTriggerTheConfigDropsReplaced(t *testing.T) {
 		want(t, "the old one read", h.reads(dir, "one\n"), "one\n")
 		h.sh("rm " + dir + "/prog " + dir + "/reads && touch " + dir + "/reads")
 
-		after := h.graph(h.reader("tend-dropped-new", dir, "") + file("conf", "two"))
+		const install = "WantedBy=multi-user.target\n"
+		now := strings.Replace(h.reader("tend-dropped-new", dir, ""), install, install+"    Alias=tend-dropped-old.service\n", 1)
+		after := h.graph(now + file("conf", "two"))
 		if _, _, err := h.tryApply(after); err == nil || !strings.Contains(err.Error(), svc) {
 			t.Fatalf("err = %v", err)
 		}
 		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/reads"), "one\n")
 		h.sh(readerProgram(dir))
-		want(t, "the plan", summary(h.apply(after)), strings.ReplaceAll("S:replace file.conf:update S:trigger", "S:", svc+":"))
+		want(t, "the plan", summary(h.apply(after)), strings.ReplaceAll("S:create file.conf:update S:trigger", "S:", svc+":"))
 		want(t, "the new one read", h.reads(dir, "one\ntwo\n"), "one\ntwo\n")
 	})
 }

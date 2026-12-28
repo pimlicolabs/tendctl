@@ -116,8 +116,18 @@ type State struct {
 	// resource whose action it is: it can have no record yet, and while one is
 	// replaced, its address stands for two. Owe and Settle change it.
 	Due map[string]*Due `json:"due,omitempty"`
+	// Listed holds, until an apply is done, what triggered the resources that one
+	// is to make, by their addresses: the record of what such a resource replaces
+	// can be gone before it has its own. A commit does not write it: Save does.
+	Listed map[string]Triggers `json:"listed,omitempty"`
 	// dues are the changes to Due that are not saved yet.
 	dues []dueChange
+}
+
+// Triggers is what Record.TriggeredBy and Record.TriggerActions say.
+type Triggers struct {
+	By      []string          `json:"by"`
+	Actions map[string]string `json:"actions,omitempty"`
 }
 
 // dueChange adds to what is owed to a resource, or, without Due, says that
