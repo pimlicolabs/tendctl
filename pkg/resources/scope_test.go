@@ -26,11 +26,11 @@ func fakeAccounts(t *testing.T, homes map[string]string) {
 	me, err := user.Current()
 	must(t, err)
 	for name, home := range homes {
-		id := uid
+		id, gid := uid, uid+1
 		if name == me.Username { // tend runs its commands as itself
-			id = os.Getuid()
+			id, gid = os.Getuid(), os.Getgid()
 		}
-		body += name + ") echo '" + name + ":x:" + strconv.Itoa(id) + ":" + strconv.Itoa(uid+1) + "::" + home + ":/bin/sh' ;;\n"
+		body += name + ") echo '" + name + ":x:" + strconv.Itoa(id) + ":" + strconv.Itoa(gid) + "::" + home + ":/bin/sh' ;;\n"
 		uid += 10
 	}
 	body += "*) exit 2 ;;\nesac\n"

@@ -25,7 +25,7 @@ type AuthorizedKeySpec struct {
 	User    string   `hcl:"user" json:"user" doc:"User whose ~/.ssh/authorized_keys holds the key. The home directory comes from the passwd database and must exist when the key is added."`
 	Key     string   `hcl:"key" json:"key" doc:"The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(\"alice.pub\"). The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default."`
 	Options []string `hcl:"options,optional" json:"options,omitempty" doc:"Key options, applied by sshd in order, each written as in authorized_keys, such as \"restrict\", \"from=\\\"10.0.0.0/8\\\"\" or \"command=\\\"/usr/local/bin/backup\\\"\". Default none."`
-	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. Excludes options."`
+	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. The plan fails when that takes the last key that logs in root or the user tend connects as. Excludes options."`
 
 	// typ, blob and comment are Key's parts, and fingerprint is its
 	// SHA256 fingerprint, set by Normalize.
@@ -486,37 +486,61 @@ func (s *AuthorizedKeySpec) remove(content []byte) []byte {
 	return out
 }
 
-// logsIn reports whether a line of content holds a key, whichever, that
-// gives a shell: one without a forced command, such as cloud images put on
-// root's keys to turn root logins away.
-func logsIn(content []byte) bool {
-	return slices.ContainsFunc(splitLines(content), func(l string) bool {
+// keyLogin is a way to log in that a line of authorized_keys gives: with the
+// key whose data is blob, or, on a line with cert-authority, only with a
+// certificate that this key signed.
+type keyLogin struct {
+	blob string
+	ca   bool
+}
+
+// logins returns the ways to log in that the lines of content give, whichever
+// keys they hold: each that gives a shell, without a forced command, such as
+// cloud images put on root's keys to turn root logins away.
+func logins(content []byte) []keyLogin {
+	var out []keyLogin
+	for _, l := range splitLines(content) {
 		text := strings.TrimLeft(lineText(l), keyBlanks)
 		if strings.HasPrefix(text, "#") {
-			return false
+			continue
 		}
-		if readsAsKey(text) {
-			return true
+		if blob, ok := readsAsKey(text); ok {
+			out = append(out, keyLogin{blob: blob})
+			continue
 		}
 		opts, rest, ok := cutKeyOptions(text)
-		return ok && readsAsKey(rest) && !slices.ContainsFunc(splitKeyOptions(opts), func(o string) bool {
-			return strings.HasPrefix(strings.ToLower(o), "command=")
-		})
+		if !ok {
+			continue
+		}
+		options := splitKeyOptions(opts)
+		if blob, ok := readsAsKey(rest); ok && !forcesCommand(options) {
+			ca := slices.ContainsFunc(options, func(o string) bool { return strings.EqualFold(o, "cert-authority") })
+			out = append(out, keyLogin{blob, ca})
+		}
+	}
+	return out
+}
+
+// forcesCommand reports whether options have sshd run a command in place of the
+// shell.
+func forcesCommand(options []string) bool {
+	return slices.ContainsFunc(options, func(o string) bool {
+		return strings.HasPrefix(strings.ToLower(o), "command=")
 	})
 }
 
 // readsAsKey reports whether fields starts with a key's type, or another
-// name sshd takes for it (keyTypeAliases), and its data.
-func readsAsKey(fields string) bool {
+// name sshd takes for it (keyTypeAliases), and its data, which it returns.
+func readsAsKey(fields string) (data string, ok bool) {
 	typ, rest := cutKeyField(fields)
-	data, _ := cutKeyField(rest)
+	data, _ = cutKeyField(rest)
 	for own, aliases := range keyTypeAliases {
 		if slices.Contains(aliases, typ) {
 			typ = own
 		}
 	}
 	_, _, err := parseKey(typ + " " + data)
-	return err == nil
+	return data, err == nil
 }
 
 // want is the line the spec keeps in content: the first line holding the
@@ -567,7 +591,7 @@ func (authorizedKeyImpl) Setting(_ *resource.Ctx, s *AuthorizedKeySpec) bool { r
 
 // AuthorizedKey manages a public key in a user's authorized_keys.
 var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, struct{}]("authorized_key",
-	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; the plan fails rather than delete the last key that logs in root or the user tend connects as. Keys that leave the config are deleted before new ones are added, so swapping that last key takes two applies: one with both keys, one with the new key alone. With absent = true, removing it changes no line.",
+	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty. With absent = true, removing it changes no line. The plan fails rather than take the last key that logs in root or the user tend connects as, whether that key leaves the config, is to be absent, gets a command in its options, or gets or loses cert-authority, with which only certificates that it signed log in. A new key beside it does not count until it is on the host, so swapping that last key takes two applies: one that adds the new key, one that takes the old one. To leave no key at all, replace the user's keys in the config with a file that has absent = true and the path of authorized_keys. The keys then stay until it is that file's turn, after what it depends on, and a ~/.ssh that tend created stays.",
 	false, authorizedKeyImpl{})
 
 // DeleteUnused: Delete refuses the last key that logs in, and a later resource
@@ -658,7 +682,9 @@ func (authorizedKeyImpl) Update(c *resource.Ctx, s *AuthorizedKeySpec, current a
 // or on none when absent. For a key to add, the user and home must exist,
 // and ~/.ssh and the file are created when missing; a failure leaves
 // nothing it created. Under absent, a missing user, home, ~/.ssh or file
-// has no line to delete. current is what an update starts from, or nil.
+// has no line to delete. Neither root nor the user tend connects as loses the
+// last key that logs them in. The plan checked that too (Preview); the file can
+// have changed since. current is what an update starts from, or nil.
 func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec, current *authorizedKeyObserved) error {
 	a, ok, err := lookupAccount(c, s.User)
 	switch {
@@ -684,7 +710,13 @@ func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec, current *authorizedKeyOb
 
 // convergeKeyIn is convergeKey in a's home, r.
 func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec, current *authorizedKeyObserved) error {
-	edit := func(old []byte) ([]byte, error) { return s.converge(old, current), nil }
+	edit := func(old []byte) ([]byte, error) {
+		out := s.converge(old, current)
+		if guarded(s.User, loginUser()) && lastLogin(logins(old), logins(out)) {
+			return nil, s.refuseLastKey(filepath.Join(r.Name(), authorizedKeysName), old, out)
+		}
+		return out, nil
+	}
 	if s.Absent {
 		if _, exists, err := readFileIn(r, authorizedKeysName); err != nil || !exists {
 			return err
@@ -707,52 +739,102 @@ func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec, current *authori
 	return nil
 }
 
-// CheckRemovals goes through the removals in order, on the lines the files
-// hold now: the one Delete would refuse (lastLogin) is a problem. Those of
-// keys that left the config run before its new keys are added, however the
-// config swaps them; that of a replaced key runs after.
-func (authorizedKeyImpl) CheckRemovals(c *resource.Ctx, specs []*AuthorizedKeySpec) ([]resource.RemovalCheck, error) {
-	type keysFile struct {
-		path    string
-		content []byte
-		// applied is set once content has the config's keys.
-		applied bool
+// plannedKeys is what a plan knows of an authorized_keys, at path.
+type plannedKeys struct {
+	path string
+	// content has the lines it holds after the part of the plan that was looked
+	// at, and logins those ways to log in of now that they still give.
+	content []byte
+	logins  []keyLogin
+}
+
+// planKeys returns the plannedKeys of user, which this run keeps.
+func planKeys(c *resource.Ctx, user string) (*plannedKeys, error) {
+	files := resource.RunValue[map[string]*plannedKeys](c, "authorized_key planned")
+	if f := (*files)[user]; f != nil {
+		return f, nil
 	}
-	files := map[string]*keysFile{}
+	f := &plannedKeys{}
+	var err error
+	if f.path, f.content, err = readKeys(c, user); err != nil {
+		return nil, err
+	}
+	f.logins = logins(f.content)
+	if *files == nil {
+		*files = map[string]*plannedKeys{}
+	}
+	(*files)[user] = f
+	return f, nil
+}
+
+// change makes content what the file holds, and reports whether that takes the
+// last of its logins.
+func (f *plannedKeys) change(content []byte) (last bool) {
+	after := logins(content)
+	last = lastLogin(f.logins, after)
+	f.content, f.logins = content, keptLogins(f.logins, after)
+	return last
+}
+
+// Preview has nothing to show beyond the attributes. It refuses a change that
+// takes the last key that logs in root or the user tend connects as, by absent
+// or an option. Only the keys that log in now count, without those that the
+// changes before it take: a new key can come after this change, or not at all.
+// CheckRemovals goes on from there.
+func (authorizedKeyImpl) Preview(c *resource.Ctx, s *AuthorizedKeySpec) (resource.Preview, error) {
+	if !guarded(s.User, loginUser()) {
+		return resource.Preview{}, nil
+	}
+	f, err := planKeys(c, s.User)
+	if err != nil {
+		return resource.Preview{}, err
+	}
+	var current *authorizedKeyObserved
+	if ignored(c, "options") { // they stay as the line has them
+		o := observeKey(f.content, s)
+		o.Options = s.options()
+		current = &o
+	}
+	old := f.content
+	if out := s.converge(old, current); f.change(out) {
+		return resource.Preview{}, s.refuseLastKey(f.path, old, out)
+	}
+	return resource.Preview{}, nil
+}
+
+// CheckRemovals goes through the removals in order, on the lines that the
+// changes leave (Preview): the one Delete would refuse (lastLogin) is a problem.
+// Those of keys that left the config run before its new keys are added, however
+// the config swaps them, so these do not count; that of a replaced key runs
+// after. A config that keeps the whole file off the host asks for no key at
+// all, so none is refused then: Delete leaves them to the file's resource.
+func (authorizedKeyImpl) CheckRemovals(c *resource.Ctx, specs []*AuthorizedKeySpec) ([]resource.RemovalCheck, error) {
 	checks := make([]resource.RemovalCheck, len(specs))
 	login := loginUser()
 	for i, s := range specs {
 		if s.Absent || !guarded(s.User, login) {
 			continue
 		}
-		f := files[s.User]
-		if f == nil {
-			f = &keysFile{}
-			var err error
-			if f.path, f.content, err = readKeys(c, s.User); err != nil {
-				return nil, err
-			}
-			files[s.User] = f
+		f, err := planKeys(c, s.User)
+		if err != nil {
+			return nil, err
 		}
-		last := c.RemovedLast["authorized_key "+authorizedKeyImpl{}.ID(s)]
-		if last && !f.applied {
-			f.applied = true
-			for _, d := range c.Declared {
-				if k, ok := d.(*AuthorizedKeySpec); ok && k.User == s.User {
-					f.content = k.converge(f.content, nil)
-				}
-			}
+		if c.Absent[f.path] {
+			continue
 		}
-		out := s.remove(f.content)
-		if lastLogin(f.content, out) {
-			checks[i].Problem = lastKeyRefusal(f.path, s.User) + ". "
-			if last {
-				checks[i].Problem += "Add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")."
-			} else {
-				checks[i].Problem += `Keys that leave the config are deleted before new ones are added, so take two applies: put this key back in the config beside the new one and apply, log in with the new one, then remove this one and apply again. Or forget this one (on_remove = "forget"), which leaves it in the file.`
-			}
+		replaced := c.RemovedLast["authorized_key "+authorizedKeyImpl{}.ID(s)]
+		if replaced {
+			f.logins = logins(f.content)
 		}
-		f.content = out
+		if !f.change(s.remove(f.content)) {
+			continue
+		}
+		checks[i].Problem = lastKeyRefusal("deleting", f.path, s.User) + ". "
+		if replaced {
+			checks[i].Problem += "Add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")."
+		} else {
+			checks[i].Problem += `Keys that leave the config are deleted before new ones are added, so take two applies: put this key back in the config beside the new one and apply, log in with the new one, then remove this one and apply again. Or forget this one (on_remove = "forget"), which leaves it in the file.`
+		}
 	}
 	return checks, nil
 }
@@ -761,17 +843,43 @@ func (authorizedKeyImpl) CheckRemovals(c *resource.Ctx, specs []*AuthorizedKeySp
 // root, or login, the user tend connects as.
 func guarded(user, login string) bool { return user == "root" || user == login }
 
-// lastLogin reports whether going from before to after loses the last key
-// that logs in.
-func lastLogin(before, after []byte) bool { return logsIn(before) && !logsIn(after) }
+// lastLogin reports whether going from before to after loses the last way to
+// log in. One that is new in after does not count: nobody has used it yet.
+func lastLogin(before, after []keyLogin) bool {
+	return len(before) > 0 && len(keptLogins(before, after)) == 0
+}
 
-func lastKeyRefusal(path, user string) string {
-	return fmt.Sprintf("deleting the last key that logs in from %s could lock %s out of the host", path, user)
+// keptLogins returns those of before that after has too.
+func keptLogins(before, after []keyLogin) []keyLogin {
+	return slices.DeleteFunc(slices.Clone(before), func(l keyLogin) bool { return !slices.Contains(after, l) })
+}
+
+// lastKeyRefusal says why what is done to the last key at path is refused.
+func lastKeyRefusal(done, path, user string) string {
+	return fmt.Sprintf("%s the last key that logs in from %s could lock %s out of the host", done, path, user)
+}
+
+// refuseLastKey is the error of a change from old to out that would take the last
+// key at path, and says how to go on. When the key's first line keeps its options,
+// only other lines of the key go.
+func (s *AuthorizedKeySpec) refuseLastKey(path string, old, out []byte) error {
+	const first = ": add another key first, in an apply of its own, and log in with it"
+	switch {
+	case s.Absent:
+		return errors.New(lastKeyRefusal("deleting", path, s.User) + first + ". To leave no key at all, replace this resource with a file that has absent = true and this path")
+	case slices.Equal(observeKey(old, s).Options, observeKey(out, s).Options):
+		return errors.New(lastKeyRefusal("deleting a line of", path, s.User) + first)
+	case forcesCommand(s.Options):
+		return errors.New(lastKeyRefusal("setting command on", path, s.User) + first)
+	}
+	return errors.New(lastKeyRefusal("changing cert-authority on", path, s.User) + first)
 }
 
 // Delete deletes the key's lines, and leaves those that came back since
 // under absent. The file, then ~/.ssh, go when tend created them, they are
-// empty and no resource staying in the config keeps them.
+// empty and no resource staying in the config keeps them. A file that a
+// resource keeps off the host is left to that one as it is: its turn comes
+// after what it depends on, such as another way to log in.
 func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ struct{}) error {
 	r, ok, err := openKeysHome(c, s.User)
 	if err != nil || !ok {
@@ -790,11 +898,16 @@ func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string
 		return err
 	}
 	if exists {
+		path := filepath.Join(r.Name(), authorizedKeysName)
+		if c.Absent[path] {
+			c.Left = true
+			return nil
+		}
 		if !s.Absent {
 			if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
 				out := s.remove(old)
-				if guarded(s.User, login) && lastLogin(old, out) {
-					return nil, errors.New(lastKeyRefusal(filepath.Join(r.Name(), authorizedKeysName), s.User) + ": add another key first, in an apply of its own, or forget it (on_remove = \"forget\")")
+				if guarded(s.User, login) && lastLogin(logins(old), logins(out)) {
+					return nil, errors.New(lastKeyRefusal("deleting", path, s.User) + ": add another key first, in an apply of its own, or forget it (on_remove = \"forget\")")
 				}
 				return out, nil
 			}); err != nil {
