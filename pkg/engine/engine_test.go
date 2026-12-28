@@ -469,6 +469,39 @@ func TestPreviewUnsettled(t *testing.T) {
 	}
 }
 
+// unsettledLast is an unsettledKV that is deleted only once nothing uses it.
+type unsettledLast struct{ unsettledKV }
+
+func (unsettledLast) DeleteLast() {}
+
+// What changes only after the resource is no reason to doubt what its preview
+// finds: here one of the module that it depends on, which goes later.
+func TestPreviewBeforeWhatChangesLater(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, unsettledLast{unsettledKV{f.kv()}})
+	in := func(name string) graph.Resource {
+		r := res(t, name, name, "v1")
+		r.Module = "module.m"
+		return r
+	}
+	svc := func(value string) graph.Resource {
+		r := res(t, "svc", "svc", value)
+		r.DependsOn = []string{"module.m"}
+		return r
+	}
+	watch := res(t, "watch", "watch", "v1")
+	watch.TriggeredBy = []string{"module.m"}
+	f.apply(in("stays"), in("goes"), svc("v1"), watch)
+
+	p := f.plan(in("stays"), svc("v2"), watch)
+	if got, want := actions(p), "kv.svc:update module.m.kv.goes:delete kv.watch:trigger"; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+	if got := p.Changes[0].TextDiff; got != "false" {
+		t.Errorf("told %s", got)
+	}
+}
+
 // triggeredKV records what each trigger is told is ignored.
 type triggeredKV struct {
 	kvImpl
