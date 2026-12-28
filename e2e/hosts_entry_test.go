@@ -636,7 +636,8 @@ file_line "secret" {
 }
 
 // The template's line for the entry's name, ignored, stays when cloud-init
-// comes to render /etc/hosts from it during the apply.
+// comes to render /etc/hosts from it during the apply, and until the config gives
+// the name another address.
 func TestHostsEntryIgnoredTemplateRenderedSince(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if h.shared {
@@ -644,23 +645,29 @@ func TestHostsEntryIgnoredTemplateRenderedSince(t *testing.T) {
 		}
 		tmpl := heInstallTemplate(h)
 		h.sh("echo '10.0.0.77 ign.tend.test' >> " + tmpl)
-		cfg := func(before, after string) *graph.Graph {
-			return h.graph(before + strings.TrimSuffix(heEntry("ign", "10.0.0.50", "ign.tend.test"), "}") + `
+		cfg := func(address, before, after string) *graph.Graph {
+			return h.graph(before + strings.TrimSuffix(heEntry("ign", address, "ign.tend.test"), "}") + `
   depends_on = [` + after + `]
   lifecycle {
     ignore_changes = ["template_lines"]
   }
 }`)
 		}
-		h.apply(cfg("", ""))
+		check := func(hosts, template string) {
+			t.Helper()
+			if got := heTail(h, heHosts, 1)[0]; got != hosts+" ign.tend.test" {
+				t.Errorf("%s has %q", heHosts, got)
+			}
+			if got := heTail(h, tmpl, 1)[0]; got != template+" ign.tend.test" {
+				t.Errorf("the template has %q", got)
+			}
+		}
+		h.apply(cfg("10.0.0.50", "", ""))
 		heEdit(h, heHosts, `s/^10\.0\.0\.50 /10.0.0.51 /`)
-		applyLate(h, cfg(lateExec("mkdir -p /run/cloud-init && echo '{\"manage_etc_hosts\": true}' > "+heCloudConfig, heCloudConfig), "exec.late"))
-		if got := heTail(h, heHosts, 1)[0]; got != "10.0.0.50 ign.tend.test" {
-			t.Errorf("%s has %q", heHosts, got)
-		}
-		if got := heTail(h, tmpl, 1)[0]; got != "10.0.0.77 ign.tend.test" {
-			t.Errorf("the template has %q", got)
-		}
+		h.apply(cfg("10.0.0.50", lateExec("mkdir -p /run/cloud-init && echo '{\"manage_etc_hosts\": true}' > "+heCloudConfig, heCloudConfig), "exec.late"))
+		check("10.0.0.50", "10.0.0.77")
+		h.apply(cfg("10.0.0.60", "", ""))
+		check("10.0.0.60", "10.0.0.60")
 	})
 }
 

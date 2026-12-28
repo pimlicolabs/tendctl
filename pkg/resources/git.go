@@ -281,7 +281,7 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 type GitRepoSpec struct {
 	URL    string `hcl:"url" json:"url" doc:"Repository URL."`
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist. The checkout's directory is made for user, also where they could not make it themselves, with permissions 0755. For others, manage it with a directory resource and refer to its path: an empty directory that belongs to user is cloned into."`
-	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\", unless tag or commit is set."`
+	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. With commit in ignore_changes, only a change of branch, tag or commit moves it. Default \"main\", unless tag or commit is set."`
 	Tag    string `hcl:"tag,optional" json:"tag,omitempty" doc:"Check out this tag's commit, detached, instead of a branch. When the tag is moved in the repository, the next apply follows it. Set only one of branch, tag and commit."`
 	Commit string `hcl:"commit,optional" json:"commit,omitempty" doc:"Check out this commit, detached, instead of a branch: its full ID, 40 (or, in a SHA-256 repository, 64) lowercase hexadecimal digits. Plans do not contact the repository for it. Set only one of branch, tag and commit."`
 	User   string `hcl:"user,optional" json:"user" doc:"Clone and update as this user, who owns the checkout and whose git credentials are used. Root needs a directory that no other user can change. Default \"root\"."`
@@ -418,6 +418,12 @@ func cannotAsk(err error, user string) string {
 		return "unknown: user " + user + " does not exist"
 	}
 	return ""
+}
+
+// Follows: the commit is the latest one of the branch or tag. A new url alone moves
+// no checkout that ignore_changes keeps where it is.
+func (gitRepoImpl) Follows() map[string][]string {
+	return map[string][]string{"commit": {"branch", "tag", "commit"}}
 }
 
 // Desired asks the remote for the commit of the branch or tag; a pinned commit

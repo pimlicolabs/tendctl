@@ -786,7 +786,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		live = it.desired
 	}
 	if prev != nil {
-		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
+		keepIgnored(it.settled, live, prev)
 	}
 	st.Resources[it.res.Address()] = &state.Record{
 		Address:        it.res.Address(),
@@ -855,7 +855,7 @@ func refreshed(it *item) (state.Record, bool, error) {
 	rec.Sensitive, rec.Secrets = it.res.Sensitive, secretsOf(it.res, it.stored)
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
-	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)
+	keepIgnored(it.settled, rec.Observed, it.rec.Observed)
 	before, err := json.Marshal(it.rec)
 	if err != nil {
 		return rec, false, fmt.Errorf("encode state: %w", err)

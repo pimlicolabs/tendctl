@@ -639,6 +639,11 @@ func (pipxImpl) Read(c *resource.Ctx, s *PipxPackageSpec) (pipxObserved, bool, e
 	return observePipx(s, e), true, nil
 }
 
+// Follows: as for a python_venv.
+func (pipxImpl) Follows() map[string][]string {
+	return map[string][]string{"python": {"python"}}
+}
+
 func (pipxImpl) Desired(c *resource.Ctx, s *PipxPackageSpec) (pipxObserved, error) {
 	o := pipxObserved{Version: s.Version, Source: s.Source, IncludeDeps: s.IncludeDeps, Inject: s.Inject}
 	if s.Python == "" {
