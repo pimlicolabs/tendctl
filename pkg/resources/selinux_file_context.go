@@ -174,6 +174,11 @@ func (selinuxFileContextImpl) Read(c *resource.Ctx, s *SELinuxFileContextSpec) (
 	return o, true, nil
 }
 
+// Follows: the loaded policy says which type an alias is.
+func (selinuxFileContextImpl) Follows() map[string][]string {
+	return map[string][]string{"type": {"type"}}
+}
+
 // Desired is the spec's mapping, with an alias resolved to the type it
 // names, as semanage stores it. A path under one of the policy's
 // equivalences fails the plan, as semanage would fail the apply: the

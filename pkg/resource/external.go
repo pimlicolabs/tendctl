@@ -97,7 +97,8 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 
 // CoreOnly names what the type implements that a provider's type cannot: the
 // interfaces through which a type tells the engine about paths and files, what
-// only those need, and NeedsSystemd. Neither Operations nor Traits has them.
+// only those need, Follower and NeedsSystemd. Neither Operations nor Traits has
+// them.
 func (t *Type) CoreOnly() []string {
 	var out []string
 	for _, h := range []struct {
@@ -108,19 +109,23 @@ func (t *Type) CoreOnly() []string {
 		{"Portable", !slices.Equal(t.Systems, linuxAlone)},
 		{"Batcher", t.createBatch != nil},
 		{"Matcher", t.match != nil},
+		{"Deleter", t.deletes != nil},
 		{"Previewer", t.preview != nil},
 		{"Surveyor", t.survey != nil},
 		{"PathKeeper", t.managedPaths != nil},
 		{"FileOwner", t.ownedFiles != nil},
 		{"FileHider", t.hidesFile != nil},
+		{"FileChecker", t.filesUnchanged != nil},
 		{"FileEditor", t.editedFile != nil},
 		{"Placed", t.madeAt != nil},
 		{"SecretKeeper", t.secretPaths != nil},
 		{"ContentGiver", t.givesContent != nil},
 		{"Needer", t.needs != nil},
+		{"Follower", t.follows != nil},
 		{"Concealer", t.conceal != nil},
 		{"IDConcealer", t.concealID != nil},
 		{"KnownByAddress", t.knownByAddress},
+		{"DeleteUnused", t.deleteUnused},
 		{"Refiller", t.refills},
 		{"Redirector", t.redirects},
 		{"NeedsSystemd", t.needsSystemd},

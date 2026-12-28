@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,19 +26,21 @@ func (h *host) tryApply(g *graph.Graph) (p *engine.Plan, logs []string, err erro
 
 // TestTriggerForWhatAPackageStarted installs nginx, whose package starts it on
 // Debian, before tend writes the site it serves: the same apply reloads it, and
-// leaves nothing to do. On the RHEL family tend starts it, and does no more.
+// leaves nothing to do. On the RHEL family tend starts it, and does no more. Then
+// the site moves: nginx refuses two default servers for one port, so the old
+// file has to be gone when it reloads.
 func TestTriggerForWhatAPackageStarted(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.absent("nginx*")
 		h.fixture("rm -rf /etc/nginx", "rm -rf /etc/nginx /var/log/nginx")
 		pkg := map[string]string{"debian": "apt_package", "rhel": "dnf_package"}[h.family]
-		cfg := func(answer string) *graph.Graph {
+		cfg := func(file, answer string) *graph.Graph {
 			return h.graph(pkg + ` "nginx" {
   name = "nginx"
 }
 file "site" {
-  path       = "/etc/nginx/conf.d/tend.conf"
-  content    = "server {\n  listen 8008;\n  return 200 '` + answer + `';\n}\n"
+  path       = "/etc/nginx/conf.d/` + file + `.conf"
+  content    = "server {\n  listen 8008 default_server;\n  return 200 '` + answer + `';\n}\n"
   depends_on = [` + pkg + `.nginx]
 }
 systemd_service "nginx" {
@@ -64,7 +67,7 @@ systemd_service "nginx" {
 			return strings.TrimSpace(h.sh("journalctl -q -b -u nginx -o cat --since -10min | grep -c '^Reloaded ' || true"))
 		}
 
-		p, logs, err := h.tryApply(cfg("one"))
+		p, logs, err := h.tryApply(cfg("app", "one"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,16 +87,397 @@ systemd_service "nginx" {
 		want(t, "the log", logged, wantLog)
 		want(t, "reloads", reloads(), wantReloads)
 		answers("one")
-		if p := h.plan(cfg("one")); !p.Done() || p.HasDrift() {
+		if p := h.plan(cfg("app", "one")); !p.Done() || p.HasDrift() {
 			t.Fatalf("not converged: %+v", p)
 		}
 
 		first := pid()
-		if got := summary(h.apply(cfg("two"))); got != "file.site:update systemd_service.nginx:trigger" {
+		if got := summary(h.apply(cfg("app", "two"))); got != "file.site:update systemd_service.nginx:trigger" {
 			t.Fatalf("got %s", got)
 		}
 		answers("two")
+		if got := summary(h.apply(cfg("web", "three"))); got != "file.site:replace systemd_service.nginx:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		answers("three")
 		want(t, "the main process", pid(), first)
+	})
+}
+
+// TestTriggerAfterAPathChanged: what a file triggers finds it at its new path
+// alone, also after an apply that failed before it deleted the old one. So it is
+// with a file that depends on that one and moves too, though it comes later in
+// the config: its old one goes first, but not before the new one is there.
+func TestTriggerAfterAPathChanged(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("moved")
+		h.sh("mkdir " + dir + "/conf " + dir + "/app")
+		cfg := func(name, between string) *graph.Graph {
+			return h.graph(between + `
+file "site" {
+  path    = "` + dir + "/conf/" + name + `"
+  content = "x"
+}
+exec "reader" {
+  command      = "cd ` + dir + ` && ls conf app > read && test $(ls conf | wc -l) -eq 1"
+  creates      = "` + dir + `/read"
+  undo         = "rm -f ` + dir + `/read"
+  triggered_by = file.site
+}
+file "app" {
+  path       = "` + dir + "/app/" + name + `"
+  content    = "x"
+  depends_on = file.site
+}`)
+		}
+		step := func(name, plan, app string) {
+			t.Helper()
+			want(t, "the plan", summary(h.apply(cfg(name, ""))), plan)
+			want(t, "what the exec read", h.sh("cat "+dir+"/read"), "app:\n"+app+"\nconf:\n"+name+"\n")
+		}
+		step("app.conf", "file.site:create exec.reader:create file.app:create", "")
+		step("web.conf", "file.site:replace file.app:replace exec.reader:trigger", "web.conf\n")
+
+		_, _, err := h.tryApply(cfg("www.conf", `
+exec "between" {
+  command      = "false"
+  creates      = "`+dir+`/never"
+  irreversible = true
+  depends_on   = file.site
+  triggers     = exec.reader
+}`))
+		if err == nil || !strings.Contains(err.Error(), "exec.between") {
+			t.Fatalf("err = %v", err)
+		}
+		want(t, "after the failure", h.sh("ls "+dir+"/conf"), "web.conf\nwww.conf\n")
+		step("www.conf", "file.app:create file.app:delete file.site:delete exec.reader:trigger", "www.conf\n")
+	})
+}
+
+// TestTriggerLetsGoOfWhatIsReplaced: a service runs as a user and in a
+// filesystem that the config replaces. Neither can go before the service has
+// restarted as the new user, in the new filesystem.
+func TestTriggerLetsGoOfWhatIsReplaced(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		dir := h.scratch("held")
+		cfg := func(name string) *graph.Graph {
+			return h.graph(`
+group "app" {
+  name = "tend-` + name + `"
+}
+user "app" {
+  name = group.app.name
+}
+mount "data" {
+  path   = "` + dir + "/" + name + `"
+  source = "tmpfs"
+  fstype = "tmpfs"
+}
+systemd_service "s" {
+  name         = "tend-held"
+  unit_file    = <<-EOT
+    [Service]
+    User=${user.app.name}
+    WorkingDirectory=${mount.data.path}
+    ExecStart=/usr/bin/sleep infinity
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  restarted_by = [group.app, user.app, mount.data]
+}`)
+		}
+		h.apply(cfg("old"))
+		want(t, "the plan", summary(h.apply(cfg("new"))), "group.app:replace user.app:replace mount.data:replace systemd_service.s:update")
+		want(t, "the service runs as", h.sh("ps -o user= -p $(systemctl show -p MainPID --value tend-held)"), "tend-new\n")
+		want(t, "what is left of the old", h.sh("getent passwd tend-old; getent group tend-old; ls "+dir), "new\n")
+	})
+}
+
+// TestTriggerLetsGoAtTheEnd: a service runs as a user that the config replaces, in
+// the edit that stops listing the user and puts the service first. It restarts as
+// the new one at the end of the apply, and the old one goes after that.
+func TestTriggerLetsGoAtTheEnd(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		service := func(more string) string {
+			return `
+systemd_service "s" {
+  name      = "tend-held-late"
+  unit_file = <<-EOT
+    [Service]
+    ExecStart=/usr/bin/sleep infinity
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+` + more + `
+}`
+		}
+		sources := func(name string) string {
+			return `
+user "app" {
+  name = "tend-` + name + `"
+}
+directory "drop_ins" {
+  path = "/etc/systemd/system/tend-held-late.service.d"
+}
+file "drop_in" {
+  path    = "${directory.drop_ins.path}/user.conf"
+  content = "[Service]\nUser=${user.app.name}\n"
+}`
+		}
+		const listed = "  restarted_by = [user.app, file.drop_in]"
+		h.apply(h.graph(sources("old") + service(listed)))
+		runsAs := func() string { return h.sh("ps -o user= -p $(systemctl show -p MainPID --value tend-held-late)") }
+		want(t, "the service runs as", runsAs(), "tend-old\n")
+		want(t, "the plan", summary(h.apply(h.graph(service("")+sources("new")))), "user.app:replace file.drop_in:update systemd_service.s:trigger")
+		want(t, "the service runs as", runsAs(), "tend-new\n")
+		want(t, "what is left of the old", h.sh("getent passwd tend-old || true"), "")
+		// The service goes before its user after the test only when the config orders them.
+		h.apply(h.graph(sources("new") + service(listed)))
+	})
+}
+
+// TestTriggerLetsGoOfDirectories: a service writes in directories that the
+// config moves, makes one again that is gone, and has a filesystem mounted in
+// the first. The old ones can only go once it has restarted with the new ones.
+func TestTriggerLetsGoOfDirectories(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.installGit()
+		h.installVenv()
+		dir := h.scratch("written")
+		h.sh(`cd ` + dir + ` && git init -q --bare -b main origin.git && git clone -q origin.git w 2>/dev/null &&
+git -C w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one && git -C w push -q origin HEAD:main && rm -r w
+cat > serve <<'EOF'
+mkdir -p "$1/mnt" && mount -t tmpfs tmpfs "$1/mnt" || exit
+trap 'umount "$1/mnt"; exit' TERM
+while :; do
+  for d; do mkdir -p "$d/run" && echo x > "$d/run/x"; done
+  sleep 0.05
+done
+EOF`)
+		tar, sum := putArchive(h, "written.tar", tarOf(t, []archiveEntry{{name: "tool", mode: 0o755, body: "tool"}}))
+		cfg := func(name string) *graph.Graph {
+			return h.graph(`
+directory "data" {
+  path = "` + dir + "/data-" + name + `"
+}
+git_repo "src" {
+  url  = "` + dir + `/origin.git"
+  path = "` + dir + "/src-" + name + `"
+}
+git_bare_repo "bare" {
+  path = "` + dir + "/bare-" + name + `"
+}
+python_venv "env" {
+  path = "` + dir + "/env-" + name + `"
+}` + archiveBlock("app", dir+"/app-"+name, tar, sum, 0) + `
+systemd_service "s" {
+  name         = "tend-written"
+  unit_file    = <<-EOT
+    [Service]
+    KillMode=mixed
+    ExecStart=/bin/sh ` + dir + `/serve ${directory.data.path} ${git_repo.src.path} ${git_bare_repo.bare.path} ${python_venv.env.path} ${archive.app.path}
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  restarted_by = [directory.data, git_repo.src, git_bare_repo.bare, python_venv.env, archive.app]
+}`)
+		}
+		writes := func(name string) {
+			t.Helper()
+			h.sh("for i in $(seq 100); do test -e " + dir + "/app-" + name + "/run/x && exit; sleep 0.1; done; systemctl status tend-written; exit 1")
+		}
+		h.apply(cfg("old"))
+		writes("old")
+		want(t, "the plan", summary(h.apply(cfg("new"))),
+			"directory.data:replace git_repo.src:replace git_bare_repo.bare:replace python_venv.env:replace archive.app:replace systemd_service.s:update")
+		writes("new")
+		want(t, "what is there", h.sh("ls "+dir), "app-new\nbare-new\ndata-new\nenv-new\norigin.git\nserve\nsrc-new\n")
+	})
+}
+
+// readerProgram writes the program of a reader.
+func readerProgram(dir string) string {
+	return "printf '#!/bin/sh\\ncat " + dir + "/conf >> " + dir + "/reads\\nexec sleep $1\\n' > " + dir + "/prog && chmod 755 " + dir + "/prog"
+}
+
+// reader is systemd_service.s, or launchd_service.j on a Mac: at each start it adds
+// what conf in dir holds to reads there. It does not start without its program.
+func (h *host) reader(name, dir, more string) string {
+	if h.mac {
+		return job("dev.tend.e2e."+name, strings.Replace(jobPlist("dev.tend.e2e."+name, "86061", keepAlive), "/bin/sleep", dir+"/prog", 1), more)
+	}
+	return `systemd_service "s" {
+  name      = "` + name + `"
+  unit_file = <<-EOT
+    [Service]
+    ExecStartPre=/bin/sh ` + dir + `/prog 0
+    ExecStart=/usr/bin/sleep infinity
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+` + more + `}
+`
+}
+
+// reads is what the reader with this directory has read, once that is read: launchd
+// starts a job after it has loaded it.
+func (h *host) reads(dir, read string) (got string) {
+	h.t.Helper()
+	for range 50 {
+		if got = h.sh("cat " + dir + "/reads"); got == read {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return got
+}
+
+// TestTriggerTheConfigDrops: a service has read the file of a config that no longer
+// says so, in the edit that changes the file, gives its path to a symlink, or gives
+// the file's resource another name. It restarts once, with what the path has then,
+// wherever the config has the service.
+func TestTriggerTheConfigDrops(t *testing.T) {
+	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped")
+		h.sh(readerProgram(dir))
+		svc, service := "systemd_service.s", func(more string) string { return h.reader("tend-dropped", dir, more) }
+		if h.mac {
+			svc = "launchd_service.j"
+		}
+		file := func(name, content string) string {
+			return `file "` + name + `" {
+  path    = "` + dir + `/conf"
+  content = "` + content + `\n"
+}
+`
+		}
+		symlink := `symlink "conf" {
+  path   = "` + dir + `/conf"
+  target = "` + dir + `/other"
+}
+`
+		for _, first := range []bool{true, false} {
+			step := func(what, source, listed, plan, read string) {
+				t.Helper()
+				if listed != "" {
+					listed = "  restarted_by = " + listed + "\n"
+				}
+				cfg := source + service(listed)
+				if first {
+					cfg = service(listed) + source
+				}
+				what = fmt.Sprintf("%s, the service first %v", what, first)
+				want(t, "the plan: "+what, summary(h.apply(h.graph(cfg))), strings.ReplaceAll(plan, "S:", svc+":"))
+				want(t, "the service read: "+what, h.reads(dir, read), read)
+				h.sh("rm " + dir + "/reads")
+				h.sh("touch " + dir + "/reads")
+			}
+			h.sh("echo other > " + dir + "/other")
+			if first {
+				step("made", file("conf", "one"), "file.conf", "file.conf:create S:create", "one\n")
+			} else {
+				step("the old name again", file("conf", "one"), "file.conf", "file.conf:update S:trigger", "one\n")
+			}
+			step("dropped and changed", file("conf", "two"), "", "file.conf:update S:trigger", "two\n")
+			step("as it is", file("conf", "two"), "file.conf", "", "")
+			step("another type", symlink, "", "file.conf:delete symlink.conf:create S:trigger", "other\n")
+			step("the first type again", file("conf", "three"), "file.conf", "symlink.conf:delete file.conf:create S:trigger", "three\n")
+			step("another name", file("settings", "four"), "", "file.settings:update S:trigger", "four\n")
+		}
+	})
+}
+
+// TestTriggerTheConfigDropsFails: an exec no longer lists a file that changes after
+// it, and another one that comes in between needs what the first does. That fails in
+// the apply that changes the file. The next plan has the first exec due, before the
+// other, and its apply works.
+func TestTriggerTheConfigDropsFails(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped-fails")
+		cfg := func(content, listed string) *graph.Graph {
+			return h.graph(`
+exec "reader" {
+  command = "cat ` + dir + `/conf >> ` + dir + `/read"
+  creates = "` + dir + `/read"
+  undo    = "rm -f ` + dir + `/read"
+` + listed + `
+}
+file "conf" {
+  path    = "` + dir + `/conf"
+  content = "` + content + `\n"
+}
+exec "check" {
+  command    = "grep -q ` + content + ` ` + dir + `/read && touch ` + dir + `/checked-` + content + `"
+  creates    = "` + dir + `/checked-` + content + `"
+  undo       = "rm -f ` + dir + `/checked-` + content + `"
+  depends_on = [exec.reader, file.conf]
+}`)
+		}
+		h.apply(cfg("one", "  triggered_by = file.conf"))
+		want(t, "at first", h.sh("cat "+dir+"/read"), "one\n")
+
+		if _, _, err := h.tryApply(cfg("two", "")); err == nil || !strings.Contains(err.Error(), "exec.check") {
+			t.Fatalf("err = %v", err)
+		}
+		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/read"), "two\none\n")
+
+		p := h.apply(cfg("two", ""))
+		if got := summary(p); !strings.HasPrefix(got, "exec.reader:trigger exec.check:") {
+			t.Fatalf("got %s", got)
+		}
+		if c := p.Changes[0]; len(c.Due) != 1 || c.Due["file.conf"].IsZero() {
+			t.Fatalf("due %v", c.Due)
+		}
+		want(t, "at the next apply", h.sh("cat "+dir+"/read"), "one\ntwo\n")
+	})
+}
+
+// TestTriggerTheConfigDropsReplaced: one edit gives a service another name, stops
+// listing its two files, takes one of them away and changes the other, which comes
+// after the service. The new service has no program at first, so that apply fails,
+// after it removed the old one. The next apply starts the new one, and restarts it
+// for the file that it changes then. It does not remove the old one again: on Linux
+// the new one answers to that name too, so that would stop and disable it.
+func TestTriggerTheConfigDropsReplaced(t *testing.T) {
+	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("dropped-replaced")
+		svc := "systemd_service.s"
+		if h.mac {
+			svc = "launchd_service.j"
+		}
+		file := func(name, content string) string {
+			return `file "` + name + `" {
+  path    = "` + dir + "/" + name + `"
+  content = "` + content + `\n"
+}
+`
+		}
+		h.sh(readerProgram(dir))
+		h.apply(h.graph(file("conf", "one") + file("extra", "one") + h.reader("tend-dropped-old", dir, "  restarted_by = [file.conf, file.extra]\n")))
+		want(t, "the old one read", h.reads(dir, "one\n"), "one\n")
+		h.sh("rm " + dir + "/prog " + dir + "/reads && touch " + dir + "/reads")
+
+		const install = "WantedBy=multi-user.target\n"
+		now := strings.Replace(h.reader("tend-dropped-new", dir, ""), install, install+"    Alias=tend-dropped-old.service\n", 1)
+		// The file waits for the first read: launchd starts a job after it has loaded it.
+		after := h.graph(now + `exec "started" {
+  command      = "for i in $(seq 100); do test -s ` + dir + `/reads && exit; sleep 0.1; done; exit 1"
+  unless       = "test -s ` + dir + `/reads"
+  depends_on   = [` + svc + `]
+  irreversible = true
+}
+` + file("conf", "two"))
+		if _, _, err := h.tryApply(after); err == nil || !strings.Contains(err.Error(), svc) {
+			t.Fatalf("err = %v", err)
+		}
+		want(t, "after the failure", h.sh("cat "+dir+"/conf "+dir+"/reads"), "one\n")
+		h.sh(readerProgram(dir))
+		want(t, "the plan", summary(h.apply(after)), strings.ReplaceAll("S:create exec.started:create file.conf:update S:trigger", "S:", svc+":"))
+		want(t, "the new one read", h.reads(dir, "one\ntwo\n"), "one\ntwo\n")
 	})
 }
 

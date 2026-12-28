@@ -638,6 +638,7 @@ func TestPnpmPackageErrors(t *testing.T) {
 		// Removing a package without pnpm fails.
 		h.apply(g)
 		hide()
+		h.unread(g, "pnpm is not installed", "pnpm_package.semver")
 		fails(h.graph(""), `pnpm is needed to remove pnpm_package "tend-tester: semver": remove it before pnpm (depends_on), or forget it with a removed block (on_remove = "forget")`)
 		show()
 		h.apply(h.graph(""))

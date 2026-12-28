@@ -12,7 +12,7 @@ import (
 // another package depends on. The old one goes once the new one is installed:
 // what the new one serves as well stays, and the plan asks nothing about it.
 // When the new one does not serve what a person installed, the old one stays,
-// and the next plan asks.
+// and the next plan asks. What the package triggers finds the new one alone.
 func TestPackageReplaced(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		typ := "apt_package"
@@ -37,19 +37,31 @@ func TestPackageReplaced(t *testing.T) {
 				t.Fatalf("installed: %q, want %q", got, want)
 			}
 		}
+		seen := h.scratch("mta") + "/seen"
+		list := "dpkg -l 'tend-test-mta*' | grep -c ^ii"
+		if h.family == "rhel" {
+			list = "rpm -qa 'tend-test-mta*' | wc -l"
+		}
 		cfg := func(name, lifecycle string) *graph.Graph {
 			return h.graph(typ + ` "mta" {
   name = "` + name + `"
 ` + lifecycle + `
+}
+exec "reader" {
+  command      = "` + list + ` > ` + seen + `"
+  creates      = "` + seen + `"
+  undo         = "rm -f ` + seen + `"
+  triggered_by = ` + typ + `.mta
 }`)
 		}
 		replace := func(name string) {
 			t.Helper()
 			p := h.apply(cfg(name, ""))
-			if got := summary(p); got != typ+".mta:replace" || p.Changes[0].Takes != nil {
+			if got := summary(p); got != typ+".mta:replace exec.reader:trigger" || p.Changes[0].Takes != nil {
 				t.Fatalf("got %s, %+v", got, p.Changes)
 			}
 			installed("tend-test-mailer " + name)
+			want(t, "what the exec saw", h.sh("cat "+seen), "1\n")
 		}
 		h.apply(cfg("tend-test-mta-a", ""))
 		install("tend-test-mailer")
