@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 func TestFileAbsent(t *testing.T) {
@@ -67,6 +68,49 @@ file "nowhere" {
 		if !h.exists(path) {
 			t.Fatal("removing the resource deleted the file")
 		}
+	})
+}
+
+// A line that leaves the config goes right before the file that is absent now, and so
+// after what comes before that. An exec that listed the line reacts to it, although it
+// had its turn: that is no reason to delete the line or the file sooner.
+func TestFileAbsentAfterItsLines(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("absent-lines")
+		conf, ran := dir+"/conf", dir+"/ran"
+		h.sh("echo mine > " + conf)
+		cfg := func(triggeredBy, more string) *graph.Graph {
+			return h.graph(`
+exec "note" {
+  command = "cat ` + conf + ` >> ` + ran + ` 2>/dev/null || echo none >> ` + ran + `"
+  creates = "` + ran + `"
+  undo    = "rm -f ` + ran + `"
+  ` + triggeredBy + `
+}
+` + more)
+		}
+		h.apply(cfg("triggered_by = file_line.l", `
+file_line "l" {
+  path = "`+conf+`"
+  line = "tend"
+}`))
+		want(t, "read at first", h.sh("cat "+ran), "mine\ntend\n")
+
+		// Neither goes while what comes before the file fails.
+		h.sh("rm " + ran + " && touch " + ran)
+		first := func(path string) string {
+			return "file \"first\" {\n  path    = \"" + dir + path + "\"\n  content = \"x\"\n}\n"
+		}
+		gone := "file \"conf\" {\n  path   = \"" + conf + "\"\n  absent = true\n}\n"
+		h.fails(cfg("", first("/none/x")+gone), "file.first", "the parent directory of")
+		want(t, "the file after the failure", h.sh("cat "+conf), "mine\ntend\n")
+
+		p := h.apply(cfg("", first("/x")+gone))
+		want(t, "the plan", summary(p), "file.first:create file_line.l:delete file.conf:create exec.note:trigger")
+		if h.exists(conf) {
+			t.Fatal("the file is still there")
+		}
+		want(t, "read at the end", h.sh("cat "+ran), "none\n")
 	})
 }
 
