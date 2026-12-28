@@ -434,7 +434,13 @@ exec "other" {
 		// Whoever wants no key at all says so of the file, in place of the keys
 		// that tend manages.
 		refused(block("old", akEd25519+" b", absent), "replace this resource with a file that has absent = true and this path")
-		h.apply(h.graph("file \"keys\" {\n  path   = \"" + keys + "\"\n  absent = true\n}\n"))
+		gone := "file \"keys\" {\n  path   = \"" + keys + "\"\n  absent = true\n"
+		// The keys stay until it is the file's turn, also when what it depends on
+		// fails.
+		h.fails(h.graph("file \"first\" {\n  path    = \""+dir+"/none/x\"\n  content = \"x\"\n}\n"+gone+"  depends_on = [file.first]\n}\n"),
+			"file.first", "the parent directory of")
+		holds(akEd25519 + " b\n")
+		h.apply(h.graph(gone + "}\n"))
 		if h.exists(keys) {
 			t.Fatal("authorized_keys not deleted")
 		}

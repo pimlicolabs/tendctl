@@ -70,6 +70,10 @@ file "root_keys" {
 }
 ```
 
+Root's keys stay until it is that file's turn. So list in its `depends_on` what has
+to be there first, such as the key of the user you log in as from then on: when that
+fails, root's keys are still there.
+
 A new user gets a group of the same name. If the config also has that `group`,
 the user must refer to it (`name = group.app.name`) or list it in `depends_on`.
 

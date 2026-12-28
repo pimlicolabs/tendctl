@@ -956,10 +956,23 @@ func TestAuthorizedKeyReplacedByAnAbsentFile(t *testing.T) {
 	h.apply("authorized_key.a:create authorized_key.b:create", key("a", testEd25519, ""), key("b", testRSA, ""))
 	h.fails("To leave no key at all, replace this resource with a file that has absent = true and this path",
 		key("a", testEd25519, `,"absent":true`), key("b", testRSA, `,"absent":true`))
-	gone := h.absent("file", "keys", ".ssh/authorized_keys")
-	h.apply("authorized_key.b:delete authorized_key.a:delete file.keys:create", gone)
-	h.has("")
-	h.converged(gone)
+	// The keys stay until the file's turn: a failure before it locks nobody out.
+	deploy := h.file("deploy", "deploy/x")
+	gone := h.absent("file", "keys", ".ssh/authorized_keys", after("file.deploy"))
+	keys := mustRead(t, filepath.Join(h.dir, ".ssh/authorized_keys"))
+	for range 2 {
+		_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{deploy, gone}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "file.deploy: the parent directory of") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := mustRead(t, filepath.Join(h.dir, ".ssh/authorized_keys")); got != keys {
+			t.Fatalf("after a failure: file %q, want %q", got, keys)
+		}
+	}
+	must(t, os.Mkdir(filepath.Join(h.dir, "deploy"), 0o755))
+	h.apply("authorized_key.b:delete authorized_key.a:delete file.deploy:create file.keys:create", deploy, gone)
+	h.has(".ssh/ deploy/ deploy/x")
+	h.converged(deploy, gone)
 }
 
 // An update changes what differs from current, and keeps the first line's
