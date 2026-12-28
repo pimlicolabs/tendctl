@@ -114,8 +114,8 @@ as the name for `ssh`. They can use `each.key`, the name of the host, and
   set by name, those of a list as it has them.
 - A `for_each` without elements makes no host, and is no error.
 - A file can have several `hosts` blocks, and `host` blocks beside them. A name that
-  two of them give is an error, and so is one that is twice in the list or the JSON of
-  a `for_each`.
+  two of them give is an error, and so is one that is twice in the list, the map or the
+  JSON of a `for_each`.
 
 Everything else treats these hosts as it treats those of a `host` block: `--on`,
 saved plans and `fleet` in configs. The guide shows [how to get them from
@@ -146,8 +146,9 @@ An expression can use `local.<name>` and the
 [functions](/docs/reference/functions/) that configs have. Paths, such as that of
 `file`, are relative to the fleet file. In a [`hosts`](#hosts) block, but not in its
 `for_each`, it can use `each.key` and `each.value` too. It can't use anything else: a
-fleet file has no `var` or `host`, and one block can't read another. Numbers follow [the rule
-for configs](/docs/reference/config-language/#numbers).
+fleet file has no `var` or `host`, and one block can't read another.
+[Numbers](/docs/reference/config-language/#numbers) and the [keys of a
+map](/docs/reference/config-language/#keys-of-a-map) follow the rules for configs.
 
 `env("NAME")` reads the environment of the machine that runs tend, for a secret or
 for a value that changes with every run. When a value needs a variable that is

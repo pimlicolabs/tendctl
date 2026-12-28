@@ -146,6 +146,7 @@ func (r *reader) read() {
 		d.Summary = "a number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
 		r.fail(d)
 	}
+	r.fail(config.RepeatedKeys(file)...)
 	locals := content.Blocks.OfType("locals")
 	for _, b := range locals {
 		attrs, _ := b.Body.JustAttributes() // config.Locals reports what is wrong
@@ -301,14 +302,6 @@ func (r *reader) elements(b block) []declaration {
 			continue
 		}
 		out = append(out, declaration{b, cty.ObjectVal(map[string]cty.Value{"key": key, "value": vals[i]})})
-	}
-	// An object that is written with a key twice has only the last.
-	written := map[string]hcl.Range{}
-	for _, p := range r.pairs(a.Expr) {
-		if prev, ok := written[p.name]; ok && validHostName(p.name) {
-			r.errorf(p.key, "host %q is already declared at %s", p.name, line(prev))
-		}
-		written[p.name] = p.key
 	}
 	return out
 }

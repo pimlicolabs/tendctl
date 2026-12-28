@@ -642,12 +642,7 @@ func (u use) keyIn(f *frame, l *loader, d *decl, each cty.Value) (string, bool) 
 	if diags.HasErrors() {
 		return "", false
 	}
-	v, _ = v.Unmark()
-	v, err := convert.Convert(v, cty.String)
-	if err != nil || v.IsNull() || !v.IsKnown() {
-		return "", false
-	}
-	return v.AsString(), true
+	return keyText(v)
 }
 
 // item is what a declaration makes for one key of its for_each, or all that it
