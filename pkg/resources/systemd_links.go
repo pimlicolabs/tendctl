@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -23,6 +24,7 @@ import (
 // tend keeps which links the sections named (namedLinks).
 type unitLinks struct {
 	unit string // the name that systemd has for the unit: the config can have an alias
+	file string // where the links lead
 	// was and now are what tend keeps of the links until they are right, and then. was
 	// is nil when it keeps nothing yet, and now when the sections name no link: those
 	// there are stay then, as the unit would not start at boot without them.
@@ -51,7 +53,7 @@ type namedLinks struct {
 // lookLinks compares the links of a unit that is, or is to be, enabled. props are what
 // show says of it.
 func lookLinks(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) (*unitLinks, error) {
-	l := &unitLinks{unit: cmp.Or(props["Id"], s.Name)}
+	l := &unitLinks{unit: cmp.Or(props["Id"], s.Name), file: props["FragmentPath"]}
 	text, err := unitFiles(c, s)
 	if resource.Interrupted(err) {
 		return nil, err
@@ -128,6 +130,51 @@ func (l *unitLinks) problems() []string {
 	return out
 }
 
+// makeMissing makes the links that are missing, and no other: systemctl enable would
+// also enable the units that Also= names, which someone can have disabled since, and take
+// an alias back that another unit has by now. So systemctl does it only when Also=
+// changed, or to say why it refuses the section.
+func (l *unitLinks) makeMissing(c *resource.Ctx, s *SystemdServiceSpec) error {
+	for _, path := range l.missing {
+		if err := makeLink(c, s, path, l.file); err != nil {
+			return err
+		}
+	}
+	if l.also || l.refused {
+		dirs, err := linkDirs(s)
+		if err != nil {
+			return err
+		}
+		before := linksIn(dirs[0])
+		_, err = s.systemctl(c, "enable", "--force", l.unit)
+		after := linksIn(dirs[0])
+		for path, target := range before {
+			if after[path] != target {
+				err = errors.Join(err, makeLink(c, s, path, target))
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := s.systemctl(c, "daemon-reload") // enable alone does it by itself
+	return err
+}
+
+// removeLeft removes the links that are left of an earlier section.
+func (l *unitLinks) removeLeft(c *resource.Ctx, s *SystemdServiceSpec) error {
+	if len(l.left) == 0 {
+		return nil
+	}
+	for _, path := range l.left {
+		if err := removeLink(c, s, path); err != nil {
+			return err
+		}
+	}
+	_, err := s.systemctl(c, "daemon-reload")
+	return err
+}
+
 // keep records the links, once they are right.
 func (l *unitLinks) keep(c *resource.Ctx, s *SystemdServiceSpec) error {
 	if l.now == nil {
@@ -194,6 +241,29 @@ func findLink(unit string, dirs []string, path string) (there, own bool) {
 		}
 	}
 	return there, false
+}
+
+// makeLink makes a link that enables a unit, in the place of one that leads to another
+// unit, but not of a file. What is in a home is made as the user.
+func makeLink(c *resource.Ctx, s *SystemdServiceSpec, path, target string) error {
+	dirs, err := linkDirs(s)
+	if err != nil {
+		return err
+	}
+	path = filepath.Join(dirs[0], path)
+	if fi, err := lstatPlain(path); err != nil {
+		return err
+	} else if fi != nil && fi.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%s is to be a link to %s, but is a file", path, target)
+	}
+	if s.User == "" {
+		return errors.Join(removeFile(path), os.MkdirAll(filepath.Dir(path), 0o755), os.Symlink(target, path))
+	}
+	if _, err := c.Run(resource.Command{Name: "mkdir", Args: []string{"-p", "--", filepath.Dir(path)}, User: s.User}); err != nil {
+		return err
+	}
+	_, err = c.Run(resource.Command{Name: "ln", Args: []string{"-sfT", "--", target, path}, User: s.User})
+	return err
 }
 
 // removeLink removes a link that enables the unit, and its directory when that is empty

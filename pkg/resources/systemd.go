@@ -19,7 +19,7 @@ import (
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
 	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed."`
-	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes. Any other stays, such as one made by hand, and so do all of them when no section names one. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
@@ -119,7 +119,7 @@ func (s *SystemdServiceSpec) run(c *resource.Ctx, env []string, tool string, arg
 
 // show reads the properties that say what the unit is and does.
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
-	return s.properties(c, s.Name, "Id,LoadState,UnitFileState,ActiveState,Type,Names,DropInPaths,NeedDaemonReload")
+	return s.properties(c, s.Name, "Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload")
 }
 
 // properties reads properties of any unit. With SELinux, systemd denies access
@@ -555,7 +555,13 @@ var alsoLines = regexp.MustCompile(`(?m)^[ \t]*Also[ \t]*=(?:.*\\\n)*.*$`)
 // An alias of the unit's own name does not count, as it starts nothing. systemd 239
 // makes a link for it, for which the file has to be out of the way, where a
 // package's is. Newer ones make none.
+//
+// The name of the unit can be from a user's service manager, which the user can
+// replace, while root writes a file by it here.
 func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string, error) {
+	if filepath.Base(unit) != unit || strings.HasPrefix(unit, "-") {
+		return nil, fmt.Errorf("%q is not the name of a unit", unit)
+	}
 	root, err := os.MkdirTemp("", "tend-unit-")
 	if err != nil {
 		return nil, err
@@ -606,23 +612,22 @@ func linksIn(dir string) map[string]string {
 }
 
 // setEnabled enables or disables the unit, and records how to undo what that
-// does to the links. One that is enabled gets the links that its files name, also
-// where one leads to another unit, such as an alias that moves. Only then do
-// those go that are left of an earlier section, so that it starts at boot also when
-// tend is killed in between. Without links, the links there are stay.
+// does to the links. One that is enabled gets the links that its files name, and only
+// then do those go that are left of an earlier section, so that it starts at boot also
+// when tend is killed in between. Without links, the links there are stay.
 func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was bool, links *unitLinks) error {
 	before := linksIn(unitDir)
-	args := []string{"enable", s.Name}
-	if !*s.Enabled {
-		args = []string{"disable", s.Name}
-	} else if was {
-		args = []string{"enable", "--force", links.unit}
+	var err error
+	switch {
+	case !*s.Enabled:
+		_, err = s.systemctl(c, "disable", s.Name)
+	case !was:
+		_, err = s.systemctl(c, "enable", s.Name)
+	default:
+		err = links.makeMissing(c, s)
 	}
-	_, err := s.systemctl(c, args...)
 	if err == nil && links != nil {
-		for _, path := range links.left {
-			err = errors.Join(err, removeLink(c, s, path))
-		}
+		err = links.removeLeft(c, s)
 	}
 	after := linksIn(unitDir)
 	ch.undo = func() error {
@@ -634,8 +639,7 @@ func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was boo
 		}
 		for path, target := range before {
 			if after[path] != target {
-				path = filepath.Join(unitDir, path)
-				errs = append(errs, os.MkdirAll(filepath.Dir(path), 0o755), os.Symlink(target, path))
+				errs = append(errs, makeLink(c, s, path, target))
 			}
 		}
 		return errors.Join(errs...)

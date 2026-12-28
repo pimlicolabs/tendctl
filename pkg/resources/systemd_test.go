@@ -96,7 +96,7 @@ func TestDaemonReload(t *testing.T) {
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
-	const props = "show x.service -p Id,LoadState,UnitFileState,ActiveState,Type,Names,DropInPaths,NeedDaemonReload"
+	const props = "show x.service -p Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
 	const section = "is-enabled x.service, cat x.service, --root=/ enable x.service"
 	for _, k := range []struct {
 		name      string
