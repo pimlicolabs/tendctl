@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -620,20 +621,7 @@ func TestPnpmSetAside(t *testing.T) {
 	npmWriteFile(t, bin+"/other", "other")
 	npmWriteFile(t, bin+"/"+keptPrefix+"killed", "killed")
 	npmWriteFile(t, bin+"/"+keptPrefix+"other", "other's")
-	look := func() string {
-		t.Helper()
-		entries, err := os.ReadDir(bin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out []string
-		for _, e := range entries {
-			content, _ := os.ReadFile(filepath.Join(bin, e.Name()))
-			to, _ := os.Readlink(filepath.Join(bin, e.Name()))
-			out = append(out, e.Name()+"="+to+string(content))
-		}
-		return strings.Join(out, " ")
-	}
+	look := func() string { return pnpmLook(t, bin) }
 	was := look()
 	if err := p.setAside(c, bin, []string{"-mine", "other"}); err == nil || err.Error() != bin+"/.tend-kept-other was at "+bin+"/other before an interrupted run, and another program is there now: move one of them elsewhere first" {
 		t.Fatalf("err = %v", err)
@@ -665,6 +653,85 @@ func TestPnpmSetAside(t *testing.T) {
 	}
 	if got, want := look(), "-mine=mine .tend-kept-other=other's dir= killed=killed link=/nowhere other=other pnpm=otherother"; got != want {
 		t.Fatalf("after a failure: %s, want %s", got, want)
+	}
+}
+
+// pnpmLook shows what is in the directory bin.
+func pnpmLook(t *testing.T, bin string) string {
+	t.Helper()
+	entries, err := os.ReadDir(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		content, _ := os.ReadFile(filepath.Join(bin, e.Name()))
+		to, _ := os.Readlink(filepath.Join(bin, e.Name()))
+		out = append(out, e.Name()+"="+to+string(content))
+	}
+	return strings.Join(out, " ")
+}
+
+// A run that is stopped while it copies pnpm never has the part for the copy:
+// after a Ctrl-C all is back as it was, and after a kill the next removal
+// does that.
+func TestPnpmSetAsideStopped(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// run makes the context of the run. The end of one without
+		// WithInterrupt kills the script, and nothing runs after it, as when
+		// tend is killed.
+		run  func(context.Context) context.Context
+		back bool
+	}{
+		{"interrupted", resource.WithInterrupt, true},
+		{"killed", func(ctx context.Context) context.Context { return ctx }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin, tools := t.TempDir(), t.TempDir()
+			npmWriteFile(t, bin+"/mine", "mine")
+			npmWriteFile(t, bin+"/pnpm", "whole")
+			was := pnpmLook(t, bin)
+			onPath(t, tools)
+			fakeTool(t, tools, "cp", `for to; do :; done
+printf part > "$to"
+touch `+tools+`/half
+sleep 60
+`)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				for ctx.Err() == nil {
+					if _, err := os.Stat(tools + "/half"); err == nil {
+						cancel()
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+			p := pnpm{sc: scope{Owner: account{Name: goCurrentUser(t)}}}
+			if err := p.setAside(&resource.Ctx{Context: tt.run(ctx)}, bin, []string{"mine", "pnpm"}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v", err)
+			}
+			if got, _ := os.ReadFile(bin + "/pnpm"); string(got) != "whole" {
+				t.Fatalf("pnpm is %q", got)
+			}
+			if got := pnpmLook(t, bin); tt.back && got != was {
+				t.Fatalf("after the stop: %s, was %s", got, was)
+			}
+			if err := os.Remove(tools + "/cp"); err != nil {
+				t.Fatal(err)
+			}
+			c := &resource.Ctx{Context: context.Background()}
+			if err := p.setAside(c, bin, []string{"pnpm"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(os.Remove(bin+"/pnpm"), p.putBack(c, bin, []string{"pnpm"})); err != nil {
+				t.Fatal(err)
+			}
+			if got := pnpmLook(t, bin); got != was {
+				t.Fatalf("after the next removal: %s, was %s", got, was)
+			}
+		})
 	}
 }
 

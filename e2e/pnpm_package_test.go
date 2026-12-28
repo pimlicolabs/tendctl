@@ -1278,7 +1278,7 @@ func TestPnpmPackageNamesOfPnpm(t *testing.T) {
 		if got := h.sh("readlink " + bin + "/pnpm; " + bin + "/pnpx"); got != pnpm+"\nmine\n" {
 			t.Fatalf("removed: %q, %s", got, h.sh("ls -lA "+bin))
 		}
-		for _, f := range []string{"pn", "pnx", "tend-pnpm-core-a", ".tend-kept-pnpm", ".tend-kept-pnpx"} {
+		for _, f := range []string{"pn", "pnx", "tend-pnpm-core-a", ".tend-kept-pnpm", ".tend-kept-pnpx", ".tend-copy-pnpm"} {
 			if h.exists(bin + "/" + f) {
 				t.Errorf("%s is left", f)
 			}

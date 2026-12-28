@@ -486,23 +486,28 @@ func (p pnpm) setAside(c *resource.Ctx, bin string, cmds []string) error {
 	return nil
 }
 
+// pnpmCopy is the name of a copy of pnpm that is being made. It gets the name
+// under which it waits once it is whole: a run that is stopped meanwhile leaves
+// nothing that putBack, or the next run, takes for the program.
+const pnpmCopy = ".tend-copy-pnpm"
+
 // setAsideScript has the directory in $1, and the names after it. The pnpm there
 // is the one that tend runs meanwhile, so it stays, and a copy waits.
 const setAsideScript = `cd "$1" || exit
 shift
 for cmd; do
-	aside="` + keptPrefix + `$cmd"
-	if [ "$cmd" != pnpm ]; then
-		mv -f "./$cmd" "$aside" || exit
-	elif ! cp -pRP ./pnpm "$aside"; then
-		rm -rf "$aside"
-		exit 1
+	from=./$cmd
+	if [ "$cmd" = pnpm ]; then
+		from=` + pnpmCopy + `
+		rm -rf "$from" && cp -pRP ./pnpm "$from" || exit
 	fi
+	mv -f "$from" "` + keptPrefix + `$cmd" || exit
 done`
 
 // putBack gives what waits aside in the directory bin its name back: the
 // programs cmds, which this run set aside, whatever pnpm has put there since, and
-// those that a killed run left when nothing is there.
+// those that a killed run left when nothing is there. It deletes a copy that was
+// not finished.
 func (p pnpm) putBack(c *resource.Ctx, bin string, cmds []string) error {
 	if bin == "" {
 		return nil
@@ -516,6 +521,7 @@ const putBackScript = `cd "$1" 2>/dev/null || exit 0
 shift
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 failed=0
+rm -rf ` + pnpmCopy + ` || failed=1
 for cmd; do
 	if there "` + keptPrefix + `$cmd"; then rm -f "./$cmd" || failed=1; fi
 done
