@@ -362,7 +362,9 @@ systemd_service "s" {
 func TestSystemdUnitFileToAFile(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const path = "/etc/systemd/system/tend-outlined.service"
-		const clean = "systemctl disable --now tend-outlined 2>/dev/null; rm -f " + path + " /etc/systemd/system/multi-user.target.wants/tend-outlined.service; systemctl daemon-reload; systemctl reset-failed tend-outlined 2>/dev/null; true"
+		// The unit can run without its file by now. Then systemd 255 refuses "disable --now",
+		// and 239 a stop before it has reloaded.
+		const clean = "systemctl daemon-reload; systemctl stop tend-outlined 2>/dev/null; systemctl disable tend-outlined 2>/dev/null; rm -f " + path + " /etc/systemd/system/multi-user.target.wants/tend-outlined.service; systemctl daemon-reload; systemctl reset-failed tend-outlined 2>/dev/null; ! systemctl is-active tend-outlined"
 		h.fixture("true", clean)
 		file := `
 file "unit" {
