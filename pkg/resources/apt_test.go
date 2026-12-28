@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -407,8 +408,8 @@ Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 // fakeApt puts dpkg-query, apt-cache, apt-get and apt-mark first on PATH.
 // Each logs "<tool> <args>" to the returned log. dpkg-query prints the file
 // dpkg-query.out of dir, exiting 1 when it is empty; apt-cache prints
-// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out
-// and apt-mark showmanual manual.out.
+// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out,
+// apt-mark showmanual manual.out and apt-mark showauto auto.out.
 // apt-get install and remove fail while dir has a file "fail", and make
 // after.out, if there, what dpkg-query prints.
 // Other runs print nothing.
@@ -420,20 +421,28 @@ func fakeApt(t *testing.T) (dir, log string) {
 		"dpkg-query": `test -s "$D/dpkg-query.out" || exit 1; cat "$D/dpkg-query.out"`,
 		"apt-cache":  `cat "$D/policy.out"`,
 		"apt-get":    `case " $* " in *" -s "*) cat "$D/sim.out";; esac; if [ -e "$D/fail" ] && [ "$5" = install -o "$5" = remove ]; then test ! -e "$D/after.out" || cp "$D/after.out" "$D/dpkg-query.out"; echo "E: failed"; exit 100; fi`,
-		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; *" showmanual "*) cat "$D/manual.out";; esac`,
+		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; *" showmanual "*) cat "$D/manual.out";; *" showauto "*) cat "$D/auto.out"; echo "W: a warning" >&2;; esac`,
 	} {
 		script := "#!/bin/sh\nD=" + dir + "\nprintf '%s\\n' \"" + name + " $*\" >> " + log + "\n" + body + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out", "manual.out"} {
+	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out", "manual.out", "auto.out"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	onPath(t, dir)
+	ownDpkgLock(t, dir)
 	return dir, log
+}
+
+// ownDpkgLock makes dpkg's frontend lock a file in dir for one test.
+func ownDpkgLock(t *testing.T, dir string) {
+	old := dpkgLock
+	dpkgLock = filepath.Join(dir, "lock-frontend")
+	t.Cleanup(func() { dpkgLock = old })
 }
 
 // TestAptPackageCommands runs Create, Update and Delete against fakeApt and
@@ -541,7 +550,7 @@ func TestAptPackageCommands(t *testing.T) {
 	t.Run("installed", func(t *testing.T) {
 		// A hold-only change runs no apt-get.
 		run(t,
-			step{files: map[string]string{"dpkg-query.out": line("sed", "hi ", "4.9")}, f: create(&AptPackageSpec{Name: "sed"}, &aptObserved{Hold: true}),
+			step{files: map[string]string{"dpkg-query.out": line("sed", "hi ", "4.9")}, f: update(&AptPackageSpec{Name: "sed"}, aptObserved{Hold: true}),
 				want: []string{"apt-mark unhold " + q("sed")}},
 			step{files: map[string]string{"dpkg-query.out": line("sed", "ii ", "4.9")}, f: update(&AptPackageSpec{Name: "sed", Hold: true}, aptObserved{}),
 				want: []string{"apt-mark hold " + q("sed")}},
@@ -552,6 +561,28 @@ func TestAptPackageCommands(t *testing.T) {
 			step{files: map[string]string{"dpkg-query.out": line("hello", "hi ", "1.0"), "fail": ""},
 				f:    update(&AptPackageSpec{Name: "hello", Version: "9.9", Hold: true}, aptObserved{Version: "1.0", Hold: true}),
 				want: []string{"apt-get update -q", "apt-mark unhold " + q("hello"), install + q("hello") + "=9.9", "apt-mark hold " + q("hello")}, err: "E: failed"},
+		)
+	})
+
+	t.Run("adopted", func(t *testing.T) {
+		// One that apt has as installed automatically is marked as installed by
+		// hand, whatever else has to change: apt-get install leaves the mark of a
+		// package that is there.
+		show, manual := "apt-mark showauto hello", "apt-mark manual "+q("hello")
+		run(t,
+			step{files: map[string]string{"dpkg-query.out": line("hello", "ii ", "1.0")}, f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}),
+				want: []string{show}},
+			step{files: map[string]string{"auto.out": "hello\n"}, f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}),
+				want: []string{show, manual}},
+			step{f: create(&AptPackageSpec{Name: "hello", Hold: true}, &aptObserved{}),
+				want: []string{"apt-mark hold " + q("hello"), show, manual}},
+			step{f: create(&AptPackageSpec{Name: "hello", Version: "2.0"}, &aptObserved{Version: "1.0"}),
+				want: []string{"apt-get update -q", install + q("hello") + "=2.0", show, manual}},
+			step{files: map[string]string{"fail": ""}, f: create(&AptPackageSpec{Name: "hello", Version: "9.9"}, &aptObserved{Version: "1.0"}),
+				want: []string{"apt-get update -q", install + q("hello") + "=9.9"}, err: "E: failed"},
+			// Another architecture's, the only one there is.
+			step{files: map[string]string{"dpkg-query.out": "hello:i386\ti386\tii \t1.0\n", "policy.out": "hello:i386:\n  Installed: 1.0\n", "auto.out": "hello:i386\n"},
+				f: create(&AptPackageSpec{Name: "hello"}, &aptObserved{}), want: []string{show, "apt-mark manual hello:i386"}},
 		)
 	})
 
@@ -688,7 +719,7 @@ func TestAptPackageCommands(t *testing.T) {
 				if err := remove(&AptPackageSpec{Name: "tend-test", Hold: true})(c); err != nil {
 					return err
 				}
-				for _, f := range []string{"held.out", "manual.out"} {
+				for _, f := range []string{"held.out", "manual.out", "auto.out"} {
 					if err := os.WriteFile(filepath.Join(fakes[t][0], f), nil, 0o644); err != nil {
 						return err
 					}
@@ -703,6 +734,60 @@ func TestAptPackageCommands(t *testing.T) {
 			log: "keeping tend-test: tend-test-needy is on hold and needs it",
 		})
 	})
+}
+
+// TestAptPackageAdoptedWaits marks a package while another process, such as an
+// apt-get that would undo it, holds dpkg's lock: tend waits for it, and holds the
+// lock itself while apt-mark runs.
+func TestAptPackageAdoptedWaits(t *testing.T) {
+	shortBusyInterval(t, 10*time.Millisecond)
+	dir, log := fakeApt(t)
+	writeFiles(t, dir, map[string]string{"dpkg-query.out": "hello\t" + runtime.GOARCH + "\tii \t1.0\n", "auto.out": "hello\n"})
+	pid, release := holdLock(t, dpkgLock, false)
+	held := "dpkg's frontend lock is held by " + processName(pid)
+	create := func(c *resource.Ctx) error {
+		_, err := aptImpl{}.Create(c, &AptPackageSpec{Name: "hello"}, &aptObserved{})
+		return err
+	}
+	show := "apt-mark -o APT::Cmd::Pattern-Only=true showauto hello"
+
+	// Stopped while it waits, it changes nothing and says what it waited for.
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs []string
+	c := &resource.Ctx{Context: ctx, Log: func(m string) {
+		logs = append(logs, m)
+		cancel()
+	}}
+	if err := create(c); err == nil || err.Error() != held {
+		t.Fatalf("err %v, want %q", err, held)
+	}
+	if got := readLines(t, log); !slices.Contains(got, show) || slices.ContainsFunc(got, func(l string) bool { return strings.Contains(l, " manual ") }) {
+		t.Fatalf("runs %q", got)
+	}
+
+	// The lock goes once tend has said it waits for it.
+	logs = nil
+	c = &resource.Ctx{Context: context.Background(), Log: func(m string) {
+		logs = append(logs, m)
+		release()
+	}}
+	if err := create(c); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"waiting: " + held, "apt-mark manual hello:" + runtime.GOARCH}; !reflect.DeepEqual(logs, want) {
+		t.Fatalf("logs %q, want %q", logs, want)
+	}
+
+	if err := dpkgLocked(c, func() error {
+		other := exec.Command(os.Args[0], "-test.run=^TestFcntlLockHelper$")
+		other.Env = append(os.Environ(), "TEND_TEST_FCNTL_LOCK="+dpkgLock)
+		if out, err := other.Output(); err == nil {
+			t.Errorf("another process gets the lock: %s", out)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAptPackageSetting(t *testing.T) {

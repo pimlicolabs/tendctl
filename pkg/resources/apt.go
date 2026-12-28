@@ -3,11 +3,14 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -71,7 +74,7 @@ type aptImpl struct{}
 
 // AptPackage manages an apt package.
 var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_package",
-	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, and leaves configuration files and the dependencies it brought. The packages that depend on it go too, and the plan lists them; when one of them was installed by hand, the plan fails until the config forgets this package or keeps that one absent. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
+	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. A package that is there already is marked as installed by hand (apt-mark manual), so that apt autoremove leaves it, and keeps that mark when tend forgets it. Removing it uninstalls the package, held or not, and leaves configuration files and the dependencies it brought. The packages that depend on it go too, and the plan lists them; when one of them was installed by hand, the plan fails until the config forgets this package or keeps that one absent. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
 	false, aptImpl{})
 
 // ID is the name without a qualifier of the host's architecture, which
@@ -192,10 +195,24 @@ func (aptImpl) Desired(c *resource.Ctx, s *AptPackageSpec) (aptObserved, error) 
 }
 
 func (aptImpl) Create(c *resource.Ctx, s *AptPackageSpec, existing *aptObserved) (struct{}, error) {
+	var none struct{}
 	if s.Absent {
-		return struct{}{}, aptKeepOff(c, s)
+		return none, aptKeepOff(c, s)
 	}
-	return struct{}{}, aptConverge(c, s, existing)
+	b := aptBatchOf(c, s.Name)
+	err := aptConverge(c, s, existing)
+	switch {
+	case b.failed:
+		// Installed by itself, a package can bring a later one of its batch.
+		// All are marked now: when the apply ends before the turn of that one,
+		// the engine records it without its Create.
+		return none, errors.Join(err, aptKeep(c, b.names...))
+	case err != nil || existing == nil || len(b.names) > 0:
+		return none, err // an apt-get install that named it installed it
+	}
+	// Adopted, or brought in by an earlier resource of this apply. An apt-get
+	// install that changes its version leaves its mark.
+	return none, aptKeep(c, s.Name)
 }
 
 func (aptImpl) Update(c *resource.Ctx, s *AptPackageSpec, current aptObserved, _ struct{}) error {
@@ -492,6 +509,56 @@ func aptMark(c *resource.Ctx, verb string, names ...string) error {
 	return err
 }
 
+// aptKeep marks those of the packages named, which apt knows, that it has as
+// installed automatically as installed by hand, so that autoremove leaves them
+// when nothing needs them any more. It passes over one that is not installed.
+func aptKeep(c *resource.Ctx, names ...string) error {
+	out, err := c.Output(resource.Command{Name: "apt-mark", Args: append([]string{"-o", aptPatternOnly, "showauto"}, names...)})
+	if err != nil {
+		return err
+	}
+	auto := strings.Fields(out)
+	if len(auto) == 0 {
+		return nil
+	}
+	return dpkgLocked(c, func() error { return aptMark(c, "manual", aptTargets(auto)...) })
+}
+
+// dpkgLock is dpkg's frontend lock, an fcntl write lock: apt-get has it from
+// before it reads what is on the host until it is done. A var so tests can point
+// it elsewhere.
+var dpkgLock = "/var/lib/dpkg/lock-frontend"
+
+// dpkgLocked runs fn while it holds dpkg's frontend lock, for which it waits
+// through retryBusy. apt-mark manual takes no lock itself, and an apt-get that is
+// running, such as one that still downloads, later writes the marks that it read
+// at its start over the new one. fn runs nothing that takes the lock itself, as
+// apt-get and apt-mark hold do.
+func dpkgLocked(c *resource.Ctx, fn func() error) error {
+	lock, err := os.OpenFile(dpkgLock, os.O_RDWR|os.O_CREATE, 0o640)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	held := ""
+	if _, err := retryBusy(c, aptLockWait, func(time.Duration) (string, error) {
+		held = ""
+		err := syscall.FcntlFlock(lock.Fd(), syscall.F_SETLK, &syscall.Flock_t{Type: syscall.F_WRLCK, Whence: io.SeekStart})
+		switch {
+		case errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES):
+			pid, _, _ := fcntlWriter(dpkgLock)
+			held = "dpkg's frontend lock is held by " + processName(pid)
+			return "", errors.New(held)
+		case err != nil:
+			return "", fmt.Errorf("lock %s: %w", dpkgLock, err)
+		}
+		return "", nil
+	}, func(string) string { return held }); err != nil {
+		return err
+	}
+	return fn()
+}
+
 // aptKeepOff removes every architecture of the package on the host, or the
 // one the name is qualified with, for absent, with the packages depending on
 // it that the config keeps absent too: when two depend on each other,
@@ -532,8 +599,8 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	return aptRemove(c, append(pkgs, aptTargets(absent)...), append(held, aptTargets(heldToo)...))
 }
 
-// aptTargets are packages, as apt-get -s prints them, as tend gives them to
-// apt-get and apt-mark: apt-get -s leaves out the host's architecture.
+// aptTargets are packages, as apt-get -s and apt-mark print them, as tend gives
+// them to apt-get and apt-mark: these leave out the host's architecture.
 func aptTargets(pkgs []string) []string {
 	targets := make([]string, len(pkgs))
 	for i, pkg := range pkgs {

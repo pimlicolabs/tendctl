@@ -199,6 +199,151 @@ apt_package "t" {
 	})
 }
 
+// aptAuto returns those of the test packages that apt has as installed
+// automatically, which apt autoremove removes once nothing needs them.
+func aptAuto(h *host) string {
+	h.t.Helper()
+	return strings.Join(strings.Fields(h.sh("apt-mark showauto 'tend-test*'")), " ")
+}
+
+// TestAptPackageAdoptedDependency adopts packages that apt installed for
+// another one, in the same apply or by hand before it: autoremove leaves them
+// from then on, as the config wants them. That stays so for one tend forgets,
+// and a removal that would take it along asks first.
+func TestAptPackageAdoptedDependency(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		const base = `
+apt_package "base" {
+  name       = "tend-test"
+  depends_on = [apt_package.needy]
+}`
+		const needy = `
+apt_package "needy" {
+  name = "tend-test-needy"
+}`
+		const alone = `
+apt_package "base" {
+  name = "tend-test"
+}`
+		// autoremoved is what autoremove would remove of the test packages.
+		autoremoved := func() string {
+			t.Helper()
+			out := h.sh(aptWait + "w apt-get -s autoremove")
+			var pkgs []string
+			for line := range strings.Lines(out) {
+				if f := strings.Fields(line); len(f) > 1 && f[0] == "Remv" && strings.HasPrefix(f[1], "tend-test") {
+					pkgs = append(pkgs, f[1])
+				}
+			}
+			return strings.Join(pkgs, " ")
+		}
+		stays := func(pkg string) {
+			t.Helper()
+			if got := autoremoved(); got != "" {
+				t.Fatalf("autoremove removes %s", got)
+			}
+			if got := aptAuto(h); got != "" {
+				t.Fatalf("installed automatically: %s", got)
+			}
+			wantStatus(t, h, pkg, "ii")
+		}
+
+		// needy brings base in the apply that makes both.
+		if got := summary(h.apply(h.graph(needy + base))); got != "apt_package.needy:create apt_package.base:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(alone))
+		if dpkgInstalled(h, "tend-test-needy") {
+			t.Fatalf("tend-test-needy not removed: %s", dpkgStatus(h, "tend-test-needy"))
+		}
+		stays("tend-test")
+		h.apply(h.graph(""))
+
+		// Someone installed needy before tend, at first with an older base:
+		// apt-get install leaves the mark of a package it upgrades.
+		const old = "/var/tmp/tend-test-old"
+		h.fixture("set -e; mkdir -p "+old+"; dpkg-deb -R /var/tmp/tend-test-repo/tend-test_1.0_all.deb "+old+`/p
+sed -i 's/^Version: .*/Version: 0.9/' `+old+"/p/DEBIAN/control; dpkg-deb -b "+old+"/p "+old+"/old.deb >/dev/null", "rm -rf "+old)
+		const installNeedy = "w apt-get install -y -q tend-test-needy >/dev/null"
+		for _, tc := range []struct{ before, version string }{
+			{installNeedy, ""},
+			{"w dpkg -i " + old + "/old.deb >/dev/null; " + installNeedy + "; w apt-mark auto tend-test", "\n  version = \"1.0\""},
+		} {
+			h.sh(aptWait + tc.before)
+			if got := aptAuto(h); got != "tend-test" {
+				t.Fatalf("installed automatically: %q", got)
+			}
+			if got := summary(h.apply(h.graph(strings.Replace(alone, "\n}", tc.version+"\n}", 1)))); got != "apt_package.base:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			if got := h.sh("dpkg-query -W -f='${Version}' tend-test"); got != "1.0" {
+				t.Fatalf("version %s", got)
+			}
+			h.sh(aptWait + "w apt-get remove -y -q tend-test-needy")
+			stays("tend-test")
+			h.apply(h.graph(removed("apt_package.base", "delete")))
+		}
+
+		// Forgotten, needy is still not for autoremove, nor for the removal
+		// of base to take along unasked.
+		h.apply(h.graph(alone))
+		h.sh(aptWait + installNeedy + "; w apt-mark auto tend-test-needy")
+		if got := summary(h.apply(h.graph(alone + needy))); got != "apt_package.needy:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(alone + removed("apt_package.needy", "forget")))
+		stays("tend-test-needy")
+		p := h.undecided(h.graph(""), "apt_package.base")
+		if got := p.Problems[0].Message; !strings.HasPrefix(got, "removing it also removes tend-test-needy, which is marked as installed by hand.") {
+			t.Fatalf("message: %s", got)
+		}
+	})
+}
+
+// TestAptPackageAdoptedDuringInstall adopts a package while an apt-get that has
+// read the marks has yet to run dpkg, as while it downloads. It writes the marks
+// it read, so tend waits for it.
+func TestAptPackageAdoptedDuringInstall(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		h.sh(aptWait + "w apt-get install -y -q tend-test-needy")
+		if got := aptAuto(h); got != "tend-test" {
+			t.Fatalf("installed automatically: %q", got)
+		}
+		g := h.graph(`
+apt_package "base" {
+  name = "tend-test"
+}`)
+		p := h.plan(g)
+		const release = "touch /tmp/tend-test-apt.release"
+		h.fixture(`rm -f /tmp/tend-test-apt.*
+nohup apt-get install -y -q tend-test-mta-a -o DPkg::Lock::Timeout=600 -o DPkg::Pre-Invoke::='touch /tmp/tend-test-apt.started
+for i in $(seq 1200); do test ! -e /tmp/tend-test-apt.release || exit 0; sleep 0.1; done' >/tmp/tend-test-apt.log 2>&1 &
+for i in $(seq 6000); do test -e /tmp/tend-test-apt.started && exit; sleep 0.1; done; cat /tmp/tend-test-apt.log; exit 1`,
+			release+"; "+aptWait+"w dpkg --configure --pending; rm -f /tmp/tend-test-apt.*")
+		var logs []string
+		if _, err := h.target.Apply(context.Background(), g, p, func(e engine.Event) {
+			if e.Kind == "log" {
+				logs = append(logs, e.Message)
+				if strings.HasPrefix(e.Message, "waiting: ") {
+					h.root(release).Run()
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.sh(release + `
+for i in $(seq 600); do dpkg-query -W -f='${db:Status-Abbrev}' tend-test-mta-a 2>/dev/null | grep -q ii && exit; sleep 0.1; done; cat /tmp/tend-test-apt.log; exit 1`)
+		if got := aptAuto(h); got != "" {
+			t.Errorf("installed automatically: %s; logs %q", got, logs)
+		}
+		if len(logs) == 0 || !strings.HasPrefix(logs[0], "waiting: dpkg's frontend lock is held by apt-get (pid ") {
+			t.Errorf("logs %q", logs)
+		}
+	})
+}
+
 func TestAptPackageHoldVersion(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		const dir = "/var/tmp/tend-test-hold"

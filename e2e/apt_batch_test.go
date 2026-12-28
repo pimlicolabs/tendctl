@@ -83,6 +83,10 @@ apt_package "z" {
 			t.Fatalf("not converged: %+v", again)
 		}
 		wantStatus(t, h, "tend-test-mta-a", "hi")
+		// Each was named, also the one that another depends on.
+		if got := aptAuto(h); got != "" {
+			t.Errorf("installed automatically: %s", got)
+		}
 		h.apply(h.graph(""))
 		for _, pkg := range []string{"tend-test", "tend-test-needy", "tend-test-mta-a", "tend-test-mta-b", "tend-test-mailer"} {
 			if dpkgInstalled(h, pkg) {
@@ -124,6 +128,9 @@ func TestAptPackageBatchFails(t *testing.T) {
 			if name != nonesuch && !dpkgInstalled(h, after) {
 				t.Errorf("%s: %s, which nothing is wrong with, is not installed", name, after)
 			}
+			if got := strings.Fields(aptAuto(h)); slices.Contains(got, before) || slices.Contains(got, after) {
+				t.Errorf("%s: installed automatically: %q", name, got)
+			}
 			h.sh(aptWait + "w dpkg --purge tend-test-fan tend-test-app tend-test-badpre tend-test-badpost")
 			h.apply(h.graph(""))
 			for _, pkg := range []string{before, after} {
@@ -131,6 +138,43 @@ func TestAptPackageBatchFails(t *testing.T) {
 					t.Errorf("%s: %s is left", name, pkg)
 				}
 			}
+		}
+	})
+}
+
+// TestAptPackageBatchFailsBrings: when packages cannot be installed together,
+// one can bring another of them as a dependency before its turn. apt has that
+// one as installed by hand all the same, also when the apply ends before it.
+func TestAptPackageBatchFailsBrings(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		const needy = `
+apt_package "needy" {
+  name = "tend-test-needy"
+}`
+		const base = `
+apt_package "base" {
+  name = "tend-test"
+}`
+		// apt-get install refuses all of them before it installs any.
+		const stale = `
+apt_package "stale" {
+  name    = "tend-test-mta-a"
+  version = "9"
+}`
+		for _, config := range []string{needy + base + stale, needy + stale + base} {
+			g := h.graph(config)
+			_, logs, err := h.applyLogged(context.Background(), g)
+			if err == nil || !strings.Contains(err.Error(), "apt_package.stale: ") {
+				t.Fatalf("err = %v; logs %q", err, logs)
+			}
+			if got := summary(h.plan(g)); got != "apt_package.stale:create" {
+				t.Fatalf("next plan: %s", got)
+			}
+			if got := aptAuto(h); got != "" {
+				t.Errorf("installed automatically: %s; logs %q", got, logs)
+			}
+			h.apply(h.graph(""))
 		}
 	})
 }

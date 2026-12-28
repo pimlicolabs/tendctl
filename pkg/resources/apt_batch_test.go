@@ -13,17 +13,19 @@ import (
 // fakeAptHost puts apt and dpkg tools first on PATH that work on a package
 // database in dir: db/<package> holds the version of an installed package,
 // repo/<package> the one apt installs, held/<package> says that one is on hold,
-// and brings/<package> lists what it depends on or recommends. bad/<package>
-// makes an install of the package, or of one that brings it, fail as a script
-// does: "configure" leaves it broken (broken/<package>), and every apt-get
-// install fails while it is; "unpack" leaves the others of the install unpacked
-// (broken/<package>) until dpkg --configure. A .deb file is installed without a
-// trace. It returns the file the commands that change the host are logged to.
+// and auto/<package> that apt has it as installed automatically.
+// brings/<package> lists what it depends on or recommends: apt-get install
+// installs that too, when repo has it. bad/<package> makes an install of the
+// package, or of one that brings it, fail as a script does: "configure" leaves
+// it broken (broken/<package>), and every apt-get install fails while it is;
+// "unpack" leaves the others of the install unpacked (broken/<package>) until
+// dpkg --configure. A .deb file is installed without a trace. It returns the
+// file the commands that change the host are logged to.
 func fakeAptHost(t *testing.T, repo ...string) (dir, log string) {
 	t.Helper()
 	dir = t.TempDir()
 	log = filepath.Join(dir, "log")
-	for _, d := range []string{"db", "repo", "held", "brings", "bad", "broken"} {
+	for _, d := range []string{"db", "repo", "held", "brings", "auto", "bad", "broken"} {
 		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -58,14 +60,20 @@ for a; do n=${a%%:*}; test -e db/$n && continue
 	case $(cat bad/$n) in ?*) continue;; esac
 	if test -n "$stop"; then touch broken/$n; else rm -f broken/$n; cat repo/$n > db/$n; fi
 done
+for n in $names; do test -z "$stop" -a -e repo/$n -a ! -e db/$n -a ! -e bad/$n || continue
+	cat repo/$n > db/$n; touch auto/$n
+done
 test -z "$stop$(ls broken)" || { echo "E: Sub-process /usr/bin/dpkg returned an error code (1)"; exit 100; }`,
 		"dpkg": `echo "configure" >> log
 for f in broken/*; do n=${f#*/}
 	for d in $n $(cat brings/$n); do test ! -e bad/$d || continue 2; done
 	rm $f; echo 1.0 > db/$n
 done`,
-		"apt-mark": `shift 2; echo "$*" >> log
-n=${2%%:*}; case $1 in hold) touch held/$n;; unhold) rm -f held/$n;; esac`,
+		"apt-mark": `shift 2
+if test $1 = showauto; then shift; for n; do test ! -e auto/$n || echo $n; done; exit 0; fi
+echo "$*" >> log
+v=$1; shift
+for a; do n=${a%%:*}; case $v in hold) touch held/$n;; unhold) rm -f held/$n;; manual) rm -f auto/$n;; esac; done`,
 	}
 	for name, body := range tools {
 		script := "#!/bin/sh\nexec 2>/dev/null\ncd " + dir + "\n" + strings.ReplaceAll(body, "ARCH", runtime.GOARCH) + "\n"
@@ -74,6 +82,7 @@ n=${2%%:*}; case $1 in hold) touch held/$n;; unhold) rm -f held/$n;; esac`,
 		}
 	}
 	onPath(t, dir)
+	ownDpkgLock(t, dir)
 	return dir, log
 }
 
@@ -99,12 +108,23 @@ func TestAptPackageBatch(t *testing.T) {
 		{name: "a file", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), {Name: "c1", Deb: "/c1.deb"}},
 			want: []string{"install a1 b1", "install /c1.deb"}},
 		{name: "one an earlier package brought", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
-			files: map[string]string{"db/a1": "1.0"},
-			want:  []string{"install b1 c1"}},
+			files: map[string]string{"db/a1": "1.0", "auto/a1": ""},
+			want:  []string{"manual a1", "install b1 c1"}},
 		{name: "an unknown one", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("nonesuch"), pkg("c1")},
 			want: []string{"install a1 b1"}, err: "nonesuch: unable to locate package nonesuch"},
 		{name: "a version there is not", specs: []*AptPackageSpec{pkg("a1"), {Name: "b1", Version: "9"}, pkg("c1")},
 			want: []string{"install a1 b1=9 c1", "install a1", "install b1=9"}, err: "b1: Version '9' for 'b1' was not found"},
+		// The mark of what a package brings, once each is installed by itself,
+		// is right before the apply can end at another.
+		{name: "one an earlier one brings after a failure", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), {Name: "c1", Version: "9"}},
+			files: map[string]string{"brings/a1": "b1"},
+			want:  []string{"install a1 b1 c1=9", "install a1", "manual b1", "install c1=9"}, err: "c1: Version '9' for 'c1' was not found"},
+		{name: "one after the failing one", specs: []*AptPackageSpec{pkg("a1"), {Name: "b1", Version: "9"}, pkg("c1"), pkg("d1")},
+			files: map[string]string{"brings/a1": "c1 d1"},
+			want:  []string{"install a1 b1=9 c1 d1", "install a1", "manual c1 d1", "install b1=9"}, err: "b1: Version '9' for 'b1' was not found"},
+		{name: "one the failing one brings", specs: []*AptPackageSpec{pkg("a1"), {Name: "b1", Version: "9"}, pkg("c1")},
+			files: map[string]string{"brings/a1": "c1", "bad/a1": "configure"},
+			want:  []string{"install a1 b1=9 c1", "install a1", "manual c1"}, err: "a1: apt-get: exit status 100"},
 		{name: "one whose script fails", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
 			files: map[string]string{"bad/b1": "configure"},
 			want:  []string{"install a1 b1 c1", "configure", "install b1"}, err: "b1: returned an error code",
