@@ -102,8 +102,9 @@ Three types name their trigger actions. They take an argument for each in place 
 - [`supervisor_program`](/docs/reference/resources/supervisor_program/#trigger-actions)
   sends the program a signal for `signaled_by` and restarts it for `restarted_by`.
 
-When both fire in one apply, only the restart runs, since it covers the other. A
-resource that leaves the config fires what it did before.
+When both fire together, only the restart runs, since it covers the other. An apply
+runs both only when the second comes at its end, as described below. A resource that
+leaves the config fires what it did before.
 
 What you stop listing still fires the action in the edit that changes it, also
 under a new name, or when a resource of another type takes its path. Nothing orders
