@@ -694,23 +694,26 @@ func parseInstalledPackage(out string) string {
 
 var pipxTool = languageTool{Name: "pipx", Linux: anyLinuxPackage, Formula: "pipx"}
 
-// findPipx finds pipx on the PATH of sc's owner and, when s sets python,
-// checks that it is installed.
-func findPipx(c *resource.Ctx, sc scope, s *PipxPackageSpec) (string, error) {
+// findPipx finds pipx on the PATH of sc's owner.
+func findPipx(sc scope) (string, error) {
 	pipx, ok := sc.lookTool("pipx")
 	if !ok {
 		return "", pipxTool.missing(sc.Owner.Name)
 	}
-	if s.Python != "" {
-		_, err := probePython(c, s.Python, sc.Owner.Name)
-		if resource.CommandMissing(err) {
-			return "", pythonMissing(s.Python, sc.Owner.Name)
-		}
-		if err != nil {
-			return "", err
-		}
-	}
 	return pipx, nil
+}
+
+// pipxNeedsPython checks that python, which pipx is to install on, runs as sc's
+// owner. "" is pipx's default.
+func pipxNeedsPython(c *resource.Ctx, sc scope, python string) error {
+	if python == "" {
+		return nil
+	}
+	_, err := probePython(c, python, sc.Owner.Name)
+	if resource.CommandMissing(err) {
+		return pythonMissing(python, sc.Owner.Name)
+	}
+	return err
 }
 
 // pipxPut runs pipx install with args, whose last is the target, for the
@@ -920,8 +923,11 @@ func (impl pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxO
 	if err != nil {
 		return struct{}{}, err
 	}
-	pipx, err := findPipx(c, sc, s)
+	pipx, err := findPipx(sc)
 	if err != nil {
+		return struct{}{}, err
+	}
+	if err := pipxNeedsPython(c, sc, s.Python); err != nil {
 		return struct{}{}, err
 	}
 	if err := pipxInstall(c, sc, pipx, s, pipxInstallRecord(s, nil), s.Python, nil); err != nil {
@@ -956,7 +962,7 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 	if err != nil {
 		return err
 	}
-	pipx, err := findPipx(c, sc, s)
+	pipx, err := findPipx(sc)
 	if err != nil {
 		return err
 	}
@@ -984,6 +990,11 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 	}
 	// The spec's Python when an ignored one no longer runs.
 	rec, python := pipxInstallRecord(keep, now), cmp.Or(keep.Python, e.Interpreter, s.Python)
+	if python != e.Interpreter { // which ran when the environment was read
+		if err := pipxNeedsPython(c, sc, python); err != nil {
+			return err
+		}
+	}
 	return pipxReplace(c, sc, s.Name, now, func() error { return pipxInstall(c, sc, pipx, keep, rec, python, ignored) })
 }
 

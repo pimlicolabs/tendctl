@@ -571,7 +571,7 @@ type Surveyor[S any] interface {
 // Follows maps each observed attribute with such a value to the attributes of the
 // spec that say what it follows. Under ignore_changes, the attribute then stays as
 // the host has it until the config changes one of those. Any other stays until its
-// desired value changes, which only the config does.
+// desired value changes.
 type Follower interface{ Follows() map[string][]string }
 
 // SecretKeeper is implemented by types whose spec can hide part of a file's

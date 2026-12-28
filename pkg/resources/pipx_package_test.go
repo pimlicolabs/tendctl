@@ -1303,6 +1303,32 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	converged(keeps)
 	byHand("uninstall", "tool")
 
+	// An ignored Python that the host no longer has: a new version stays on the
+	// environment's own, and needs the spec's only when that one is gone too.
+	byHand("install", "tool==1.0")
+	c.Ignored = map[string]any{"python": nil}
+	moved := spec(PipxPackageSpec{Name: "tool", Version: "2.0", Python: "python3.98"})
+	if err := update(moved); err != nil {
+		t.Fatalf("an ignored python that is missing: %v", err)
+	}
+	runs(onPy + "tool==2.0")
+	converged(moved)
+	moved = spec(PipxPackageSpec{Name: "tool", Version: "2.0", Python: "python3.98", Inject: []string{"six"}})
+	if err := update(moved); err != nil {
+		t.Fatalf("inject with an ignored python that is missing: %v", err)
+	}
+	runs("inject tool six")
+	converged(moved)
+	link := filepath.Join(venvs, "tool", "bin", "python")
+	must(t, os.Remove(link))
+	must(t, os.Symlink(filepath.Join(pyDir, "gone"), link))
+	if err := update(moved); err == nil || err.Error() != pythonMissing("python3.98", sc.Owner.Name).Error() {
+		t.Fatalf("no python to run on: %v", err)
+	}
+	runs()
+	c.Ignored = nil
+	byHand("uninstall", "tool")
+
 	// Credentials pipx recorded in a source stay out of plans and logs,
 	// also when a reinstall uses them.
 	const secret = "https://tok:s3cret@h/tool-1.0.whl"

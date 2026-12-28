@@ -1634,7 +1634,8 @@ func TestPipxPackageIgnoredPython(t *testing.T) {
 // TestPipxPackageIgnoredPythonChangedSince: an earlier resource of the apply
 // puts another Python at the ignored python. The application stays on its
 // own, both when a package is injected and when a new version reinstalls it, and
-// so it does at the next apply, since the config still names the same python.
+// so it does at the next apply, since the config still names the same python. A
+// reinstall does without that python, once it is gone.
 func TestPipxPackageIgnoredPythonChangedSince(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
@@ -1680,6 +1681,11 @@ pipx_package "cow" {
 			}
 			if strings.Contains(tc.attrs, "inject") && pipxInode(h, venv) != inode {
 				t.Error("reinstalled to inject a package")
+			}
+			h.sh("rm " + python)
+			h.apply(cfg("", "", tc.attrs+"\n  include_deps = true"))
+			if got := pipxRecorded(h, venv); got != tc.recorded || pipxBuilt(h, venv) != built {
+				t.Errorf("without the ignored python: recorded: %q, want %q; built for %s, was %s", got, tc.recorded, pipxBuilt(h, venv), built)
 			}
 			h.apply(h.graph(""))
 		}
