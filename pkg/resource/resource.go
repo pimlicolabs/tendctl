@@ -564,6 +564,16 @@ type Surveyor[S any] interface {
 	Survey(c *Ctx, s *S) ([]string, error)
 }
 
+// Follower is implemented by types whose Desired takes a value from outside the
+// config, such as the latest commit of a branch or the version of an interpreter.
+// That value can change while the config stays the same.
+//
+// Follows maps each observed attribute with such a value to the attributes of the
+// spec that say what it follows. Under ignore_changes, the attribute then stays as
+// the host has it until the config changes one of those. Any other stays until its
+// desired value changes.
+type Follower interface{ Follows() map[string][]string }
+
 // SecretKeeper is implemented by types whose spec can hide part of a file's
 // content from plans, such as file_block's sensitive.
 //
@@ -715,6 +725,8 @@ type Type struct {
 	// stored and hasSecret are set for External types.
 	stored    func(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
 	hasSecret func(raw json.RawMessage) bool
+	// follows is set for Follower types: the indices of the spec's fields.
+	follows map[string][]int
 	// checkRemovals is set for RemovalChecker types.
 	checkRemovals func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error)
 	// conceal is set for Concealer types, concealID for IDConcealer types.
@@ -922,6 +934,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if nd, ok := impl.(Needer[S]); ok {
 		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
 	}
+	if fl, ok := impl.(Follower); ok {
+		t.follows = t.followed(fl.Follows())
+	}
 	_, t.knownByAddress = impl.(KnownByAddress)
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
@@ -967,6 +982,36 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		t.concealID = func(c *Ctx, spec any) string { return ic.ConcealID(c, spec.(*S)) }
 	}
 	return t
+}
+
+// followed is what Follows of a Follower returned, with the spec's attributes as
+// the indices of their fields. It panics on an attribute that the type does not have.
+func (t *Type) followed(names map[string][]string) map[string][]int {
+	observed, fields := t.ObservedAttributes(), Fields(t.SpecType)
+	out := map[string][]int{}
+	for attr, settings := range names {
+		if !slices.Contains(observed, attr) {
+			panic(fmt.Sprintf("type %s: Follows has %q, which it does not observe", t.Name, attr))
+		}
+		for _, name := range settings {
+			i := slices.IndexFunc(fields, func(f Field) bool { return f.Name == name })
+			if i < 0 {
+				panic(fmt.Sprintf("type %s: Follows has %q for %s, which its spec does not have", t.Name, name, attr))
+			}
+			out[attr] = append(out[attr], fields[i].Index)
+		}
+	}
+	return out
+}
+
+// Followed returns what a decoded spec says that the observed attribute attr
+// follows outside the config (Follower). ok is false for one that follows nothing.
+func (t *Type) Followed(attr string, spec any) (settings []any, ok bool) {
+	fields, ok := t.follows[attr]
+	for _, i := range fields {
+		settings = append(settings, reflect.ValueOf(spec).Elem().Field(i).Interface())
+	}
+	return settings, ok
 }
 
 // Preview describes the content a create or update of spec writes. Types

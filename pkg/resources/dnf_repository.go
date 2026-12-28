@@ -302,6 +302,11 @@ func namesKeyFile(gpgkey, path string) bool {
 	return match
 }
 
+// Follows: a key is no longer to be trusted once it has expired.
+func (dnfRepoImpl) Follows() map[string][]string {
+	return map[string][]string{"trusted": {"key"}}
+}
+
 func (dnfRepoImpl) Desired(c *resource.Ctx, s *DnfRepositorySpec) (dnfRepoObserved, error) {
 	return dnfRepoObserved{
 		KeySHA256:  sha256Hex([]byte(s.Key)),

@@ -265,6 +265,12 @@ func resolvedDir(dir string) string {
 	return filepath.Clean(dir)
 }
 
+// Follows: python leads to another interpreter once the host's is upgraded, and
+// the owner has the first name of user's uid (ownerName).
+func (venvImpl) Follows() map[string][]string {
+	return map[string][]string{"python": {"python"}, "owners": {"user"}}
+}
+
 func (venvImpl) Desired(c *resource.Ctx, s *PythonVenvSpec) (venvObserved, error) {
 	// The same apply may install the interpreter, or make the user.
 	python, err := interpreter(c, s.Python, s.User)

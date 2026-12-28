@@ -179,6 +179,17 @@ with `absent` changes nothing.
 A list of attributes to leave alone when someone changes them on the host, or
 `["all"]`. A change in the config is still applied.
 
+Some values can change while the config stays the same: the `commit` of a
+[`git_repo`](/docs/reference/resources/git_repo/) when its branch gets a new one, or the
+`python` of a [`python_venv`](/docs/reference/resources/python_venv/) or
+[`pipx_package`](/docs/reference/resources/pipx_package/) when the host's Python is
+upgraded. In `ignore_changes`, such an attribute is left alone then too. An ignored
+`commit` stays until the config changes `branch`, `tag` or `commit`, and a new `url`
+alone does not move the checkout. An ignored `python` stays until the config changes
+`python`. If an upgrade removes the Python that an environment runs on, a `python_venv`
+then stays broken, while a `pipx_package` is installed again on the Python that the config
+names, unless `problems` is ignored too.
+
 :::caution
 These are the attributes tend observes on the host, which are not always the
 ones you set. A file's content is observed as `sha256`, so

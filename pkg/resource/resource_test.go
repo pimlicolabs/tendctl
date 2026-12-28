@@ -103,3 +103,51 @@ func TestSystems(t *testing.T) {
 	}()
 	Define[struct{}, struct{}, struct{}]("x", "", false, portableImpl{systems: []string{"macos"}})
 }
+
+type followSpec struct {
+	URL    string `hcl:"url" json:"url"`
+	Branch string `hcl:"branch" json:"branch"`
+	Tag    string `hcl:"tag" json:"tag"`
+}
+
+type followObserved struct {
+	URL    string `json:"url"`
+	Commit string `json:"commit"`
+}
+
+// followImpl is a type of whose methods only Define's use counts.
+type followImpl struct {
+	Impl[followSpec, followObserved, struct{}]
+	follows map[string][]string
+}
+
+func (f followImpl) Follows() map[string][]string { return f.follows }
+
+// A type says which observed attributes follow what is outside the config, by
+// attributes that it has. A provider's cannot.
+func TestFollower(t *testing.T) {
+	define := func(follows map[string][]string) *Type {
+		return Define[followSpec, followObserved, struct{}]("x", "", false, followImpl{follows: follows})
+	}
+	typ := define(map[string][]string{"commit": {"branch", "tag"}})
+	spec := &followSpec{URL: "u", Branch: "main"}
+	if got, ok := typ.Followed("commit", spec); !ok || !reflect.DeepEqual(got, []any{"main", ""}) {
+		t.Errorf("commit follows %v, %v", got, ok)
+	}
+	if got, ok := typ.Followed("url", spec); ok {
+		t.Errorf("url follows %v", got)
+	}
+	if only := typ.CoreOnly(); !slices.Equal(only, []string{"Follower"}) {
+		t.Errorf("a provider cannot have %v, want Follower", only)
+	}
+	for _, wrong := range []map[string][]string{{"branch": {"branch"}}, {"commit": {"commit"}}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("took %v", wrong)
+				}
+			}()
+			define(wrong)
+		}()
+	}
+}

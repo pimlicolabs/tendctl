@@ -636,9 +636,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if it.desired, err = it.typ.Desired(c, it.spec); err != nil {
 				return nil, fmt.Errorf("%s: %w", addr, err)
 			}
-			it.settled = settled(it.typ.ObservedAttributes(), it.desired, func(attr string) bool {
-				return ignoredUnchanged(it.res.Lifecycle, attr, it.desired, it.rec.Observed)
-			})
+			it.settle()
 		}
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
 		keeps := deletes && holds[names.records[prior]]
@@ -746,8 +744,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 			// An ignored attribute is still changed when the config changed
 			// it.
-			ignored := func(attr string) bool { return ignoredUnchanged(lc, attr, it.desired, it.rec.Observed) }
-			if d := diff(shown(it.live), shown(it.desired), ignored); len(d) > 0 {
+			if d := diff(shown(it.live), shown(it.desired), it.ignores); len(d) > 0 {
 				ch := base
 				ch.Action, ch.Diff = Update, d
 				it.change, it.repairs = &ch, len(drift) > 0
@@ -755,8 +752,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 					return nil, fmt.Errorf("%s: absent deletes %s, and it has prevent_destroy: apply the config without prevent_destroy first", addr, it.id)
 				}
 			}
-			it.settled = settled(it.typ.ObservedAttributes(), it.desired, ignored)
-			if _, attr := it.typ.GivesContent(it.spec); attr != "" && ignored(attr) {
+			it.settle()
+			if _, attr := it.typ.GivesContent(it.spec); attr != "" && it.ignores(attr) {
 				delete(c.Files, it.id) // it keeps what it holds on the host
 			}
 			if importing && it.change == nil {
@@ -2073,44 +2070,50 @@ func madePaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
 	return append(slices.DeleteFunc(paths, func(p string) bool { return p == r.ID }), at)
 }
 
-// ignoredUnchanged reports whether attr keeps what was done to it by hand:
-// the lifecycle ignores it, and the config did not change it, its desired
-// value being the one recorded at the last apply (both absent included).
-func ignoredUnchanged(lc graph.Lifecycle, attr string, desired, recorded map[string]any) bool {
-	return lc.Ignores(attr) && reflect.DeepEqual(desired[attr], recorded[attr])
+// ignores reports whether attr keeps what was done to it by hand: the lifecycle
+// ignores it, and the config did not change it since the last apply. It did when
+// the desired value is not the one recorded then (both absent included), but for
+// a value from outside the config (resource.Follower): that can become another one
+// by itself, so there the settings count that say what to follow. A record whose
+// spec no longer decodes does not tell those.
+func (it *item) ignores(attr string) bool {
+	if !it.res.Lifecycle.Ignores(attr) {
+		return false
+	}
+	if now, ok := it.typ.Followed(attr, it.spec); ok {
+		if old, err := it.typ.Decode(it.rec.Spec); err == nil {
+			was, _ := it.typ.Followed(attr, old)
+			return reflect.DeepEqual(was, now)
+		}
+	}
+	return reflect.DeepEqual(it.desired[attr], it.rec.Observed[attr])
 }
 
-// keepIgnored puts back in observed the recorded value of each attribute
-// that keeps what was done to it by hand (ignoredUnchanged), and leaves out
-// one the record has none of, so the next plan ignores it too.
-func keepIgnored(lc graph.Lifecycle, observed, recorded, desired map[string]any) {
-	attrs := slices.Concat(slices.Collect(maps.Keys(observed)), slices.Collect(maps.Keys(recorded)))
-	for _, attr := range attrs {
-		if !ignoredUnchanged(lc, attr, desired, recorded) {
-			continue
+// settle sets it.settled to the observed attributes that the item ignores, with
+// their desired values: an update must not change them, though they may differ,
+// while it converges the others. One that Desired leaves out is nil, whether the
+// host has it or not: it can come to have it before the update, as a file made by
+// an earlier resource of the run is unmanaged in a directory that had none.
+func (it *item) settle() {
+	it.settled = map[string]any{}
+	for _, attr := range it.typ.ObservedAttributes() {
+		if it.ignores(attr) {
+			it.settled[attr] = it.desired[attr]
 		}
+	}
+}
+
+// keepIgnored puts back in observed the recorded value of each attribute in
+// settled, which keeps what was done to it by hand, and leaves out one the record
+// has none of, so the next plan ignores it too.
+func keepIgnored(settled, observed, recorded map[string]any) {
+	for attr := range settled {
 		if v, ok := recorded[attr]; ok {
 			observed[attr] = v
 		} else {
 			delete(observed, attr)
 		}
 	}
-}
-
-// settled returns those of attrs, a type's observed attributes, that ignored
-// reports true for, with their desired values: an update must not change
-// them, though they may differ, while it converges the others. One that
-// desired leaves out is nil, whether the host has it or not: it can come to
-// have it before the update, as a file made by an earlier resource of the run
-// is unmanaged in a directory that had none.
-func settled(attrs []string, desired map[string]any, ignored func(string) bool) map[string]any {
-	out := map[string]any{}
-	for _, attr := range attrs {
-		if ignored(attr) {
-			out[attr] = desired[attr]
-		}
-	}
-	return out
 }
 
 // diff lists attributes whose values differ between from and to, skipping

@@ -165,6 +165,11 @@ func (i hostsEntryImpl) hides(c *resource.Ctx, s *HostsEntrySpec) (bool, error) 
 	return slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }), err
 }
 
+// Follows: cloud-init's config says whether the entry is in the template too.
+func (hostsEntryImpl) Follows() map[string][]string {
+	return map[string][]string{"template_lines": {"address", "names"}}
+}
+
 func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserved, error) {
 	want := []string{s.rule().Want}
 	o := hostsEntryObserved{Lines: want}
