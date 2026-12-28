@@ -346,7 +346,7 @@ type gitRepoImpl struct{}
 
 // GitRepo manages a git checkout.
 var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_repo",
-	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
+	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
 	true, gitRepoImpl{})
 
 func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
@@ -529,7 +529,11 @@ func cloneInto(c *resource.Ctx, s *GitRepoSpec) error {
 	if _, err := gitAs(c, s.User, "clone", "--no-checkout", s.URL, s.Path); err != nil {
 		return err
 	}
-	if err := checkOut(c, s, "origin"); err != nil {
+	err := checkOut(c, s, "origin")
+	if err == nil && s.Commit != "" {
+		err = keepPinned(c, s) // all that a new clone has came from the remote
+	}
+	if err != nil {
 		// The next plan must not adopt half a checkout.
 		return errors.Join(err, clearDir(s.Path))
 	}
@@ -566,12 +570,108 @@ func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, 
 	return updateRepo(c, s, cur, live)
 }
 
+// Preview shows nothing. It fails the plan of an update that would drop
+// commits, which updateRepo refuses too.
+func (gitRepoImpl) Preview(c *resource.Ctx, s *GitRepoSpec) (resource.Preview, error) {
+	if there, err := hasCheckout(s.Path); err != nil || !there || c.Cleared || ignored(c, "commit") {
+		return resource.Preview{}, nil // an error is of what makes way for the clone
+	}
+	err := refuseLocalCommits(c, s)
+	if cannotAsk(err, s.User) != "" {
+		err = nil // the same apply may install git or create the user
+	}
+	return resource.Preview{}, err
+}
+
+// refuseLocalCommits fails when moving the checkout to what the spec names
+// would drop commits: those of HEAD, which moves, and of the spec's branch,
+// which is reset, that nothing else holds. Local changes that are not committed
+// are for git to refuse.
+//
+// What the remote had is no local commit, also after its history was
+// rewritten. So this goes by the remote's branches as they were last fetched,
+// and comes before a fetch. A fetch since the last apply can leave the commit
+// of that without a ref. It came from the remote too, unless the config pinned
+// it by its ID: then pinnedRefs tells.
+func refuseLocalCommits(c *resource.Ctx, s *GitRepoSpec) error {
+	args := []string{"-C", s.Path, "rev-list", "--oneline", "--ignore-missing", "HEAD"}
+	if !s.pinned() {
+		args = append(args, "refs/heads/"+s.Branch)
+	}
+	// The apply also resets the spec's tag, when it has one.
+	args = append(args, "--not", "--exclude="+s.Branch, "--branches", "--exclude="+s.Tag, "--tags", "--remotes", "--glob="+pinnedRefs)
+	last, _ := c.Recorded["commit"].(string)
+	if was, ok := c.Applied.(*GitRepoSpec); ok && was.Commit == "" && gitCommitID.MatchString(last) {
+		args = append(args, last)
+	}
+	// After "--" nothing is taken for a file, such as one called HEAD.
+	out, err := gitAs(c, s.User, append(args, "--")...)
+	if err != nil || out == "" {
+		return err
+	}
+	// The checkout moves to the remote's commit, which can have them: that of
+	// the tag, or one that was pushed from elsewhere.
+	to, err := gitRepoImpl{}.Desired(c, s)
+	if err != nil {
+		return err
+	}
+	out, err = gitAs(c, s.User, append(args, to.Commit, "--")...)
+	if err != nil || out == "" {
+		return err
+	}
+	var commits []string
+	for line := range strings.Lines(out) {
+		id, subject, _ := strings.Cut(strings.TrimSpace(line), " ")
+		commits = append(commits, fmt.Sprintf("%s %q", id, c.Shown(subject)))
+	}
+	newest, _, _ := strings.Cut(commits[0], " ")
+	drop := "git fetch origin && git checkout -B " + s.Branch + " origin/" + s.Branch
+	if s.pinned() {
+		drop = "git fetch origin " + cmp.Or(s.Commit, "refs/tags/"+s.Tag) + " && git checkout --detach FETCH_HEAD"
+	}
+	return fmt.Errorf("%s has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: %s; push them, put them on another branch (git branch <name> %s), or drop them yourself (%s)",
+		s.Path, strings.Join(atMost(commits), ", "), newest, drop)
+}
+
+// pinnedRefs holds refs of tend's own, each called by the ID of its commit: those
+// that the config pinned and the remote had. No branch or tag may hold such a
+// commit, and one made in the checkout can be pinned too: only that is lost when
+// the checkout moves on.
+const pinnedRefs = "refs/tend/"
+
+// keepPinned gives the pinned commit, which the remote had, its ref in
+// pinnedRefs. That holds the commits before it too, so the refs of those go.
+func keepPinned(c *resource.Ctx, s *GitRepoSpec) error {
+	ref := pinnedRefs + s.Commit
+	if _, err := gitAs(c, s.User, "-C", s.Path, "update-ref", ref, s.Commit); err != nil {
+		return err
+	}
+	refs, err := gitAs(c, s.User, "-C", s.Path, "for-each-ref", "--format=%(refname)", "--merged="+s.Commit, pinnedRefs)
+	if err != nil {
+		return err
+	}
+	for _, old := range strings.Fields(refs) {
+		if old == ref {
+			continue
+		}
+		if _, err := gitAs(c, s.User, "-C", s.Path, "update-ref", "-d", old); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // updateRepo points origin at the URL and checks out what the spec names,
 // each where cur differs from the config: live, what is there, is something
 // else than cur only where the lifecycle ignores it.
 func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) error {
 	if err := s.refuseRootWork(c); err != nil {
 		return err
+	}
+	if !ignored(c, "commit") {
+		if err := refuseLocalCommits(c, s); err != nil {
+			return err
+		}
 	}
 	from := "origin"
 	if cur.URL != s.URL {
@@ -617,7 +717,8 @@ func checkOut(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	return git("checkout", "-B", s.Branch, remote)
 }
 
-// fetchCommit makes sure that the checkout's repository has the pinned commit.
+// fetchCommit makes sure that the checkout's repository has the pinned commit,
+// and notes in pinnedRefs one that the remote had.
 // Asked for by its ID, a server gives also one that no branch or tag holds, but
 // not every server does that: then everything its branches and tags hold is
 // fetched.
@@ -632,8 +733,15 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 		}
 		return err == nil, err
 	}
-	if ok, err := has(); err != nil || ok {
+	if ok, err := has(); err != nil {
 		return err
+	} else if ok {
+		// It can be one that was made here, unless a branch of the remote has it.
+		local, err := gitAs(c, s.User, "-C", s.Path, "rev-list", "--max-count=1", s.Commit, "--not", "--remotes", "--")
+		if err != nil || local != "" {
+			return err
+		}
+		return keepPinned(c, s)
 	}
 	_, byID := gitAs(c, s.User, "-C", s.Path, "fetch", from, s.Commit)
 	if resource.Interrupted(byID) {
@@ -646,7 +754,9 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	}
 	ok, err := has()
 	switch {
-	case err != nil || ok:
+	case err != nil:
+	case ok:
+		return keepPinned(c, s)
 	case byID == nil:
 		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, withoutLogin(c, s.URL, redactGitURLs))
 	default:

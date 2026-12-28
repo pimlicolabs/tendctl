@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -691,4 +692,56 @@ func TestUpdateKnowsTheSpecAppliedLast(t *testing.T) {
 	if want := []any{&kvSpec{Key: "k1", Value: "v1"}, &kvSpec{Key: "k1", Value: "v2"}}; !reflect.DeepEqual(applied, want) {
 		t.Fatalf("applied %v", applied)
 	}
+}
+
+// kvRecorded notes what Preview and Update find in Ctx.Applied and
+// Ctx.Recorded.
+type kvRecorded struct {
+	kvImpl
+	recorded *[]string
+}
+
+func (k kvRecorded) note(c *resource.Ctx, what string) {
+	was, _ := c.Applied.(*kvSpec)
+	if was == nil {
+		was = &kvSpec{Value: "nothing"}
+	}
+	*k.recorded = append(*k.recorded, fmt.Sprint(what, " ", was.Value, " ", c.Recorded["value"]))
+}
+
+func (k kvRecorded) Preview(c *resource.Ctx, s *kvSpec) (resource.Preview, error) {
+	k.note(c, "preview")
+	return resource.Preview{}, nil
+}
+
+func (k kvRecorded) Create(c *resource.Ctx, s *kvSpec, o *kvObserved) (kvData, error) {
+	k.note(c, "create")
+	return k.kvImpl.Create(c, s, o)
+}
+
+func (k kvRecorded) Update(c *resource.Ctx, s *kvSpec, o kvObserved, d kvData) error {
+	k.note(c, "update")
+	return k.kvImpl.Update(c, s, o, d)
+}
+
+// An update and its preview are told what was applied last and what that left,
+// not what was done by hand since. A create, also of a replaced resource and of
+// one that was deleted by hand, is told nothing.
+func TestUpdateKnowsWhatWasRecordedLast(t *testing.T) {
+	f := newFixture(t)
+	var recorded []string
+	f.use(false, kvRecorded{f.kv(), &recorded})
+	step := func(key, value string, want ...string) {
+		t.Helper()
+		recorded = nil
+		if f.apply(res(t, "a", key, value)); !slices.Equal(recorded, want) {
+			t.Fatalf("got %q, want %q", recorded, want)
+		}
+	}
+	step("k1", "v1", "preview nothing <nil>", "create nothing <nil>")
+	f.host["k1"] = "by hand"
+	step("k1", "v2", "preview v1 v1", "update v1 v1")
+	step("k2", "v3", "preview nothing <nil>", "create nothing <nil>")
+	delete(f.host, "k2")
+	step("k2", "v3", "preview nothing <nil>", "create nothing <nil>")
 }

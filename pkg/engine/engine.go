@@ -665,8 +665,9 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 		}
 	case ch.Action == Update:
 		c.Applied, _ = t.Decode(old.Spec)
+		c.Recorded = old.Observed
 		err := t.Update(c, it.spec, old.Data, it.settled)
-		c.Applied = nil
+		c.Applied, c.Recorded = nil, nil
 		if errors.Is(err, resource.ErrDisappeared) && !t.NeedsImport() && pl.disturbed(it, changed) {
 			// Gone with what this run changed, as a package is with the
 			// environment it was in, not deleted by someone else: it is made
