@@ -46,7 +46,7 @@ func (st *socketStart) run(c *resource.Ctx, s *SystemdServiceSpec, verb string) 
 		_, err := s.systemctl(c, verb, s.Name)
 		return err
 	}
-	if len(st.stopped) == 0 { // or else halt has stopped them
+	if len(st.stopped) == 0 { // or else systemd has refused the socket already
 		if _, err := st.look(c, s); err != nil {
 			return err
 		}
@@ -56,16 +56,18 @@ func (st *socketStart) run(c *resource.Ctx, s *SystemdServiceSpec, verb string) 
 		} else if resource.Interrupted(err) {
 			return err
 		}
-		stop, err := st.look(c, s) // a connection can have started the service since
-		if err != nil {
-			return err
-		}
-		if len(stop) > 0 {
-			c.Logf("stopping %s: %s does not start while its service runs", strings.Join(stop, ", "), s.Name)
-		}
-		if err := st.stop(c, s, stop); err != nil {
-			return err
-		}
+	}
+	// A connection can have started the service since. And when the old file is back,
+	// its service can run: the socket was to start another one, elsewhere.
+	stop, err := st.look(c, s)
+	if err != nil {
+		return err
+	}
+	if len(stop) > 0 {
+		c.Logf("stopping %s: %s does not start while its service runs", strings.Join(stop, ", "), s.Name)
+	}
+	if err := st.stop(c, s, stop); err != nil {
+		return err
 	}
 	if err := startTogether(c, s, append([]string{s.Name}, st.stopped...)); err != nil {
 		return err

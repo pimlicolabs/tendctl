@@ -1784,11 +1784,12 @@ func listening(h *host, addrs ...string) string {
 
 // A socket that is new to the host, for a service that runs and is not in the
 // config: the service goes on with it, or without it when the socket does not
-// start. When the socket gets another service, the first one lets go of the address.
+// start. When the socket gets another service, the first one lets go of the address,
+// and has it again when that fails, also when both services run.
 func TestSystemdServiceNewSocketOfARunningService(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.fixture(`cd /etc/systemd/system
-for n in "" -2; do printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStart=/usr/bin/sleep 10001\n' > tend-loose$n.service; done
+for n in "" -2; do printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStartPre=/usr/bin/test ! -S /run/tend-loose.sock\nExecStart=/usr/bin/sleep 10001\n' > tend-loose$n.service; done
 systemctl daemon-reload; systemctl start tend-loose.service`,
 			`for unit in tend-loose.service tend-loose-2.service; do systemctl stop $unit; rm -f /etc/systemd/system/$unit; done; systemctl daemon-reload`)
 		cfg := func(listen, service string) *graph.Graph {
@@ -1799,6 +1800,7 @@ systemd_service "socket" {
     [Socket]
     ListenStream=` + listen + `
     Service=` + service + `
+    RemoveOnStop=yes
     [Install]
     WantedBy=sockets.target
   EOT
@@ -1825,6 +1827,22 @@ systemd_service "socket" {
 				t.Fatalf("does not listen on %s", listen)
 			}
 		}
+		// The old file goes back: sshd has the port, and no service starts with a
+		// socket at that path.
+		h.sh("systemctl start tend-loose-2.service")
+		for _, k := range []struct{ listen, err string }{{"127.0.0.1:22", ""}, {"/run/tend-loose.sock", "tend-loose-2.service"}} {
+			if err := mountApplyErr(h, cfg(k.listen, "tend-loose-2.service")); err == nil || !strings.Contains(err.Error(), k.err) {
+				t.Fatalf("another service at %s: %v", k.listen, err)
+			}
+			check("another service at "+k.listen, "active active active")
+			if got := listening(h, "127.0.0.1:18114"); got == "" {
+				t.Fatalf("another service at %s: no longer listens", k.listen)
+			}
+			if p := h.plan(cfg("127.0.0.1:18114", "tend-loose.service")); !p.Empty() || p.HasDrift() {
+				t.Fatalf("plan after %s: %+v", k.listen, p)
+			}
+		}
+		h.sh("systemctl stop tend-loose-2.service")
 		h.apply(cfg("127.0.0.1:18114", "tend-loose-2.service"))
 		check("another service", "active active inactive")
 		h.sh("bash -c ': < /dev/tcp/127.0.0.1/18114'")

@@ -207,22 +207,30 @@ func TestSocketStartAgain(t *testing.T) {
 }
 
 // TestSocketHalt: for the old file to go back, all that a connection can have
-// started stops, and the socket then starts with the others of its service. When
-// nothing stopped for it, nothing else does.
+// started stops, and the socket then starts with the others of its service. The
+// service of the old file stops for that too, when it ran on until then. When nothing
+// stopped for the socket, nothing else does.
 func TestSocketHalt(t *testing.T) {
 	c, s := &resource.Ctx{Context: t.Context()}, &SystemdServiceSpec{Name: "x.socket"}
 	units := map[string]string{"x.socket": "Triggers=new.service\n", "new.service": "ActiveState=inactive\nTriggeredBy=x.socket\n"}
 	cmds := fakeSockets(t, units, false)
-	st := socketStart{stopped: []string{"y.socket", "old.service"}, left: []string{"old.service"}}
+	st := socketStart{stopped: []string{"y.socket", "part.service"}, left: []string{"part.service"}}
 	if err := st.halt(c, s); err != nil {
 		t.Fatal(err)
 	}
+	if got, want := cmds(), "stop x.socket, stop y.socket part.service new.service, reset-failed x.socket y.socket part.service"; got != want {
+		t.Errorf("ran %q, want %q", got, want)
+	}
+
+	cmds = fakeSockets(t, map[string]string{"x.socket": "Triggers=old.service\n", "old.service": "ActiveState=active\nTriggeredBy=x.socket\n"}, false)
 	if err := st.run(c, s, "start"); err != nil {
 		t.Fatal(err)
 	}
-	const want = "stop x.socket, stop y.socket old.service new.service, reset-failed x.socket y.socket old.service, together x.socket y.socket, start x.socket"
-	if got := cmds(); got != want || st.left != nil {
-		t.Errorf("ran %q, want %q; left %q", got, want, st.left)
+	if got, want := cmds(), "stop old.service, reset-failed x.socket y.socket part.service old.service, together x.socket y.socket, start x.socket"; got != want {
+		t.Errorf("the old file: ran %q, want %q", got, want)
+	}
+	if got := strings.Join(st.stopped, " "); got != "y.socket part.service old.service" || st.left != nil {
+		t.Errorf("stopped %q, left %q", got, st.left)
 	}
 
 	cmds = fakeSockets(t, units, false)
