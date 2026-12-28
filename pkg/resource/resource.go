@@ -376,7 +376,7 @@ type Triggered[S any] interface {
 // only restart.
 //
 // TriggerActions declares them, the weakest first: each does everything that
-// those before it do. Of those that fire in one apply, only the last in this
+// those before it do. Of those that fire together, only the last in this
 // order runs. Two of which neither covers the other cannot both be actions of
 // one type. Trigger runs the one with the name.
 type NamedTriggers[S any] interface {
