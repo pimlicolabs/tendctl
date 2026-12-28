@@ -80,6 +80,9 @@ var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, placed]("python_v
 
 func (venvImpl) Systems() []string { return linuxAndMacOS }
 
+// DeleteUnused: as a directory.
+func (venvImpl) DeleteUnused() {}
+
 func (venvImpl) ID(s *PythonVenvSpec) string { return s.Path }
 
 // Read reads pyvenv.cfg and the tree's owners; it runs nothing from the

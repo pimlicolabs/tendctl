@@ -726,6 +726,39 @@ uv_tool "cow" {
 	})
 }
 
+// TestUvPythonReplacedUnderTool: a Python that gets another version stays until
+// its tool, which lists it in triggered_by, has moved to the new one, also when
+// the move fails first: then no release is left that tend has forgotten.
+func TestUvPythonReplacedUnderTool(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		s := mainScope(h)
+		s.fixture("true", "rm -rf "+uvShare(s)+" "+s.bin+"/python3.12 "+s.bin+"/python3.13 "+s.bin+"/pycowsay")
+		cfg := func(python, tool string) *graph.Graph {
+			return uvPythonOf(s, uvPythonUv, `
+uv_tool "cow" {
+  name         = "pycowsay"
+  version      = "`+tool+`"
+  python       = "`+python+`"`+s.attr()+`
+  triggered_by = [uv_python.py]
+}
+`, python)
+		}
+		h.apply(uvGraph(h, uvPythonUv, ""))
+		h.apply(cfg("3.12", "0.0.0.2"))
+		if err := uvPythonApplyErr(h, cfg("3.13", "99.0")); err == nil || !strings.Contains(err.Error(), "uv_tool.cow") {
+			t.Fatalf("got %v", err)
+		}
+		h.apply(cfg("3.13", "0.0.0.2"))
+		if got := h.sh("ls -1 " + uvPythonDir(s) + " | sed -n 's/^cpython-\\(3\\.[0-9]*\\)\\.[0-9]*-.*/\\1/p'"); got != "3.13\n" || uvPythonPresent(h, s.bin+"/python3.12") {
+			t.Fatalf("releases %q, or the command stays", got)
+		}
+		if got := s.run(s.bin + "/pycowsay moo"); !strings.Contains(got, "moo") {
+			t.Fatalf("pycowsay: %q", got)
+		}
+	})
+}
+
 // TestUvPythonLeavesOnceUvIsBack: a Python leaves the config while uv,
 // which removes it, was deleted by hand: it goes once the same apply has
 // put uv back, whether its link was deleted, the directory the link leads to

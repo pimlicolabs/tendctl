@@ -344,6 +344,42 @@ authorized_key "root" {
 	})
 }
 
+// A block that held root's only key gets another user, and root another key,
+// which comes after what the block triggers: the old key goes once that is there.
+func TestAuthorizedKeyLastOfRootMoves(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const keys = "/root/.ssh/authorized_keys"
+		h.user("tend-ak")
+		h.fixture("mkdir -p -m 0700 /root/.ssh && if [ -e "+keys+" ]; then mv "+keys+" "+keys+".tend-saved; fi",
+			"rm -f "+keys+"; if [ -e "+keys+".tend-saved ]; then mv "+keys+".tend-saved "+keys+"; fi")
+		ran := h.scratch("moves") + "/ran"
+		cfg := func(user, more string) *graph.Graph {
+			return h.graph(`
+authorized_key "k" {
+  user = "` + user + `"
+  key  = "` + akEd25519 + `"
+}
+exec "note" {
+  command      = "touch ` + ran + `"
+  creates      = "` + ran + `"
+  undo         = "rm -f ` + ran + `"
+  triggered_by = authorized_key.k
+}
+` + more)
+		}
+		h.apply(cfg("root", ""))
+		p := h.apply(cfg("tend-ak", `
+authorized_key "root" {
+  user       = "root"
+  key        = "`+akECDSA+`"
+  depends_on = exec.note
+}`))
+		want(t, "the plan", summary(p), "authorized_key.k:replace exec.note:trigger authorized_key.root:create")
+		want(t, "root's keys", h.sh("cat "+keys), akECDSA+"\n")
+		want(t, "the user's keys", h.sh("cat "+akKeys("tend-ak")), akEd25519+"\n")
+	})
+}
+
 // Nor is the last key of the user tend connects as.
 func TestAuthorizedKeyOfTheLoginUserStays(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {

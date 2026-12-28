@@ -570,6 +570,10 @@ var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, st
 	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; the plan fails rather than delete the last key that logs in root or the user tend connects as. Keys that leave the config are deleted before new ones are added, so swapping that last key takes two applies: one with both keys, one with the new key alone. With absent = true, removing it changes no line.",
 	false, authorizedKeyImpl{})
 
+// DeleteUnused: Delete refuses the last key that logs in, and a later resource
+// can add another.
+func (authorizedKeyImpl) DeleteUnused() {}
+
 func (authorizedKeyImpl) ID(s *AuthorizedKeySpec) string { return s.User + ": " + s.fingerprint }
 
 // openKeysHome opens the home of user, through which every path in it is

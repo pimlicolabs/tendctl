@@ -351,6 +351,9 @@ var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_re
 
 func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
 
+// DeleteUnused: as a directory.
+func (gitRepoImpl) DeleteUnused() {}
+
 func (gitRepoImpl) ID(s *GitRepoSpec) string { return s.Path }
 
 // hasCheckout reports whether a checkout is at path. Nothing there and an
@@ -748,6 +751,9 @@ var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, placed](
 	true, gitBareRepoImpl{})
 
 func (gitBareRepoImpl) Systems() []string { return linuxAndMacOS }
+
+// DeleteUnused: as a directory.
+func (gitBareRepoImpl) DeleteUnused() {}
 
 func (gitBareRepoImpl) ID(s *GitBareRepoSpec) string { return s.Path }
 

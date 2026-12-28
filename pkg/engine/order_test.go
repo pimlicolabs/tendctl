@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -400,6 +401,19 @@ func TestRemovalWaitsForItsTool(t *testing.T) {
 			[]graph.Resource{tool, typed(t, "kv.next", "next")},
 			"tool", "kv.tool:create kv.next:create last.remote:delete", "create tool, create next, delete remote",
 		},
+		{
+			"it depends on a replaced one that a trigger lists",
+			[]graph.Resource{tool, typed(t, "kv.conf", "c1"), typed(t, "pkg.a", "a", "kv.tool", "kv.conf"), triggered(typed(t, "kv.svc", "svc"), "kv.conf")},
+			[]graph.Resource{typed(t, "kv.conf", "c2"), triggered(typed(t, "kv.svc", "svc"), "kv.conf"), tool},
+			"tool", "kv.conf:replace kv.tool:create pkg.a:delete kv.svc:trigger", "create c2, create tool, delete a, delete c1",
+		},
+		{
+			// The tool needs what the trigger is for: the old one waits.
+			"it depends on a replaced one that a trigger before the tool lists",
+			[]graph.Resource{tool, typed(t, "kv.conf", "c1"), typed(t, "pkg.a", "a", "kv.tool", "kv.conf"), triggered(typed(t, "kv.svc", "svc"), "kv.conf")},
+			[]graph.Resource{typed(t, "kv.conf", "c2"), triggered(typed(t, "kv.svc", "svc"), "kv.conf"), typed(t, "kv.tool", "tool", "kv.svc")},
+			"tool", "kv.conf:replace kv.svc:trigger kv.tool:create pkg.a:delete", "create c2, create tool, delete a, delete c1",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toolFixture(t)
@@ -598,14 +612,35 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 					break
 				}
 				cleared[k] = true
-				leave[r] = removal{at: k, by: k, clears: true}
+				leave[r] = removal{at: k, by: k, ready: k + 1, clears: true}
+			}
+			if rm := leave[r]; !rm.clears {
+				rm.ready = []int{0, 0, rnd.IntN(last) + 1, last + 1}[rnd.IntN(4)]
+				for i := range last {
+					if rnd.IntN(8) == 0 {
+						rm.triggers = append(rm.triggers, i)
+					}
+				}
+				leave[r] = rm
 			}
 		}
 		cyclic := seed%4 == 0
 		if cyclic {
 			recs[0].DependsOn = []string{fmt.Sprint("r", n-1)}
 		}
-		steps := deleteOrder(nil, leave, last, reg)
+		// goes is the step at which each goes without any trigger.
+		goes, untriggered := map[*state.Record]int{}, maps.Clone(leave)
+		for r, rm := range untriggered {
+			rm.triggers = nil
+			untriggered[r] = rm
+		}
+		steps, _ := deleteOrder(nil, untriggered, last, reg)
+		for i, s := range steps {
+			for _, r := range s {
+				goes[r] = i
+			}
+		}
+		steps, early := deleteOrder(nil, leave, last, reg)
 		place, step := map[string]int{}, map[string]int{}
 		for i, s := range steps {
 			for _, r := range s {
@@ -618,17 +653,83 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 		if len(place) != n {
 			t.Fatalf("seed %d: %d of %d go", seed, len(place), n)
 		}
+		for _, e := range early {
+			if e[1] < e[0] || e[1] >= last {
+				t.Errorf("seed %d: item %d is to come after %d", seed, e[0], e[1])
+			}
+		}
 		if cyclic {
 			continue
 		}
-		// forced reports whether r, or one that waits for it, had to go
-		// before step.
-		var forced func(r *state.Record, step int) bool
-		forced = func(r *state.Record, step int) bool {
-			return leave[r].by < step || slices.ContainsFunc(r.DependsOn, func(d string) bool {
+		// own is the first step to which a trigger can bring r forward, for r
+		// alone, and the item that must come before the trigger for that.
+		own := func(r *state.Record) (step, item int) {
+			if n := goes[r]; n < last && n < leave[r].ready {
+				return n, n
+			}
+			return leave[r].ready, leave[r].ready - 1
+		}
+		// chain is r and all that go before it.
+		var chain func(r *state.Record) []*state.Record
+		chain = func(r *state.Record) []*state.Record {
+			out := []*state.Record{r}
+			for _, o := range recs {
+				if slices.Contains(o.DependsOn, r.Address) {
+					out = append(out, chain(o)...)
+				}
+			}
+			return out
+		}
+		// ready is that step for r and all that go before it.
+		ready := func(r *state.Record) int {
+			n := 0
+			for _, o := range chain(r) {
+				step, _ := own(o)
+				n = max(n, step)
+			}
+			return n
+		}
+		// trigger is the first item that r goes before, or last.
+		trigger := func(r *state.Record) int {
+			for _, i := range leave[r].triggers {
+				if i >= ready(r) {
+					return i
+				}
+			}
+			return last
+		}
+		// asked reports whether r, or one that waits for it, had to go before
+		// step, by what when says of each.
+		var asked func(r *state.Record, step int, when func(r *state.Record) int) bool
+		asked = func(r *state.Record, step int, when func(r *state.Record) int) bool {
+			return when(r) < step || slices.ContainsFunc(r.DependsOn, func(d string) bool {
 				i := slices.IndexFunc(recs, func(o *state.Record) bool { return o.Address == d })
-				return forced(recs[i], step)
+				return asked(recs[i], step, when)
 			})
+		}
+		by := func(r *state.Record) int { return min(leave[r].by, trigger(r)) }
+		unasked := func(r *state.Record) int { return min(leave[r].at, leave[r].by) }
+		// Each item that comes too soon for a record is to come after all that
+		// this and those before it wait for.
+		want := map[[2]int]bool{}
+		for _, r := range recs {
+			for _, i := range leave[r].triggers {
+				if i >= ready(r) || ready(r) > last {
+					continue
+				}
+				for _, o := range chain(r) {
+					if step, item := own(o); step > i {
+						want[[2]int{i, item}] = true
+					}
+				}
+			}
+		}
+		said := map[[2]int]bool{}
+		for _, e := range early {
+			said[e] = true
+		}
+		if !maps.Equal(said, want) {
+			t.Errorf("seed %d: too early: %v, want %v", seed, said, want)
 		}
 		for _, r := range recs {
 			for _, d := range r.DependsOn {
@@ -638,8 +739,12 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 			}
 			if l := leave[r]; step[r.Address] > l.by {
 				t.Errorf("seed %d: %s goes at %d, later than %d", seed, r.Address, step[r.Address], l.by)
-			} else if step[r.Address] < l.from && !forced(r, l.from) {
+			} else if step[r.Address] < l.from && !asked(r, l.from, by) {
 				t.Errorf("seed %d: %s goes at %d, sooner than %d", seed, r.Address, step[r.Address], l.from)
+			} else if step[r.Address] > trigger(r) {
+				t.Errorf("seed %d: %s goes at %d, after what it triggers at %d", seed, r.Address, step[r.Address], trigger(r))
+			} else if step[r.Address] < l.ready && !asked(r, l.ready, unasked) {
+				t.Errorf("seed %d: a trigger brings %s to %d, before it is ready at %d", seed, r.Address, step[r.Address], l.ready)
 			}
 		}
 	}

@@ -89,7 +89,10 @@ type Ctx struct {
 	// RemovedLast holds "<type> <id>" of every record the plan deletes only
 	// once the resources in the config are applied, such as the old one of a
 	// replaced resource: its removal finds them on the host, as
-	// RemovalChecker's CheckRemovals must know. It is set for that call.
+	// RemovalChecker's CheckRemovals must know. A replaced one that goes
+	// before what it triggers is in it too, and finds its own replacement but
+	// not all that comes later, unless its type is a DeleteUnused or
+	// DeleteLast one. It is set for that call.
 	RemovedLast map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
@@ -386,7 +389,20 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // its user, waits with it. A record that a resource's triggered_by lists is
 // still removed before that resource is applied, so the trigger reacts to
 // its removal, and so is one that a record which must go by then waits for.
+// A replaced record waits for the resources also when one lists it
+// (DeleteUnused).
 type DeleteLast interface{ DeleteLast() }
+
+// DeleteUnused marks a type whose removal fails, or leaves a part, while
+// something uses what it manages, such as a user who runs a process, a
+// filesystem with an open file, or a directory in which a service writes, or
+// while there is no other, such as the last key that logs root in. A replaced
+// record is otherwise removed before a resource whose triggered_by lists it is
+// applied, so that the trigger's action does not find the old beside the new.
+// One of this type, or of a DeleteLast type, is removed after the resources in
+// the config are applied, and what it depends on after it: that action can be
+// the restart that lets go of it, and a later resource the other one.
+type DeleteUnused interface{ DeleteUnused() }
 
 // NeedsSystemd marks a type none of whose resources can be applied where
 // systemd does not run, as in most containers. One that only tells systemd what
@@ -670,6 +686,7 @@ type Type struct {
 	knownByAddress      bool
 	deleteBeforeReplace bool
 	deleteLast          bool
+	deleteUnused        bool
 	needsSystemd        bool
 	refills             bool
 	redirects           bool
@@ -873,6 +890,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	_, t.knownByAddress = impl.(KnownByAddress)
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.deleteUnused = impl.(DeleteUnused)
 	_, t.needsSystemd = impl.(NeedsSystemd)
 	_, t.deletesTree = impl.(TreeDeleter)
 	_, t.refills = impl.(Refiller)
@@ -1085,6 +1103,11 @@ func (t *Type) DeletesTree() bool { return t.deletesTree }
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).
 func (t *Type) DeletesLast() bool { return t.deleteLast }
+
+// DeletesUnused reports whether a replaced record is removed after the
+// resources in the config are applied, also when one lists it in triggered_by
+// (DeleteUnused).
+func (t *Type) DeletesUnused() bool { return t.deleteUnused }
 
 // NeedsSystemd reports whether no resource of the type can be applied where
 // systemd does not run (NeedsSystemd).

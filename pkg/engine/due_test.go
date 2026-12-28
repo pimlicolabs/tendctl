@@ -560,10 +560,11 @@ func only(read, now string) string {
 	}), " ")
 }
 
-// TestDueAtRandom applies random configs of two sources and two daemons, the
-// second of which the first triggers, with failures and changes by hand. The
-// host tells: after an apply that worked, no daemon runs on what a source held
-// before tend changed it, and one that ran an action had reason to.
+// TestDueAtRandom applies random configs of two sources, which can move to
+// another key, and two daemons, the second of which the first triggers, with
+// failures and changes by hand. The host tells: after an apply that worked, no
+// daemon runs on what a source held before tend changed it, and one that ran an
+// action had reason to.
 func TestDueAtRandom(t *testing.T) {
 	for seed := range uint64(100) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -579,7 +580,7 @@ func TestDueAtRandom(t *testing.T) {
 				var by []string
 				for _, k := range []string{"x", "y"} {
 					if r.IntN(4) > 0 {
-						rs = append(rs, res(t, k, k, fmt.Sprint(r.IntN(3))))
+						rs = append(rs, res(t, k, k+[]string{"", "2"}[r.IntN(2)], fmt.Sprint(r.IntN(3))))
 						by = append(by, "kv."+k+" "+[]string{"reload", "restart"}[r.IntN(2)])
 					}
 				}

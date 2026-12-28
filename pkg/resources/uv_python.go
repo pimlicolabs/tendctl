@@ -70,6 +70,10 @@ var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, uvPythonData]("uv
 
 func (uvPythonImpl) Systems() []string { return linuxAndMacOS }
 
+// DeleteUnused: a release that a uv tool runs on stays until the tool moves to
+// another, and has no record by then.
+func (uvPythonImpl) DeleteUnused() {}
+
 func (uvPythonImpl) ID(s *UvPythonSpec) string {
 	if s.User == "" {
 		return s.minor()

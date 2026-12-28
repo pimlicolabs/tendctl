@@ -121,6 +121,7 @@ func (t *Type) CoreOnly() []string {
 		{"Concealer", t.conceal != nil},
 		{"IDConcealer", t.concealID != nil},
 		{"KnownByAddress", t.knownByAddress},
+		{"DeleteUnused", t.deleteUnused},
 		{"Refiller", t.refills},
 		{"Redirector", t.redirects},
 		{"NeedsSystemd", t.needsSystemd},
