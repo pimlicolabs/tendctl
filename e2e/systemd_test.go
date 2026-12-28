@@ -1841,14 +1841,16 @@ systemd_service "socket" {
 
 // A socket whose file is not tend's, such as a package's, for a running service that
 // does not start beside it: the socket goes down again and the service runs on. It is
-// still to start in the next plan.
+// still to start in the next plan, but for one that tend gave back to its package.
 func TestSystemdServiceSocketBesideItsService(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const pkg = "/usr/lib/systemd/system/tend-own-pkg.socket"
 		h.fixture(`cd /etc/systemd/system
 printf '[Service]\nExecStartPre=/usr/bin/test ! -S /run/tend-own.sock\nExecStart=/usr/bin/sleep 10001\n' > tend-own.service
 printf '[Socket]\nListenStream=/run/tend-own.sock\nRemoveOnStop=yes\n' > tend-own.socket
+printf '[Socket]\nListenStream=/run/tend-own.sock\nRemoveOnStop=yes\nService=tend-own.service\n' > `+pkg+`
 systemctl daemon-reload; systemctl start tend-own.service`,
-			`systemctl stop tend-own.socket tend-own.service; rm -f /etc/systemd/system/tend-own.service /etc/systemd/system/tend-own.socket; systemctl daemon-reload`)
+			`systemctl stop tend-own.socket tend-own-pkg.socket tend-own.service; rm -f /etc/systemd/system/tend-own.service /etc/systemd/system/tend-own.socket `+pkg+`; systemctl daemon-reload`)
 		g := h.graph(`
 systemd_service "socket" {
   name    = "tend-own.socket"
@@ -1868,6 +1870,24 @@ systemd_service "socket" {
 			if got := h.sh("systemctl is-active tend-own.socket tend-own.service || true"); got != "inactive\nactive\n" {
 				t.Fatalf("after apply %d: the socket and the service: %q", i, got)
 			}
+		}
+
+		hiding := func(unitFile string) *graph.Graph {
+			return h.graph(`
+systemd_service "socket" {
+  name    = "tend-own-pkg.socket"
+  enabled = false
+` + unitFile + `
+}`)
+		}
+		h.apply(hiding(`  unit_file = "[Socket]\nListenStream=127.0.0.1:18138\nService=tend-own.service\n"`))
+		h.apply(hiding(""))
+		if err := mountApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), "tend-own.service") {
+			t.Fatalf("a package's file: %v", err)
+		}
+		h.apply(h.graph("")) // tend's file is gone, so nothing is left to do
+		if got := h.sh("systemctl is-active tend-own-pkg.socket tend-own.service || true"); got != "inactive\nactive\n" {
+			t.Fatalf("a package's file: the socket and the service: %q", got)
 		}
 	})
 }

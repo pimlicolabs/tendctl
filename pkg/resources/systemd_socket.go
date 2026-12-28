@@ -65,6 +65,20 @@ func (st *socketStart) run(c *resource.Ctx, s *SystemdServiceSpec, verb string) 
 	return err
 }
 
+// finish comes after run, whose error it takes, for a socket whose file stays as it is
+// now: it starts again what stopped. When something fails, such as a service that does
+// not start beside the socket, the socket goes down again for that to run on.
+func (st *socketStart) finish(c *resource.Ctx, s *SystemdServiceSpec, err error) error {
+	if err == nil {
+		err = st.again(c, s)
+	}
+	if err == nil || len(st.stopped) == 0 {
+		return err
+	}
+	halted := st.halt(c, s)
+	return errors.Join(err, halted, st.again(c, s))
+}
+
 // again starts what stopped, each on its own: newer systemctl starts none of
 // several when it cannot start one. A former service that needs its socket stays
 // stopped.
@@ -99,7 +113,7 @@ func (st *socketStart) halt(c *resource.Ctx, s *SystemdServiceSpec) error {
 			units = append(units, unit)
 		}
 	}
-	c.Logf("stopping %s: tend takes back its change to %s", strings.Join(units, ", "), s.Name)
+	c.Logf("tend takes back its change to %s: stopping it and %s", s.Name, strings.Join(units, ", "))
 	return errors.Join(halted, err, st.stop(c, s, units))
 }
 

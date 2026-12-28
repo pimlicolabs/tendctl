@@ -476,15 +476,7 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 		return err
 	}
 	if s.UnitFile == "" || cur.UnitSHA256 == sha256Hex([]byte(s.UnitFile)) {
-		err = convergeUnit(c, s, nil, start)
-		if err == nil {
-			err = start.again(c, s)
-		}
-		if err == nil || len(start.stopped) == 0 {
-			return err
-		}
-		halted := start.halt(c, s)
-		return errors.Join(err, halted, start.again(c, s))
+		return start.finish(c, s, convergeUnit(c, s, nil, start))
 	}
 	change := &unitChange{undo: func() error { return nil }}
 	if relink {
@@ -834,7 +826,7 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 // Delete stops, disables and deletes the unit. Without unit_file it leaves
 // the unit as it is, unless tend wrote its file while unit_file was set: that
 // file goes, and a unit the file hid, such as a package's, takes over the
-// state.
+// state. A socket beside which its service does not start stays down.
 func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error {
 	enabled, running := false, false
 	if s.UnitFile == "" {
@@ -864,8 +856,7 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 	if staying(c, s.unitPath()) || forgottenFile(c, s.unitPath()) {
 		return nil // another resource's file, which stays
 	}
-	err = replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start)
-	return errors.Join(err, start.again(c, s))
+	return start.finish(c, s, replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running, start))
 }
 
 // wroteUnit reports whether the unit's file is one tend wrote for this
