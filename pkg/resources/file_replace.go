@@ -17,7 +17,7 @@ import (
 // FileReplaceSpec is every match of a regular expression in a text file,
 // replaced.
 type FileReplaceSpec struct {
-	Path        string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the replacement is applied: tend never creates it."`
+	Path        string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the replacement is applied: tend never creates it. tend writes a new file in place of the old one, so another hard link to it keeps the old content: use a symbolic link, or a bind mount of its directory, instead."`
 	Regexp      string `hcl:"regexp" json:"regexp" doc:"Regular expression (Go RE2 syntax), matched against the whole file, not each line: ^ and $ match at the start and end of every line, and . does not match a line break unless (?s) is set. Every match is replaced. The replaced text must not change when replaced again, or the plan fails."`
 	Replacement string `hcl:"replacement" json:"replacement" doc:"Text that replaces each match: $1 or ${1} is a group's text, ${name} a named group's, $0 the whole match, $$ a $. In HCL, write ${1} as $${1}. An empty string deletes the matches."`
 	// Validate and sensitive are not observed: they guard and hide writes.
@@ -270,7 +270,7 @@ func (fileReplaceImpl) Desired(c *resource.Ctx, s *FileReplaceSpec) (fileReplace
 }
 
 func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Preview, error) {
-	current, _, err := readText(s.Path)
+	current, exists, err := readText(s.Path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -278,7 +278,7 @@ func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Pr
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(s.Path, current, out, hides(c, s.Sensitive, s.Path)), nil
+	return edits(textPreview(s.Path, current, out, hides(c, s.Sensitive, s.Path)), exists), nil
 }
 
 // SecretPaths: a sensitive replacement hides the file from every plan,

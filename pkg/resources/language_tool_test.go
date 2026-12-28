@@ -3,7 +3,6 @@ package resources
 import "testing"
 
 func TestLanguageToolMissing(t *testing.T) {
-	npm := languageTool{Name: "npm", Linux: linuxPackages("npm", "nodejs"), Formula: "node"}
 	uv := languageTool{Name: "uv", Linux: anyLinuxPackage, Formula: "uv"}
 	ruby := languageTool{Name: "ruby", Linux: anyLinuxPackage}
 	const root = "root has no npm: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. " +
@@ -14,10 +13,10 @@ func TestLanguageToolMissing(t *testing.T) {
 		user string
 		want string
 	}{
-		{npm, "linux", "root", `npm is not installed: install it first, with apt_package "npm" (Debian family) or dnf_package "nodejs" (RHEL family) in depends_on`},
+		{npmTool, "linux", "root", `npm is not installed: install it first, with apt_package "npm" (Debian family) or dnf_package "nodejs" (RHEL family), and dnf_package "npm" where that does not bring it, in depends_on`},
 		{uv, "linux", "dev", "uv is not installed: install it first, with an apt_package or dnf_package in depends_on"},
-		{npm, "darwin", "dev", `npm is not installed: install it first, with brew_package "node" in depends_on`},
-		{npm, "darwin", "root", root},
+		{npmTool, "darwin", "dev", `npm is not installed: install it first, with brew_package "node" in depends_on`},
+		{npmTool, "darwin", "root", root},
 		{ruby, "darwin", "root", "there is no ruby in /usr/bin, where macOS has it"},
 	} {
 		if got := tc.tool.missingOn(tc.goos, tc.user).Error(); got != tc.want {

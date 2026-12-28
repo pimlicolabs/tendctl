@@ -53,11 +53,15 @@ one of three kinds, which can depend on the spec:
 | Kind | Finds the thing there, without a record | The resource leaves the config |
 |---|---|---|
 | By ID (the default) | adopts it: a name, path or key says it is the same thing | created or imported: deleted. Adopted: the plan fails until `on_remove` or a `removed` block says `"delete"` or `"forget"` |
-| `Setting` | sets the value | the value stays, files tend wrote for it go; never needs a decision |
+| `Setting` | sets the value | the value stays unless a `Deleter` says that it goes, files tend wrote for it go; never needs a decision |
 | `Matcher` | the plan fails until an `import` block covers it | deleted |
 
 - A `Setting` is a value every host has (time zone, sysctl), or text found by a pattern. A
   `Matcher` has no ID on the host until tend marks it (`cron_job`).
+- When the spec does not say whether `Delete` deletes the thing, the type is a `Deleter`,
+  which mostly answers from D: `file_line` deletes a line that it added, and `archive`
+  and `git_repo` leave a directory that was there. The plan then says what happens, and
+  `prevent_destroy` refuses it.
 - `Delete` works from state alone, also for what tend adopted, and can run again after a
   failure: what is gone already is no error.
 - `Delete` refuses what would lock out root or the user tend connects as. It leaves what
@@ -67,6 +71,11 @@ one of three kinds, which can depend on the spec:
   unless another resource keeps it. One that was there before stays, empty.
 - When deleting would lose data that the thing holds (`docker_volume`, `postgres_database`),
   the plan needs an `on_remove` also for what tend created (`RemovalCheck.Loses`).
+- When the ID changes, the new one is made first, but for a `DeleteBeforeReplace` type. The
+  old one goes before what lists the resource in `triggered_by`, so that a service does not
+  read both, and otherwise at the end. A type whose removal fails, or leaves a part, while
+  something uses the thing, or while there is no other, says so (`DeleteUnused`, as `user`,
+  `directory` and `authorized_key`, or `DeleteLast`): its old one goes at the end.
 - The plan says what a removal takes along or why it cannot go ahead (`RemovalChecker`).
   What stays because something needs it is logged.
 - A type that looks for what no resource declares, other than by path (`homebrew`), is a
@@ -96,6 +105,10 @@ A complete list has `[]` for this (`groups = []`).
 - `doc` tags are the reference: what it is, what the default does, then "Default X." or
   "Omit it to ...". A type's doc says what removing it does.
 - An attribute the config omits, so tend does not manage it, is not observed.
+- An attribute whose desired value is not the config's alone, such as the latest commit
+  of a branch or the version of an interpreter, goes in `Follows` (`Follower`), with the
+  attributes that say what it follows. In `ignore_changes` it stays until one of those
+  changes.
 - A file tend adds to a `.d` directory starts with `tend-` when tend picks its name. Where
   the name is the object's, it is the tool's usual one (`<name>.repo`).
 
@@ -131,9 +144,11 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
   they show nothing. What only the tool or its daemon can tell, such as a role of a
-  PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
-  `Create` finds. Without that, tend would take it for its own and delete it unasked,
-  and a plan that removes it would take it for gone and leave out what that triggers.
+  PostgreSQL that is down, it reports absent with `Ctx.Unseen`, and says in `Ctx.Unmet`
+  what keeps it from looking: tend then adopts what `Create` finds, and the plan says that
+  the thing could not be read, and why. Without that, the plan would say that it was
+  deleted, tend would take it for its own and delete it unasked, and a plan that removes
+  it would take it for gone and leave out what that triggers.
   Where nothing in an apply lets `Read` look, such as a permission of macOS, it fails.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
@@ -155,7 +170,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   that can react in more ways than one implements `NamedTriggers` instead: each action has
   a name, for `triggers`, and an argument, `<participle>_by`. So does a service that can
   only restart, which then reads as the others do. List the actions weakest first, where
-  each does all that those before it do: of those that fire in one apply, only the last
+  each does all that those before it do: of those that fire together, only the last
   runs.
 - A trigger is owed until its action has run, or until the type itself did what the action
   does. `Create` and `Update` say the latter with `Ctx.Started`: set it when what the
@@ -172,6 +187,10 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - A type that writes or edits a file names it (`FileOwner`, `PathKeeper`), so a purging
   directory keeps it. One that follows a link there names every path the link leads
   through and the file at its end (`followLinks`), or the purge deletes that.
+- A `FileOwner` whose ID is a name, not the path, and that also observes something else,
+  such as whether a service runs, says whether its files are as the last apply left them
+  (`FileChecker`). They then stay tend's own when another resource takes them over, whatever
+  became of the rest. A `Setting` needs none: its file can have been there before.
 - A missing parent of a path in the config is an error; only `directory` and `mount` make
   theirs. A missing system directory for tend's files (`/etc/sysctl.d`) is made and stays,
   as `~/.local/bin` does. A `~/.ssh` or mount point tend made goes when empty.

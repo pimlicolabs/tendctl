@@ -361,7 +361,10 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		if shows {
 			renderDiff(w, c.Diff)
 		}
-		renderContent(w, c, shows || revealed[c.Address])
+		// Something new in a file that is there shows where it goes, but not its
+		// attributes, which are all new.
+		edits := c.Edits && c.Action == engine.Create
+		renderContent(w, c, shows || edits || revealed[c.Address])
 	}
 	var counts []string
 	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Undecided, engine.Trigger, engine.Move, engine.Import} {

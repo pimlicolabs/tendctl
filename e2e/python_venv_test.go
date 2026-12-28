@@ -1057,16 +1057,17 @@ python_venv "app" {
 	})
 }
 
-// TestPythonVenvIgnoredPythonUpgradedSince: an earlier resource of the apply
-// puts another Python at the ignored python, and the environment with its
-// packages stays.
-func TestPythonVenvIgnoredPythonUpgradedSince(t *testing.T) {
+// TestPythonVenvIgnoredPythonUpgraded: another Python is at the ignored python by
+// now, put there since the last apply or by an earlier resource of this one. The
+// environment with its packages stays, until the config names another python.
+func TestPythonVenvIgnoredPythonUpgraded(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.user("tend-tester")
 		pvPython(h)
 		const venv, python, upgraded = "/opt/tend-ignored-late", "/opt/tend-ignored-python", "/opt/tend-ignored-upgraded"
-		h.fixture("printf '#!/bin/sh\\nexec python3 \"$@\"\\n' > "+python+" && chmod 755 "+python, "rm -f "+python+" "+upgraded)
-		cfg := func(before, after string, systemSite bool) *graph.Graph {
+		first := `printf '#!/bin/sh\nexec python3 "$@"\n' > ` + python + " && chmod 755 " + python
+		h.fixture(first, "rm -f "+python+" "+upgraded)
+		cfg := func(before, after, python string, systemSite bool) *graph.Graph {
 			return h.graph(before + fmt.Sprintf(`
 python_venv "app" {
   path                 = %q
@@ -1080,16 +1081,37 @@ python_venv "app" {
   }
 }`, venv, python, systemSite, after))
 		}
-		h.apply(cfg("", "", false))
-		pvMarker(h, venv, "tend-tester")
 		// It says it is 3.1, as another version would, when tend asks.
 		upgrade := `printf '#!/bin/sh\ncase "$2" in -c) python3 "$@" | sed 1s,.*,3.1,;; *) exec python3 "$@";; esac\n' > ` + python + " && touch " + upgraded
-		applyLate(h, cfg(lateExec(upgrade, upgraded), "exec.late", true))
-		if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
-			t.Fatalf("the upgraded Python says %q", got)
+		stays := func(systemSite string) {
+			t.Helper()
+			if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
+				t.Fatalf("the upgraded Python says %q", got)
+			}
+			if !pvHasMarker(h, venv) || pvSystemSite(h, venv) != systemSite {
+				t.Fatalf("packages kept: %v, system site-packages seen: %s", pvHasMarker(h, venv), pvSystemSite(h, venv))
+			}
 		}
-		if !pvHasMarker(h, venv) || pvSystemSite(h, venv) != "True" {
-			t.Fatalf("packages kept: %v, system site-packages seen: %s", pvHasMarker(h, venv), pvSystemSite(h, venv))
+		h.apply(cfg("", "", python, false))
+		pvMarker(h, venv, "tend-tester")
+		h.sh(upgrade)
+		if got := summary(h.apply(cfg("", "", python, false))); got != "" {
+			t.Fatalf("upgraded since: got %s", got)
+		}
+		stays("False")
+
+		h.sh("rm " + upgraded + " && " + first)
+		h.apply(cfg(lateExec(upgrade, upgraded), "exec.late", python, true))
+		stays("True")
+
+		// On another Python by hand, it stays there too.
+		h.sh("sed -i 's/^version = .*/version = 3.2.0/' " + venv + "/pyvenv.cfg")
+		if got := summary(h.apply(cfg("", "", python, true))); got != "exec.late:delete" {
+			t.Fatalf("got %s", got)
+		}
+		stays("True")
+		if got := summary(h.apply(cfg("", "", "python3", true))); got != "python_venv.app:update" || pvHasMarker(h, venv) {
+			t.Fatalf("got %s, packages kept: %v", got, pvHasMarker(h, venv))
 		}
 	})
 }

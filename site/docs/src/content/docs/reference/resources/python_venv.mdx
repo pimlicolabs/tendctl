@@ -75,7 +75,7 @@ Let the environment import the packages installed for the interpreter itself, su
 
 ### `user`
 
-Owns the environment and everything in it: venv builds it, and `pip_package` runs pip in it, as this user. For root, its parent directory must be one that no other user can change, and tend leaves only root able to write in the environment's directory before building it. Default `"root"`.
+Owns the environment and everything in it: venv builds it, and `pip_package` runs pip in it, as this user. For root, its parent directory must be one that no other user can change, and tend leaves only root able to write in the environment's directory before building it. For any other user too, whoever can rename entries in the parent directory can swap the environment, during the build or later: choose a directory that only that user and root can change. Default `"root"`.
 
 </Attribute>
 

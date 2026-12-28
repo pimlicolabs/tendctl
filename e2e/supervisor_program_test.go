@@ -432,8 +432,9 @@ supervisor_program "adopt" {
 // TestSupervisorProgramFileHandedOver: a program that takes over its file from
 // a file resource, and a file resource that takes over the old file of a
 // program with another name now, are tend's own, since tend made the files:
-// removing them needs no decision. A file that was on the host before is
-// adopted, whichever resource had it.
+// removing them needs no decision, also when someone stopped the program. A file
+// that was on the host before, or that someone changed, is adopted, whichever
+// resource had it.
 func TestSupervisorProgramFileHandedOver(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
@@ -476,6 +477,38 @@ supervisor_program "p" {
 			t.Fatalf("file: %q", got)
 		}
 		apply("file.program:delete supervisor_program.p:delete")
+		gone(path, renamed)
+
+		// Stopped by hand, the program leaves a file that is tend's all the same,
+		// unless someone changed that as well.
+		for _, by := range []struct{ hand, adopts string }{
+			{"true", ""},
+			{"sed -i s/2000/3000/ " + path, "(adopt)"},
+		} {
+			apply("supervisor_program.p:create", program("tend-handed"))
+			h.runningPids("tend-handed")
+			h.sh("supervisorctl -c " + conf + " stop tend-handed && " + by.hand)
+			apply("supervisor_program.p:replace file.program:create"+by.adopts, program("tend-renamed"), file(""))
+			if by.adopts != "" {
+				h.undecided(h.graph(""), "file.program")
+				apply("file.program:delete supervisor_program.p:delete", removed("file.program", "delete"))
+			} else {
+				apply("file.program:delete supervisor_program.p:delete")
+			}
+			gone(path, renamed)
+		}
+
+		// A link that someone put in the file's place is theirs, also when it leads to
+		// the same text.
+		apply("supervisor_program.p:create", program("tend-handed"))
+		h.fixture("mkdir -p /srv && mv "+path+" /srv/tend-handed.conf && ln -s /srv/tend-handed.conf "+path, "rm -f "+path+" /srv/tend-handed.conf")
+		apply("supervisor_program.p:replace symlink.program:create(adopt)", program("tend-renamed"), `
+symlink "program" {
+  path   = "`+path+`"
+  target = "/srv/tend-handed.conf"
+}`)
+		h.undecided(h.graph(""), "symlink.program")
+		apply("symlink.program:delete supervisor_program.p:delete", removed("symlink.program", "delete"))
 		gone(path, renamed)
 
 		// Made by hand.
