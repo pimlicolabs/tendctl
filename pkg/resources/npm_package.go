@@ -107,7 +107,7 @@ type npmImpl struct{}
 
 // NpmPackage manages a package npm installs globally.
 var NpmPackage = resource.Define[NpmPackageSpec, npmObserved, struct{}]("npm_package",
-	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version when set, and that its commands are linked. A change in triggered_by reinstalls it. Removing it uninstalls the package; another program at one of its commands' paths stays.",
+	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. EL8 has npm 6 by default: enable the nodejs:22 module stream first, and install nodejs and npm. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version when set, and that its commands are linked. A change in triggered_by reinstalls it. Removing it uninstalls the package; another program at one of its commands' paths stays.",
 	false, npmImpl{})
 
 func (npmImpl) Systems() []string { return linuxAndMacOS }
@@ -469,7 +469,7 @@ func npmAllow(c *resource.Ctx, sc scope, npm, version string, s *NpmPackageSpec)
 	return flags, nil
 }
 
-var npmTool = languageTool{Name: "npm", Linux: linuxPackages("npm", "nodejs"), Formula: "node"}
+var npmTool = languageTool{Name: "npm", Linux: linuxPackages("npm", "nodejs") + `, and dnf_package "npm" where that does not bring it,`, Formula: "node"}
 
 // findNpm finds npm on the PATH of sc's owner.
 func findNpm(sc scope) (string, error) {
