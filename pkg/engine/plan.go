@@ -952,24 +952,24 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// clearedBy maps a record that manages a part of a file, not one that writes
 	// it whole, to the item that keeps the file off the host.
 	clearedBy := map[*state.Record]*item{}
+	absent := map[string]*item{} // by each such file, as resolved
 	for _, it := range items {
-		if !it.absent {
+		if it.absent {
+			files, _ := it.typ.OwnedFiles(c, it.spec) // an error failed checkFiles
+			for _, f := range files {
+				absent[names.real[f]] = it
+			}
+		}
+	}
+	for _, rec := range allRecords(st) {
+		t := e.Registry[rec.Type]
+		if len(absent) == 0 || t == nil || claims(rec) || forgets(rec) {
 			continue
 		}
-		files, _ := it.typ.OwnedFiles(c, it.spec) // an error failed checkFiles
-		for _, rec := range allRecords(st) {
-			t := e.Registry[rec.Type]
-			if t == nil || claims(rec) || forgets(rec) {
-				continue
-			}
-			var whole []string
-			if spec, err := t.Decode(rec.Spec); err == nil {
-				whole, _ = t.OwnedFiles(c, spec)
-			}
-			for _, p := range recordPaths(c, t, rec) {
-				if !slices.Contains(whole, p) && slices.ContainsFunc(files, func(f string) bool { return names.real[f] == names.real[p] }) {
-					clearedBy[rec] = it
-				}
+		for _, p := range recordPaths(c, t, rec) {
+			file := names.real[p]
+			if it := absent[file]; it != nil && !slices.Contains(fileRecords()[file], rec) {
+				clearedBy[rec] = it
 			}
 		}
 	}

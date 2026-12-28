@@ -460,8 +460,9 @@ func (kvPart) ManagedPaths(c *resource.Ctx, s *kvSpec) ([]string, error) {
 	return []string{s.Key}, nil
 }
 
-// kvUnit is the kv type as systemd_service is: it writes the file at its key.
-type kvUnit struct{ kvImpl }
+// kvUnit is the kv type as timezone is: it writes the file at its key, and keeps it
+// from a directory that purges.
+type kvUnit struct{ kvPart }
 
 func (kvUnit) OwnedFiles(c *resource.Ctx, s *kvSpec) ([]string, error) {
 	return []string{s.Key}, nil
@@ -559,7 +560,7 @@ func TestDeleteOrderWithAnAbsentFile(t *testing.T) {
 			f.engine.Registry = resource.NewRegistry(
 				resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()),
 				resource.Define[kvSpec, kvObserved, kvData]("part", "", false, kvPart{f.kv()}),
-				resource.Define[kvSpec, kvObserved, kvData]("unit", "", false, kvUnit{f.kv()}),
+				resource.Define[kvSpec, kvObserved, kvData]("unit", "", false, kvUnit{kvPart{f.kv()}}),
 				resource.Define[lineSpec, lineObserved, struct{}]("gone", "", true, goneFile{goneImpl{lineImpl{host: f.host, calls: &f.calls}}}),
 			)
 			f.apply(tc.before...)
