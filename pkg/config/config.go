@@ -51,6 +51,8 @@ import (
 
 // Options says what to load and with which inputs.
 type Options struct {
+	// Dirs are the directories of the config. One without *.hcl files is an
+	// error (ErrNoFiles).
 	Dirs []string
 	// Vars sets variables; each must be declared by the config.
 	Vars map[string]string

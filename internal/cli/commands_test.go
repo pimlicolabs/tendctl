@@ -50,12 +50,15 @@ func TestTestAgentBinary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("DIR", dir)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if _, _, err := runTend(t, "test"); err == nil || !strings.Contains(err.Error(), "--agent-binary linux/riscv64=") {
+	if _, _, err := runTend(t, "test", "-c", dir); err == nil || !strings.Contains(err.Error(), "--agent-binary linux/riscv64=") {
 		t.Errorf("without a tend for the container: %v", err)
 	}
-	if _, _, err := runTend(t, "test", "--agent-binary", "linux/riscv64="+dir+"/agent"); err == nil || !strings.Contains(err.Error(), "this is the agent") {
+	if _, _, err := runTend(t, "test", "-c", dir, "--agent-binary", "linux/riscv64="+dir+"/agent"); err == nil || !strings.Contains(err.Error(), "this is the agent") {
 		t.Errorf("with one: %v", err)
 	}
 }
@@ -98,5 +101,80 @@ func TestTestNeedsSystemd(t *testing.T) {
 				t.Fatalf("err = %v, docker ran %q", err, started)
 			}
 		})
+	}
+}
+
+// TestFmtDirectories: a directory that validate refuses is refused by fmt in the
+// same words, before it writes a file. Only with a fleet file and no -c can the
+// current directory be without a config.
+func TestFmtDirectories(t *testing.T) {
+	const ugly, pretty = "locals {\na=1\n}\n", "locals {\n  a = 1\n}\n"
+	t.Chdir(t.TempDir())
+	for name, text := range map[string]string{
+		"config/main.hcl":     ugly,
+		"web[1]/main.hcl":     ugly, // no pattern
+		"empty/main.hcl":      "",
+		"backup/main.hcl.bak": ugly,
+		"infra/fleet.hcl":     ugly,
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	is := func(name, want string) {
+		t.Helper()
+		if got, err := os.ReadFile(name); string(got) != want {
+			t.Errorf("%s: %q, %v", name, got, err)
+		}
+	}
+
+	const noFiles = ": it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it"
+	for dir, want := range map[string]string{
+		"nosuch":          ": open nosuch: no such file or directory",
+		"nosuch/":         ": open nosuch: no such file or directory",
+		"config/main.hcl": ": open config/main.hcl: not a directory",
+		"backup":          noFiles,
+		".":               noFiles,
+	} {
+		want = "config directory " + dir + want
+		if _, stderr, err := runTend(t, "validate", "-c", dir); err == nil || stderr != "Error: "+want+"\n\n" {
+			t.Errorf("validate -c %s: %v: %s", dir, err, stderr)
+		}
+		for _, args := range [][]string{
+			{"fmt", "-c", dir},
+			{"fmt", "--check", "-c", dir},
+			{"fmt", "-c", "config", "-c", dir},
+			{"fmt", "-c", dir, "-f", "infra/fleet.hcl"},
+		} {
+			if out, _, err := runTend(t, args...); err == nil || err.Error() != want || out != "" {
+				t.Errorf("%q: %v: %s", args, err, out)
+			}
+		}
+	}
+	for _, args := range [][]string{{"fmt"}, {"fmt", "--check"}} {
+		if out, _, err := runTend(t, args...); err == nil || err.Error() != "config directory ."+noFiles || out != "" {
+			t.Errorf("%q: %v: %s", args, err, out)
+		}
+	}
+	is("config/main.hcl", ugly)
+	is("infra/fleet.hcl", ugly)
+
+	if out, _, err := runTend(t, "fmt", "--check", "-f", "infra/fleet.hcl"); err == nil || err.Error() != "these files are not formatted; run tend fmt" || out != "infra/fleet.hcl\n" {
+		t.Errorf("a fleet file, checked: %v: %s", err, out)
+	}
+	if out, _, err := runTend(t, "fmt", "-f", "infra/fleet.hcl"); err != nil || out != "infra/fleet.hcl\n" {
+		t.Errorf("a fleet file: %v: %s", err, out)
+	}
+	is("infra/fleet.hcl", pretty)
+	if out, _, err := runTend(t, "fmt", "-c", "config", "-c", "web[1]", "-c", "empty"); err != nil || out != "config/main.hcl\nweb[1]/main.hcl\n" {
+		t.Errorf("configs: %v: %s", err, out)
+	}
+	is("config/main.hcl", pretty)
+	is("web[1]/main.hcl", pretty)
+	if out, _, err := runTend(t, "fmt", "--check", "-c", "config", "-c", "empty"); err != nil || out != "" {
+		t.Errorf("formatted: %v: %s", err, out)
 	}
 }

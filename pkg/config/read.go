@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -40,6 +41,30 @@ type directory struct {
 	files []string
 }
 
+// ErrNoFiles is why a directory is refused that has no *.hcl files. Read as an
+// empty config, a wrong directory would delete what tend created on the host.
+var ErrNoFiles = errors.New("it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it")
+
+// Files returns the paths of the *.hcl files directly in a directory, by name,
+// or ErrNoFiles.
+func Files(dir string) ([]string, error) {
+	dir = filepath.Clean(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".hcl") {
+			files = append(files, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(files) == 0 {
+		return nil, ErrNoFiles
+	}
+	return files, nil
+}
+
 func openDirectory(path string) (*directory, error) {
 	// The paths in it are made from its name and resolved by itself, so a ..
 	// after a link must mean the same in both.
@@ -48,17 +73,11 @@ func openDirectory(path string) (*directory, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(path)
+	files, err := Files(path)
 	if err != nil {
 		return nil, err
 	}
-	dir := &directory{path: path, real: real}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".hcl") {
-			dir.files = append(dir.files, filepath.Join(path, e.Name()))
-		}
-	}
-	return dir, nil
+	return &directory{path: path, real: real, files: files}, nil
 }
 
 // closed fails when a config file of d is a link to one that is not in d. In a

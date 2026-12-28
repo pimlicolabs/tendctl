@@ -221,7 +221,7 @@ func TestLinkInPath(t *testing.T) {
 func TestLoadErrors(t *testing.T) {
 	t.Setenv("DIR", "")
 	os.Unsetenv("DIR")
-	write(t, map[string]string{"base/main.hcl": "", "file": ""})
+	write(t, map[string]string{"base/main.hcl": "", "file": "", "backup/main.hcl.bak": ""})
 	if err := os.Symlink("..", "base/up"); err != nil {
 		t.Fatal(err)
 	}
@@ -264,6 +264,9 @@ func TestLoadErrors(t *testing.T) {
 		"bare name":          {"host \"a\" {\n config = [\"base\"]\n}", "fleet.hcl:2: a config directory must be a path"},
 		"missing":            {"host \"a\" {\n config = [\"./none\"]\n}", "fleet.hcl:2: config directory ./none: open none: no such file or directory"},
 		"not a directory":    {"host \"a\" {\n config = [\"./file\"]\n}", "fleet.hcl:2: config directory ./file: "},
+		"no config files":    {"host \"a\" {\n config = [\n  \"./base\",\n  \"./backup\"\n ]\n}", "fleet.hcl:4: config directory ./backup: it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it\n\n"},
+		"group's, no files":  {"group \"all\" {\n config = [\"./backup\"]\n}\nhost \"a\" {" + config + "}", "fleet.hcl:2: config directory ./backup: it has no *.hcl files"},
+		"made, no files":     {"hosts {\n for_each = [\"base\", \"backup\"]\n config = [\"./${each.key}\"]\n}", "fleet.hcl:3: backup: config directory ./backup: it has no *.hcl files"},
 		"of the fleet file":  {"host \"a\" {\n config = [\"./\"]\n}", "fleet.hcl:2: config directory ./: the fleet file fleet.hcl is in it"},
 		"of it, by a link":   {"host \"a\" {\n config = [\"./base/up\"]\n}", "fleet.hcl:2: config directory ./base/up: the fleet file fleet.hcl is in it"},
 		"no directory":       {"\nhost \"web-1\" {}", `fleet.hcl:2: host "web-1" gets no config directory from a group or itself`},
@@ -622,16 +625,18 @@ func TestErrorsShowNothingRead(t *testing.T) {
 	t.Setenv("TOK", secret)
 	t.Setenv("LIST", "s3cret,s3cret")
 	t.Setenv("HERE", "base/..")
+	t.Setenv("BACKUP", "s3cret-backup")
 	t.Setenv("HOSTS", `{"a": {"ip": ["s3cret"], "s3cret": 1, "groups": ["s3cret"], "file": "s3cret", "list": ["s3cret", "s3cret"]}}`)
 	t.Setenv("BROKEN", "s3cret")
 	t.Setenv("TWICE", `{"s3cret": 1, "s3cret": 2}`)
 	t.Setenv("SPACES", "s3cret s3cret")
 	write(t, map[string]string{
-		"base/main.hcl": "",
-		"file.tmpl":     `x ${file(env("TOK"))}`,
-		"key.tmpl":      `x ${jsonencode({ for t in split(",", env("LIST")) : t => 1 })}`,
-		"plain.tmpl":    `x ${file("none")}`,
-		"var.tmpl":      `x ${file(v)}`,
+		"base/main.hcl":              "",
+		"s3cret-backup/main.hcl.bak": "",
+		"file.tmpl":                  `x ${file(env("TOK"))}`,
+		"key.tmpl":                   `x ${jsonencode({ for t in split(",", env("LIST")) : t => 1 })}`,
+		"plain.tmpl":                 `x ${file("none")}`,
+		"var.tmpl":                   `x ${file(v)}`,
 	})
 	const (
 		read   = "Error: fleet.hcl:%d: Error in function call\n\nCall to function %q failed: an argument was read from the environment, and is not shown.\n\n"
@@ -657,6 +662,7 @@ func TestErrorsShowNothingRead(t *testing.T) {
 		config + "vars = { x = templatefile(\"key.tmpl\", {}) }\n}":                   "Error: fleet.hcl:3: Error in function call\n\nCall to function \"templatefile\" failed: key.tmpl:1,",
 		"host \"a\" {\n config = [\n  \"./base\",\n  \"./${env(\"TOK\")}\"\n ]\n}":    "Error: fleet.hcl:4: config directory (from the environment): no such file or directory\n\n",
 		"host \"a\" { config = [\"./${env(\"HERE\")}\"] }":                            "Error: fleet.hcl:1: config directory (from the environment): the fleet file fleet.hcl is in it",
+		"host \"a\" { config = [\"./${env(\"BACKUP\")}\"] }":                          "Error: fleet.hcl:1: config directory (from the environment): it has no *.hcl files: if it is meant to be empty, put an empty main.hcl in it\n\n",
 		config + "groups = [env(\"TOK\")]\n}":                                         "Error: fleet.hcl:3: there is no group (from the environment): declare it in a block, which can be empty\n\n",
 		"group \"s3cret\" {}\n" + config + "groups = split(\",\", env(\"LIST\"))\n}":  "Error: fleet.hcl:4: groups names (from the environment) twice\n\n",
 		config + "vars = { a = env(\"TOK\"), b = 1/0 }\n}":                            "Error: fleet.hcl:3: vars.b has a number that is not finite\n\n",

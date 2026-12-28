@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -18,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/pimlicolabs/tendctl/pkg/agent"
+	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
@@ -61,14 +61,18 @@ func fmtCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var paths []string
+			onFleet := cmd.Flags().Changed("fleet")
 			for _, dir := range dirs {
-				in, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
+				in, err := config.Files(dir)
+				if errors.Is(err, config.ErrNoFiles) && onFleet && !cmd.Flags().Changed("config") {
+					continue // the fleet file can be somewhere else
+				}
 				if err != nil {
-					return err
+					return fmt.Errorf("config directory %s: %w", dir, err)
 				}
 				paths = append(paths, in...)
 			}
-			if cmd.Flags().Changed("fleet") {
+			if onFleet {
 				if fleetFile == "" {
 					return errNoFleetFile
 				}

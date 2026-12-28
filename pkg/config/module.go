@@ -171,9 +171,6 @@ func (l *loader) openModule(c *moduleCall) *module {
 	if err != nil {
 		return fail("the source of %s: %v", c.path(), err)
 	}
-	if len(dir.files) == 0 {
-		return fail("the source of %s: %s has no *.hcl files", c.path(), path)
-	}
 	if way := c.wayBack(dir); way != nil {
 		return fail("%s calls itself: %s", c.path(), strings.Join(way, " calls "))
 	}

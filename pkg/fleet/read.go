@@ -579,12 +579,12 @@ func elementRange(expr hcl.Expression, i int) hcl.Range {
 // openDir checks a config directory, and returns what tells it from others,
 // whatever path leads there.
 func (r *reader) openDir(path string) (os.FileInfo, error) {
-	entries, err := os.ReadDir(path)
+	files, err := config.Files(path)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".hcl") && r.fleet.is(filepath.Join(path, e.Name())) {
+	for _, file := range files {
+		if r.fleet.is(file) {
 			return nil, fmt.Errorf("the fleet file %s is in it, and would be read as a config: give the config a directory of its own", r.fleet.Path)
 		}
 	}
