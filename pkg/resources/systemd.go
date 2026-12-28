@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -18,8 +19,8 @@ import (
 // SystemdServiceSpec is a systemd unit, optionally with its unit file.
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
-	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
-	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false."`
+	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
 	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
@@ -61,8 +62,11 @@ func (s *SystemdServiceSpec) unitPath() string { return filepath.Join(unitDir, s
 type unitObserved struct {
 	// UnitSHA256 is set when the spec manages the unit file.
 	UnitSHA256 string `json:"unit_sha256,omitempty"`
-	Enabled    bool   `json:"enabled"`
-	Running    bool   `json:"running"`
+	// Enabled is true or false, or for a unit that is to start at boot and is enabled
+	// a list of what is wrong with its links (unitLinks.problems). It is one attribute,
+	// so that ignore_changes covers both.
+	Enabled any  `json:"enabled"`
+	Running bool `json:"running"`
 }
 
 type unitData struct {
@@ -116,7 +120,7 @@ func (s *SystemdServiceSpec) run(c *resource.Ctx, env []string, tool string, arg
 
 // show reads the properties that say what the unit is and does.
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
-	return s.properties(c, s.Name, "LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload")
+	return s.properties(c, s.Name, "Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload")
 }
 
 // properties reads properties of any unit. One that systemctl prints several times,
@@ -251,37 +255,42 @@ func (unitImpl) OwnedFiles(c *resource.Ctx, s *SystemdServiceSpec) ([]string, er
 	return []string{s.unitPath()}, nil
 }
 
-// HidesFile: a unit file in unitDir hides one of its name, or for an instance
-// of its template's, in the other directories systemd reads, such as a
-// package's or those of transient units and of what generators wrote. It also
-// hides an init script of its name, for which systemd generates a unit only
-// while there is no other. A mount, a swap or a slice can be there without any
-// file.
+// HidesFile: a unit file in unitDir hides one of its name in the other directories
+// systemd reads. A mount, a swap or a slice can be there without any file.
 func (unitImpl) HidesFile(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	switch filepath.Ext(s.Name) {
 	case ".mount", ".swap", ".slice":
 		return true, nil
 	}
+	return hidesUnit(c, s, s.unitPath())
+}
+
+// hidesUnit reports whether the file or link at path, which gives the unit its
+// name, hides another one of that name, or for an instance of its template's, in the
+// directories systemd reads, such as a package's or those of transient units and of
+// what generators wrote. It also hides an init script of its name, for which systemd
+// generates a unit only while there is no other.
+func hidesUnit(c *resource.Ctx, s *SystemdServiceSpec, path string) (bool, error) {
 	dirs, err := unitPath(c, s)
 	if err != nil {
 		return false, err
 	}
-	var paths []string
+	var others []string
 	for _, dir := range dirs {
 		for _, name := range fileNames(s.Name) {
-			paths = append(paths, filepath.Join(dir, name))
+			others = append(others, filepath.Join(dir, name))
 		}
 	}
-	if script, ok := strings.CutSuffix(s.Name, ".service"); ok {
+	if script, ok := strings.CutSuffix(s.Name, ".service"); ok && s.User == "" {
 		for _, dir := range []string{"/etc/init.d", "/etc/rc.d/init.d"} {
-			paths = append(paths, filepath.Join(dir, script), filepath.Join(dir, script+".sh"))
+			others = append(others, filepath.Join(dir, script), filepath.Join(dir, script+".sh"))
 		}
 	}
-	for _, path := range paths {
-		if path == s.unitPath() {
+	for _, other := range others {
+		if other == path {
 			continue
 		}
-		if fi, err := lstat(path); err != nil || fi != nil {
+		if fi, err := lstatPlain(other); err != nil || fi != nil { // some are in a user's home
 			return fi != nil, err
 		}
 	}
@@ -317,6 +326,15 @@ func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool
 		return o, false, nil
 	}
 	o.Enabled = startsAtBoot(props)
+	if *s.Enabled && startsAtBoot(props) {
+		links, err := lookLinks(c, s, props)
+		if err != nil {
+			return o, false, err
+		}
+		if problems := links.problems(); len(problems) > 0 {
+			o.Enabled = problems
+		}
+	}
 	o.Running = unitActive(props)
 	return o, true, nil
 }
@@ -390,14 +408,20 @@ func canEnable(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
 	// drop-ins decide. An instance that a package's link starts is static, a unit
 	// with an alias made by hand is indirect, and one whose file is linked from
 	// elsewhere is linked until it is enabled, all three also with a target. One
-	// whose only alias is its own name is disabled. By itself cat shows what systemd
-	// has read, not a drop-in, or a file that hides a package's, that came since.
-	// With this variable it looks on disk, as is-enabled does.
-	text, err := s.run(c, []string{"SYSTEMCTL_INSTALL_CLIENT_SIDE=1"}, "systemctl", "cat", s.Name)
+	// whose only alias is its own name is disabled.
+	text, err := unitFiles(c, s)
 	if err != nil {
 		return false, err
 	}
-	return sectionEnables(c, s.Name, []byte(text))
+	return sectionEnables(c, s.Name, text)
+}
+
+// unitFiles returns the unit's file with its drop-ins, as they are on disk. By itself
+// cat shows what systemd has read, not a drop-in, or a file that hides a package's,
+// that came since. With this variable it looks on disk, as is-enabled does.
+func unitFiles(c *resource.Ctx, s *SystemdServiceSpec) ([]byte, error) {
+	text, err := s.run(c, []string{"SYSTEMCTL_INSTALL_CLIENT_SIDE=1"}, "systemctl", "cat", s.Name)
+	return []byte(text), err
 }
 
 // othersEnable reports whether something beside the unit file enables the unit, or
@@ -464,40 +488,42 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 	if existing != nil {
 		cur = *existing
 	}
-	return unitData{HadFile: fi != nil}, applyUnit(c, s, cur, *s.Enabled)
+	return unitData{HadFile: fi != nil}, applyUnit(c, s, cur, true)
 }
 
 // applyUnit writes the unit file when it differs from cur, and sets the
 // unit's state. A running unit whose file changed is restarted, and with
-// relink one that is enabled gets the links of a changed [Install] section.
+// links one that is to start at boot gets the links that its files name.
 // When that fails, the file that was there goes back, or none, with the links
-// there were, and the unit runs as cur shows it: a service stays up, and the
-// next apply does not adopt what a failed one left. A socket that starts with the
-// file it had goes down again when what stopped for it does not start beside it.
-func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink bool) error {
+// there were and what tend kept of them, and the unit runs as cur shows it: a
+// service stays up, and the next apply does not adopt what a failed one left. A
+// socket that starts with the file it had goes down again when what stopped for
+// it does not start beside it.
+func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, links bool) error {
 	start, err := newSocketStart(c, s)
 	if err != nil {
 		return err
 	}
+	change := &unitChange{links: links, undo: func() error { return nil }}
 	if s.UnitFile == "" || cur.UnitSHA256 == sha256Hex([]byte(s.UnitFile)) {
-		return start.finish(c, s, convergeUnit(c, s, nil, start))
+		return start.finish(c, s, convergeUnit(c, s, change, start))
 	}
-	change := &unitChange{undo: func() error { return nil }}
-	if relink {
-		old, err := currentUnitFile(c, s)
-		if err != nil {
-			return err
-		}
-		if err := change.compareInstall(c, s.Name, old, []byte(s.UnitFile)); err != nil {
-			return err
-		}
-	}
-	putBack, err := saveUnitFile(s.unitPath())
+	change.file = true
+	putFileBack, err := saveFile(s.unitPath())
 	if err != nil {
 		return err
 	}
+	putRecordBack, err := saveFile(namedLinksPath(c, s))
+	if err != nil {
+		return err
+	}
+	if links && *s.Enabled {
+		if err := beforeNewFile(c, s); err != nil {
+			return err
+		}
+	}
 	if err := writeUnitFile(s); err != nil {
-		return err // nothing changed
+		return errors.Join(err, putRecordBack()) // nothing else changed
 	}
 	if err = daemonReload(c); err == nil {
 		err = convergeUnit(c, s, change, start)
@@ -509,19 +535,19 @@ func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, relink 
 		return nil
 	}
 	halted := start.halt(c, s)
-	replaced := replaceUnitFile(c, s, func() error { return errors.Join(change.undo(), putBack()) }, cur.Enabled, cur.Running, start)
+	enabled := cur.Enabled != nil && cur.Enabled != false // also with wrong links
+	putBack := func() error { return errors.Join(change.undo(), putFileBack(), putRecordBack()) }
+	replaced := replaceUnitFile(c, s, putBack, enabled, cur.Running, start)
 	return errors.Join(err, halted, replaced, start.again(c, s))
 }
 
-// unitChange is what a new unit file changes about the links that enable its
-// unit. systemd makes them from [Install] only when a unit is enabled, and
-// any link is enough for it to call a unit enabled.
+// unitChange is what an apply does to a unit beside its state.
 type unitChange struct {
-	// relink is set when a unit that is enabled is to be enabled again.
-	relink bool
-	// stale are the links that the old file's section made, and the new one's
-	// does not.
-	stale []string
+	// file is set when the unit has a new file: one that is up is restarted for it.
+	file bool
+	// links is set when tend sees to the links of a unit that starts at boot already:
+	// not when enabled is ignored, or when a change is taken back.
+	links bool
 	// undo puts the links back as they were.
 	undo func() error
 }
@@ -530,63 +556,56 @@ type unitChange struct {
 // them: they enable other units, with the links of those units' own files.
 var alsoLines = regexp.MustCompile(`(?m)^[ \t]*Also[ \t]*=(?:.*\\\n)*.*$`)
 
-// compareInstall sets relink when the [Install] sections of two files of the
-// unit differ in what they enable. A new one that names no target or alias
-// does not count: without the old links the unit would not start at boot,
-// which it is to do. An empty old file, or none, made no links.
-func (ch *unitChange) compareInstall(c *resource.Ctx, unit string, old, new []byte) error {
-	if len(old) == 0 {
-		return nil
-	}
-	before, err := sectionLinks(c, unit, old)
-	if err != nil {
-		return err
-	}
-	after, err := sectionLinks(c, unit, new)
-	if err != nil || after == nil {
-		ch.relink = true // enabling the unit works, or fails and says why
-		return err
-	}
-	for path := range before {
-		if _, ok := after[path]; !ok {
-			ch.stale = append(ch.stale, path)
-		}
-	}
-	same := len(ch.stale) == 0 && len(before) == len(after) &&
-		slices.EqualFunc(alsoLines.FindAll(old, -1), alsoLines.FindAll(new, -1), bytes.Equal)
-	ch.relink = len(after) > 0 && !same
-	return nil
-}
-
 // sectionLinks returns the links that enabling a unit with this file makes, as
-// linksIn does, or nil when systemctl refuses the file. systemctl makes them,
-// in an empty root: it alone knows the specifiers and names it takes.
+// linksIn does, or why systemctl refuses the file. systemctl makes them, in an
+// empty root: it alone knows the specifiers and names it takes. On the host it
+// would make some of them before it fails, and enable the units of Also=. The root has
+// the files of the host that specifiers such as %m and %o stand for.
 //
 // An alias of the unit's own name does not count, as it starts nothing. systemd 239
 // makes a link for it, for which the file has to be out of the way, where a
 // package's is. Newer ones make none.
-func sectionLinks(c *resource.Ctx, unit string, file []byte) (map[string]string, error) {
+//
+// The name of the unit can be from a user's service manager, which the user can
+// replace, while root writes a file by it here.
+func sectionLinks(c *resource.Ctx, unit string, file []byte) (links map[string]string, refused, err error) {
+	if filepath.Base(unit) != unit || strings.HasPrefix(unit, "-") {
+		return nil, nil, fmt.Errorf("%q is not the name of a unit", unit)
+	}
 	root, err := os.MkdirTemp("", "tend-unit-")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer os.RemoveAll(root)
 	dir := filepath.Join(root, "usr/lib/systemd/system")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+	if err := errors.Join(os.MkdirAll(dir, 0o755), os.Mkdir(filepath.Join(root, "etc"), 0o755)); err != nil {
+		return nil, nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, unit), alsoLines.ReplaceAll(file, nil), 0o644); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, err := c.Exec("systemctl", "--root="+root, "enable", unit); resource.Interrupted(err) {
-		return nil, err
+	for _, path := range []string{"etc/machine-id", "etc/os-release", "usr/lib/os-release"} {
+		text, err := os.ReadFile("/" + path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // enabling the unit on the host has no more to go by
+		} else if err != nil {
+			return nil, nil, err
+		}
+		if err := os.WriteFile(filepath.Join(root, path), text, 0o644); err != nil {
+			return nil, nil, err
+		}
+	}
+	// quiet leaves the links in the root out of the error.
+	if _, err := c.Exec("systemctl", "--root="+root, "--quiet", "enable", unit); resource.Interrupted(err) {
+		return nil, nil, err
 	} else if err != nil {
-		c.Logf("cannot tell the links of an [Install] section of %s: %v", unit, err)
-		return nil, nil
+		refused = fmt.Errorf("systemctl refuses the [Install] section of %s: %w", unit, err)
+		c.Logf("%v", refused) // a plan has the reason nowhere else
+		return nil, refused, nil
 	}
-	links := linksIn(filepath.Join(root, "etc/systemd/system"))
+	links = linksIn(filepath.Join(root, "etc/systemd/system"))
 	delete(links, unit)
-	return links, nil
+	return links, nil, nil
 }
 
 // sectionEnables reports whether enabling the unit makes a link for the [Install]
@@ -596,8 +615,8 @@ func sectionEnables(c *resource.Ctx, unit string, file []byte) (bool, error) {
 	if !bytes.Contains(file, []byte("[Install]")) {
 		return false, nil
 	}
-	links, err := sectionLinks(c, unit, file)
-	return links == nil || len(links) > 0, err
+	links, refused, err := sectionLinks(c, unit, file)
+	return refused != nil || len(links) > 0, err
 }
 
 // linksIn returns the links in a directory of units that enable units: each
@@ -616,47 +635,48 @@ func linksIn(dir string) map[string]string {
 }
 
 // setEnabled enables or disables the unit, and records how to undo what that
-// does to the links. One that is enabled gets the links of its new file, also
-// where one leads to another unit, such as an alias that moves. Only then do
-// the stale ones go, so that it starts at boot also when tend is killed in
-// between, and systemctl makes again those that a drop-in names.
-func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was bool) error {
-	before := linksIn(unitDir)
-	args := []string{"enable", s.Name}
-	if !*s.Enabled {
-		args = []string{"disable", s.Name}
-	} else if was {
-		args = []string{"enable", "--force", s.Name}
+// does to the links. When it fails it undoes that itself, as tend would later take the
+// links that it made for some made by hand. One that is enabled gets the links that its
+// files name, and only then do those go that are left of an earlier section, so that it
+// starts at boot also when tend is killed in between. Without links, the links there are
+// stay.
+func (ch *unitChange) setEnabled(c *resource.Ctx, s *SystemdServiceSpec, was bool, links *unitLinks) error {
+	dirs, err := linkDirs(s)
+	if err != nil {
+		return err
 	}
-	_, err := s.systemctl(c, args...)
-	if was && *s.Enabled && err == nil && len(ch.stale) > 0 {
-		for _, path := range ch.stale {
-			// A link by another name, an alias, can be another unit's by now.
-			if filepath.Base(path) == s.Name || filepath.Base(before[path]) == s.Name {
-				err = errors.Join(err, removeUnitLink(c, path))
-			}
-		}
-		if err == nil {
-			_, err = s.systemctl(c, args...)
-		}
+	before := linksIn(dirs[0])
+	switch {
+	case !*s.Enabled:
+		_, err = s.systemctl(c, "disable", s.Name)
+	case !was:
+		_, err = s.systemctl(c, "enable", s.Name)
+	default:
+		err = links.makeMissing(c, s)
 	}
-	after := linksIn(unitDir)
-	ch.undo = func() error {
+	if err == nil && links != nil {
+		err = links.removeLeft(c, s)
+	}
+	after := linksIn(dirs[0])
+	undo := func() error {
 		var errs []error
 		for path, target := range after {
 			if before[path] != target {
-				errs = append(errs, removeUnitLink(c, path))
+				errs = append(errs, removeLink(c, s, path))
 			}
 		}
 		for path, target := range before {
 			if after[path] != target {
-				path = filepath.Join(unitDir, path)
-				errs = append(errs, os.MkdirAll(filepath.Dir(path), 0o755), os.Symlink(target, path))
+				errs = append(errs, makeLink(c, s, path, target))
 			}
 		}
 		return errors.Join(errs...)
 	}
-	return err
+	if err != nil {
+		return errors.Join(err, undo())
+	}
+	ch.undo = undo
+	return nil
 }
 
 // removeUnitLink removes a link in unitDir, and its directory when that is
@@ -675,28 +695,9 @@ func removeUnitLink(c *resource.Ctx, path string) error {
 	return nil
 }
 
-// currentUnitFile is the content of the unit's file: the one at tend's path, or
-// else the one that it will hide, such as a package's. It is empty when there
-// is none.
-func currentUnitFile(c *resource.Ctx, s *SystemdServiceSpec) ([]byte, error) {
-	content, err := os.ReadFile(s.unitPath())
-	if !errors.Is(err, os.ErrNotExist) {
-		return content, err
-	}
-	props, err := show(c, s)
-	if err != nil || props["FragmentPath"] == "" {
-		return nil, err
-	}
-	content, err = os.ReadFile(props["FragmentPath"])
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil // deleted since systemd read it
-	}
-	return content, err
-}
-
-// saveUnitFile reads what is at path, a file, a link or nothing, and returns
+// saveFile reads what is at path, a file, a link or nothing, and returns
 // what puts it back once tend wrote another file there.
-func saveUnitFile(path string) (putBack func() error, err error) {
+func saveFile(path string) (putBack func() error, err error) {
 	fi, err := lstat(path)
 	switch {
 	case err != nil:
@@ -729,32 +730,18 @@ func writeUnitFile(s *SystemdServiceSpec) error {
 }
 
 // convergeUnit sets whether the unit starts at boot and runs; without Running
-// it neither starts nor stops it. change is what a new unit file changes, or
-// nil when the file did not change: a unit that is up is restarted for it. What
-// stops for that starts again with start.again.
+// it neither starts nor stops it. What stops for that starts again with
+// start.again.
 func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, start *socketStart) error {
 	props, err := showReloaded(c, s)
 	if err != nil {
 		return err
 	}
-	restart := change != nil
-	if !restart {
-		change = &unitChange{}
-	}
-	if enabled := startsAtBoot(props); enabled != *s.Enabled || enabled && change.relink {
-		if !enabled {
-			if can, err := canEnable(c, s); err != nil {
-				return err
-			} else if !can {
-				return errNothingToEnable(s)
-			}
-		}
-		if err := change.setEnabled(c, s, enabled); err != nil {
-			return err
-		}
+	if props, err = convergeEnabled(c, s, change, props); err != nil {
+		return err
 	}
 	switch {
-	case restart && unitUp(props) && (s.Running == nil || *s.Running):
+	case change.file && unitUp(props) && (s.Running == nil || *s.Running):
 		c.Started = true
 		err = start.run(c, s, "restart")
 	case s.Running == nil:
@@ -768,6 +755,49 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, st
 	return err
 }
 
+// convergeEnabled sets whether the unit with these properties starts at boot. It returns
+// them, or those of another unit that has the name now: one that an alias hid, which is
+// gone. That unit is then the one to start at boot, and to run.
+func convergeEnabled(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange, props map[string]string) (map[string]string, error) {
+	enabled := startsAtBoot(props)
+	var links *unitLinks
+	if *s.Enabled && change.links {
+		var err error
+		if links, err = lookLinks(c, s, props); err != nil {
+			return nil, err
+		}
+	}
+	if enabled != *s.Enabled || links != nil && len(links.problems()) > 0 {
+		if links != nil && links.refused != nil {
+			return nil, links.refused
+		}
+		if !enabled {
+			if can, err := canEnable(c, s); err != nil {
+				return nil, err
+			} else if !can {
+				return nil, errNothingToEnable(s)
+			}
+		}
+		if err := change.setEnabled(c, s, enabled, links); err != nil {
+			return nil, err
+		}
+		if links != nil && slices.ContainsFunc(fileNames(s.Name), func(name string) bool { return slices.Contains(links.left, name) }) {
+			props, err := show(c, s)
+			if err != nil {
+				return nil, err
+			}
+			return convergeEnabled(c, s, change, props)
+		}
+	}
+	switch {
+	case links != nil:
+		return props, links.keep(c, s)
+	case change.links:
+		return props, removeNamedLinks(c, s) // it has none now
+	}
+	return props, nil
+}
+
 // Update leaves an attribute that cur shows as converged as it is on the
 // host: with ignore_changes, someone else may have stopped the unit or
 // disabled it.
@@ -776,16 +806,16 @@ func (unitImpl) Update(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved,
 	if err != nil {
 		return err
 	}
-	live := unitObserved{UnitSHA256: cur.UnitSHA256, Enabled: startsAtBoot(props), Running: unitActive(props)}
+	enabled := startsAtBoot(props)
+	live := unitObserved{UnitSHA256: cur.UnitSHA256, Enabled: enabled, Running: unitActive(props)}
 	want := *s
 	if cur.Enabled == *s.Enabled {
-		want.Enabled = &live.Enabled
+		want.Enabled = &enabled
 	}
 	if cur.Running == *s.Running {
 		want.Running, live.Running = nil, unitUp(props)
 	}
-	_, ignored := c.Ignored["enabled"]
-	return applyUnit(c, &want, live, *s.Enabled && !ignored)
+	return applyUnit(c, &want, live, !ignored(c, "enabled"))
 }
 
 const (
@@ -803,10 +833,12 @@ func (unitImpl) TriggerActions() []resource.TriggerAction {
 
 // Trigger restarts or reloads a unit that is to run, or with running ignored
 // one that is up. A unit to run that is down was stopped by an earlier
-// resource of the same run, such as for a migration: it starts again.
+// resource of the same run, such as for a migration: it starts again. What
+// changed can be a file of the unit, with another [Install] section: one that is
+// to start at boot gets its links, also when it is not to run.
 func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) error {
-	_, ignored := c.Ignored["running"]
-	if !ignored && !*s.Running {
+	runs, boots := *s.Running || ignored(c, "running"), *s.Enabled && !ignored(c, "enabled")
+	if !runs && !boots {
 		return nil
 	}
 	start, err := newSocketStart(c, s)
@@ -814,8 +846,16 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 		return err
 	}
 	props, err := showReloaded(c, s)
-	if err != nil || ignored && !unitUp(props) {
+	if err != nil {
 		return err
+	}
+	if boots {
+		if props, err = convergeEnabled(c, s, &unitChange{links: true}, props); err != nil {
+			return err
+		}
+	}
+	if !runs || ignored(c, "running") && !unitUp(props) {
+		return nil
 	}
 	// systemd reloads only an active unit: for one that is starting, a reload
 	// just waits for the start.
@@ -832,6 +872,9 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 // file goes, and a unit the file hid, such as a package's, takes over the
 // state. A socket beside which its service does not start stays down.
 func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error {
+	if err := removeNamedLinks(c, s); err != nil {
+		return err
+	}
 	enabled, running := false, false
 	if s.UnitFile == "" {
 		if wrote, err := s.wroteUnit(c, d); err != nil || !wrote {
@@ -917,7 +960,7 @@ func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, 
 		}
 		enabled = can
 	}
-	return convergeUnit(c, &left, nil, start)
+	return convergeUnit(c, &left, &unitChange{}, start)
 }
 
 // stopUnit stops and disables the unit. It fails when the unit still runs;

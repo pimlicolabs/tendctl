@@ -96,8 +96,8 @@ func TestDaemonReload(t *testing.T) {
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
-	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
-	const section = "is-enabled x.service, cat x.service, --root=/ enable x.service"
+	const props = "show x.service -p Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
+	const section = "is-enabled x.service, cat x.service, --root=/ --quiet enable x.service"
 	for _, k := range []struct {
 		name      string
 		s         SystemdServiceSpec
@@ -194,24 +194,24 @@ func TestConvergeUnitStarted(t *testing.T) {
 	for _, k := range []struct {
 		name, active string
 		running      *bool
-		change       *unitChange
+		file         bool
 		cmd          string
 		started      bool
 	}{
-		{"it runs", "active", &yes, nil, "", false},
-		{"it runs, with a new file", "active", &yes, &unitChange{}, "restart", true},
-		{"it is stopped", "inactive", &yes, nil, "start", true},
-		{"it has failed", "failed", &yes, nil, "start", true},
-		{"something else is starting it", "activating", &yes, nil, "start", false},
-		{"it is to stop", "active", &no, nil, "stop", false},
-		{"running is ignored", "inactive", nil, nil, "", false},
-		{"running is ignored, with a new file", "active", nil, &unitChange{}, "restart", true},
+		{"it runs", "active", &yes, false, "", false},
+		{"it runs, with a new file", "active", &yes, true, "restart", true},
+		{"it is stopped", "inactive", &yes, false, "start", true},
+		{"it has failed", "failed", &yes, false, "start", true},
+		{"something else is starting it", "activating", &yes, false, "start", false},
+		{"it is to stop", "active", &no, false, "stop", false},
+		{"running is ignored", "inactive", nil, false, "", false},
+		{"running is ignored, with a new file", "active", nil, true, "restart", true},
 	} {
 		dir := t.TempDir()
 		onPath(t, dir)
 		args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=`+k.active+`\nType=simple\n'`+"\n")
 		c := &resource.Ctx{Context: context.Background()}
-		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change, &socketStart{}); err != nil {
+		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, &unitChange{file: k.file}, &socketStart{}); err != nil {
 			t.Fatal(err)
 		}
 		var cmds []string
@@ -368,7 +368,7 @@ esac
 			if err := os.RemoveAll(args); err != nil {
 				t.Fatal(err)
 			}
-			if err := convergeUnit(c, &s, nil, &socketStart{}); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
+			if err := convergeUnit(c, &s, &unitChange{}, &socketStart{}); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
 				t.Errorf("apply: %v", err)
 			}
 			started := slices.Contains(readLines(t, args), "start "+s.Name)
@@ -460,48 +460,9 @@ func TestDropInNames(t *testing.T) {
 	}
 }
 
-// TestCompareInstall: a unit is enabled again only for a section that enables
-// something else, and that names a target or an alias at all.
-func TestCompareInstall(t *testing.T) {
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		t.Skip("no systemctl")
-	}
-	const unit = "[Unit]\nWants=x\n[Service]\nExecStart=/bin/x\n"
-	for _, tc := range []struct {
-		name, old, new string
-		relink         bool
-	}{
-		{"other sections", "[Install]\nWantedBy=a.target\n" + unit, "[Service]\nExecStart=/bin/y\n[Install]\nWantedBy=a.target", false},
-		{"comments, blanks and order", unit + "[Install]\n# why\nWantedBy=a.target b.target\nAlias=y.service\n", "[Install]\n\n; x\n Alias = y.service\nWantedBy=b.target\nWantedBy=a.target\n", false},
-		{"a continued line", "[Install]\nWantedBy=a.target \\\n  b.target\n", "[Install]\nWantedBy=a.target b.target\n", false},
-		{"an empty value", "[Install]\nWantedBy=a.target\nWantedBy=\nWantedBy=b.target\n", "[Install]\nWantedBy=b.target\n", false},
-		{"another target", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=b.target\n", true},
-		{"another key", "[Install]\nWantedBy=a.target\n", "[Install]\nRequiredBy=a.target\n", true},
-		{"one more unit", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=a.target\nAlso=x.socket\n", true},
-		{"a specifier", "[Install]\nWantedBy=%p.target\n", "[Install]\nWantedBy=x.target\n", false},
-		{"the first section", unit, "[Install]\nWantedBy=a.target\n", true},
-		{"an alias of its own name", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=a.target\nAlias=x.service\n", false},
-		{"commented out", "[Install]\nWantedBy=a.target\n", "[Install]\n#WantedBy=a.target\n", false},
-		{"no section", "[Install]\nWantedBy=a.target\n", unit, false},
-		{"other units alone", "[Install]\nWantedBy=a.target\n", "[Install]\nAlso=x.socket\n", false},
-	} {
-		c := &resource.Ctx{Context: t.Context()}
-		var ch unitChange
-		if err := ch.compareInstall(c, "x.service", []byte(tc.old), []byte(tc.new)); err != nil || ch.relink != tc.relink {
-			t.Errorf("%s: relink is %v (%v)", tc.name, ch.relink, err)
-		}
-	}
-
-	t.Setenv("TMPDIR", "/nonexistent")
-	c := &resource.Ctx{Context: t.Context()}
-	if err := new(unitChange).compareInstall(c, "x.service", []byte("[Install]\nWantedBy=a.target\n"), []byte("[Install]\nWantedBy=b.target\n")); err == nil {
-		t.Error("no error without a temporary directory")
-	}
-}
-
-// TestSaveUnitFile: what was at a unit's path goes back over the file tend
+// TestSaveFile: what was at a unit's path goes back over the file tend
 // wrote there: a file with its mode and tend's mark, a link, or nothing.
-func TestSaveUnitFile(t *testing.T) {
+func TestSaveFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.service")
 	needXattr(t, filepath.Dir(path), "x")
 	overwritten := func(before func()) {
@@ -510,7 +471,7 @@ func TestSaveUnitFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		before()
-		putBack, err := saveUnitFile(path)
+		putBack, err := saveFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
