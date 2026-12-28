@@ -60,7 +60,8 @@ type Ctx struct {
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place. A
 	// path whose resource left the config, and whose removal leaves what is
-	// there (Deleter), is in Leaving alone: a directory above it can purge that.
+	// there (Deleter), is in Leaving alone when that removal is sure to come
+	// before all resources in the config: a directory above it can purge that.
 	// While a record is deleted, its path is among them too unless a
 	// resource in the config has that path on the host, such as an archive
 	// extracted into a directory that leaves the config: then it stays.
@@ -294,8 +295,8 @@ type Setting[S any] interface {
 //
 // Deletes reports whether Delete would delete it now, and changes nothing. A
 // removal that deletes is planned as one, also of a Setting, and prevent_destroy
-// refuses it. The path of a removal that leaves it is free for a directory that
-// purges. The plan asks a type that claims its path before c.Managed is complete,
+// refuses it. The path of a removal that leaves it is then free for a directory
+// that purges (Ctx.Leaving). The plan asks a type that claims its path before c.Managed is complete,
 // so such a type goes by s and data alone.
 type Deleter[S, D any] interface {
 	Deletes(c *Ctx, s *S, data D) (bool, error)

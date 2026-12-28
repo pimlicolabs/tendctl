@@ -497,13 +497,38 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// keeps it (holds). A path only records leaving the config hold is also in
 	// c.Leaving: their removal deletes it, so it keeps no directory above it in
 	// place. One that the type leaves there (resource.Deleter) is in c.Leaving
-	// alone when its record goes first, so that the purge deletes what is left of
-	// it. A replaced record, also one of an earlier apply, goes after the items,
-	// and the purge would take its path too soon.
+	// alone when its record goes before all items (goesFirst), so that the purge
+	// deletes what is left of it. Otherwise the purge could come first, and delete
+	// what the record's removal needs, or one before it: it waits for the next
+	// apply.
 	// Records an item goes on with have its path, so they add nothing,
 	// and neither does one that kept its path clear: its removal deletes
 	// nothing.
 	c.Leaving, c.Absent, c.Removing = map[string]bool{}, map[string]bool{}, map[string]any{}
+	claims := func(rec *state.Record) bool {
+		t := e.Registry[rec.Type]
+		return t != nil && t.ClaimsPath
+	}
+	before := sync.OnceValue(func() map[*state.Record][]*state.Record {
+		goesOn := func(rec *state.Record) bool { return taken[rec] && ids[rec.Type+" "+rec.ID] != "" }
+		return removedBefore(c, slices.DeleteFunc(allRecords(st), goesOn), e.Registry)
+	})
+	// goesFirst reports whether rec is removed before every item, whatever those
+	// find on the host. A replaced record is not, nor one of an earlier apply, a
+	// prior or one of a resource.DeleteLast type. One that claims no path may have
+	// to wait for its tool (waitsForRepair). What is removed after any of these
+	// waits with it.
+	first := map[*state.Record]bool{}
+	var goesFirst func(rec *state.Record) bool
+	goesFirst = func(rec *state.Record) bool {
+		if _, ok := first[rec]; !ok {
+			first[rec] = false // a cycle ends here
+			first[rec] = claims(rec) && !e.Registry[rec.Type].DeletesLast() && !taken[rec] &&
+				byAddr[rec.Address] == nil && st.Resources[rec.Address] == rec &&
+				!slices.ContainsFunc(before()[rec], func(other *state.Record) bool { return !goesFirst(other) })
+		}
+		return first[rec]
+	}
 	for _, it := range items {
 		for _, p := range it.paths {
 			names.mark(c.Managed, p)
@@ -523,10 +548,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			continue
 		}
 		names.mark(c.Leaving, rec.ID)
-		if first := byAddr[rec.Address] == nil && st.Resources[rec.Address] == rec; first {
-			if deletes, err := t.Deletes(c, rec); err == nil && !deletes {
-				continue
-			}
+		if deletes, err := t.Deletes(c, rec); err == nil && !deletes && goesFirst(rec) {
+			continue
 		}
 		names.mark(c.Managed, rec.ID)
 	}
@@ -848,10 +871,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if it.deleteFirst != nil {
 			clears[it.deleteFirst] = it
 		}
-	}
-	claims := func(rec *state.Record) bool {
-		t := e.Registry[rec.Type]
-		return t != nil && t.ClaimsPath
 	}
 	last := len(items)
 	// arrange gives the steps of the removals (deleteOrder), for the items in
@@ -1861,37 +1880,11 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		}
 		return strings.Compare(recKey(a), recKey(b))
 	})
-	// before maps a record to those removed before it, after to those
-	// removed after it.
-	before := map[*state.Record][]*state.Record{}
-	after := map[*state.Record][]*state.Record{}
-	precedes := func(r, other *state.Record) {
-		before[other] = append(before[other], r)
-		after[r] = append(after[r], other)
-	}
-	byName := map[string][]*state.Record{} // by each of their graph.Names
-	atPath := map[string][]*state.Record{}
+	// after maps a record to those removed after it.
+	before, after := removedBefore(c, recs, types), map[*state.Record][]*state.Record{}
 	for _, r := range recs {
-		for _, n := range graph.Names(r.Address) {
-			byName[n] = append(byName[n], r)
-		}
-		if t, ok := types[r.Type]; ok && t.ClaimsPath {
-			atPath[r.ID] = append(atPath[r.ID], r)
-		}
-	}
-	for _, r := range recs {
-		for _, d := range r.DependsOn {
-			for _, dep := range byName[d] {
-				precedes(r, dep)
-			}
-		}
-		for _, p := range recordPaths(c, types[r.Type], r) {
-			for p != filepath.Dir(p) {
-				p = filepath.Dir(p)
-				for _, dir := range atPath[p] {
-					precedes(r, dir)
-				}
-			}
+		for _, other := range before[r] {
+			after[other] = append(after[other], r)
 		}
 	}
 	done := map[*state.Record]bool{}
@@ -2014,6 +2007,39 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		steps[i] = append(steps[i], clearing[i]...)
 	}
 	return steps, early
+}
+
+// removedBefore maps each of recs, records that leave the host, to those of them
+// that must be removed before it: the ones that depend on it, and the ones with
+// a path in the directory that is its own.
+func removedBefore(c *resource.Ctx, recs []*state.Record, types resource.Registry) map[*state.Record][]*state.Record {
+	before := map[*state.Record][]*state.Record{}
+	byName := map[string][]*state.Record{} // by each of their graph.Names
+	atPath := map[string][]*state.Record{}
+	for _, r := range recs {
+		for _, n := range graph.Names(r.Address) {
+			byName[n] = append(byName[n], r)
+		}
+		if t, ok := types[r.Type]; ok && t.ClaimsPath {
+			atPath[r.ID] = append(atPath[r.ID], r)
+		}
+	}
+	for _, r := range recs {
+		for _, d := range r.DependsOn {
+			for _, dep := range byName[d] {
+				before[dep] = append(before[dep], r)
+			}
+		}
+		for _, p := range recordPaths(c, types[r.Type], r) {
+			for p != filepath.Dir(p) {
+				p = filepath.Dir(p)
+				for _, dir := range atPath[p] {
+					before[dir] = append(before[dir], r)
+				}
+			}
+		}
+	}
+	return before
 }
 
 // recordPaths is the host paths a record manages: its ID for a type that

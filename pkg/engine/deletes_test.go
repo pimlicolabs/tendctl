@@ -3,8 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -164,7 +166,8 @@ func (pathKeeper) Deletes(_ *resource.Ctx, s *kvSpec, _ kvData) (bool, error) {
 
 // TestPathThatARemovalLeaves: the path of a record whose removal leaves it is
 // managed no more, only leaving, so that a purge can delete it. It is while a
-// new resource still has to take its place.
+// new resource still has to take its place, and while something that has to be
+// removed before it may have to wait.
 func TestPathThatARemovalLeaves(t *testing.T) {
 	const path = "/srv/app"
 	for _, tc := range []struct {
@@ -172,6 +175,9 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 		value            string
 		after            string // the path of the resource afterwards, "" when it left the config
 		deposed          bool   // an earlier apply replaced it, and did not come to its removal
+		users            string // the types of a chain of resources that depends on it and leaves with it
+		moves            bool   // the last of them gets another path instead
+		stays            bool   // or stays as it is, without the dependency
 		leaving, managed bool
 	}{
 		{name: "it goes", value: "made", leaving: true, managed: true},
@@ -179,12 +185,39 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 		{name: "replaced, and it stays", value: "found", after: "/srv/new", leaving: true, managed: true},
 		{name: "replaced earlier, and it stays", value: "found", deposed: true, leaving: true, managed: true},
 		{name: "it is still managed", value: "found", after: path, managed: true},
+		{name: "with a file", value: "found", users: "file", leaving: true},
+		{name: "with a file for another", value: "found", users: "file file", leaving: true},
+		{name: "with an edit in it", value: "found", users: "edit", leaving: true, managed: true},
+		{name: "a file that used it stays", value: "found", users: "file", stays: true, leaving: true},
+		{name: "a tool that used it stays", value: "found", users: "tool", stays: true, leaving: true},
+		{name: "with what needs a tool", value: "found", users: "tool", leaving: true, managed: true},
+		{name: "with a file that waits for one", value: "found", users: "file tool", leaving: true, managed: true},
+		{name: "with what goes last", value: "found", users: "last", leaving: true, managed: true},
+		{name: "with a file that is replaced", value: "found", users: "file", moves: true, leaving: true, managed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			impl := pathKeeper{f.kv()}
-			f.use(true, impl)
-			f.apply(res(t, "a", path, tc.value))
+			use := func() {
+				f.engine.Registry = resource.NewRegistry(
+					resource.Define[kvSpec, kvObserved, kvData]("kv", "", true, impl),
+					resource.Define[kvSpec, kvObserved, kvData]("file", "", true, f.kv()),
+					resource.Define[kvSpec, kvObserved, kvData]("edit", "", false, kvEdit{f.kv()}),
+					resource.Define[kvSpec, kvObserved, kvData]("tool", "", false, f.kv()),
+					resource.Define[kvSpec, kvObserved, kvData]("last", "", true, kvLast{f.kv()}))
+			}
+			use()
+			rs := []graph.Resource{res(t, "purge", "/purge", "v")}
+			before := append(slices.Clone(rs), res(t, "a", path, tc.value))
+			for i, typ := range strings.Fields(tc.users) {
+				at := fmt.Sprintf("/etc/%d", i)
+				last := before[len(before)-1].Address()
+				if typ == "edit" { // its path alone says that it goes first
+					at, last = path+"/file", "kv.purge"
+				}
+				before = append(before, typed(t, fmt.Sprintf("%s.u%d", typ, i), at, last))
+			}
+			f.apply(before...)
 			if tc.deposed {
 				st, err := f.engine.Store.Load()
 				if err != nil {
@@ -202,10 +235,14 @@ func TestPathThatARemovalLeaves(t *testing.T) {
 					ctx = c
 				}
 			}
-			f.use(true, impl)
-			rs := []graph.Resource{res(t, "purge", "/purge", "v")}
+			use()
 			if tc.after != "" {
 				rs = append(rs, res(t, "a", tc.after, tc.value))
+			}
+			if user := before[len(before)-1]; tc.moves {
+				rs = append(rs, typed(t, user.Address(), "/new"))
+			} else if tc.stays {
+				rs = append(rs, typed(t, user.Address(), "/etc/0"))
 			}
 			f.plan(rs...)
 			if ctx.Leaving[path] != tc.leaving || ctx.Managed[path] != tc.managed {

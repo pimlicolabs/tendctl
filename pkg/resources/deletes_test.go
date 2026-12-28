@@ -136,14 +136,15 @@ func TestArchivesDirectoryStaysOrIsPurged(t *testing.T) {
 }
 
 // TestCheckoutsDirectoryStaysOrIsPurged: the same for a checkout that was cloned
-// into an empty directory. One that git_repo made goes with it.
+// into an empty directory, and that a file in it leaves with. One that git_repo
+// made goes with it.
 func TestCheckoutsDirectoryStaysOrIsPurged(t *testing.T) {
 	r := newGitRemote(t)
 	for _, tc := range []struct {
 		name, there, removal string
 	}{
-		{"cloned into an empty directory", "apps/site/", "git_repo.r:delete directory.d:update"},
-		{"git_repo's own", "apps/", "git_repo.r:delete"},
+		{"cloned into an empty directory", "apps/site/", "file.env:delete git_repo.r:delete directory.d:update"},
+		{"git_repo's own", "apps/", "file.env:delete git_repo.r:delete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAbsentHost(t)
@@ -151,13 +152,52 @@ func TestCheckoutsDirectoryStaysOrIsPurged(t *testing.T) {
 			mkTree(t, h.dir, tc.there)
 			d := h.directory("d", "apps", `,"purge_unmanaged":true`)
 			repo := h.res("git_repo", "r", fmt.Sprintf(`{"url":%q,"path":"$/apps/site","user":%q}`, "file://"+r.dir, myMeta(t, "").Owner), after("directory.d"))
-			h.apply("directory.d:create git_repo.r:create", d, repo)
-			h.converged(d, repo)
+			env := h.file("env", "apps/site/.env", after("git_repo.r"))
+			h.apply("directory.d:create git_repo.r:create file.env:create", d, repo, env)
+			h.converged(d, repo, env)
 			if p := h.apply(tc.removal, d); p.HasDrift() {
 				t.Errorf("drift: %+v", p.Drift)
 			}
 			h.converged(d)
 			h.has("apps/")
+		})
+	}
+}
+
+// TestCheckoutsDirectoryStaysWhileNeeded: the directory of a checkout is not
+// purged before what depends on the checkout, and leaves with it, is removed.
+// That can be after the directory above it has its turn: once this apply has put
+// back what the removal needs.
+func TestCheckoutsDirectoryStaysWhileNeeded(t *testing.T) {
+	r := newGitRemote(t)
+	for _, tc := range []struct {
+		name, changed, removal string // changed is a file that someone changes by hand
+		purged                 bool
+	}{
+		{name: "nothing changed by hand", removal: "exec.x:delete git_repo.r:delete"},
+		{name: "its tool did", changed: "tool", removal: "file.tool:update exec.x:delete git_repo.r:delete"},
+		{name: "the directory above did", changed: "apps/stray", removal: "directory.d:update exec.x:delete git_repo.r:delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAbsentHost(t)
+			h.engine.Registry["git_repo"], h.engine.Registry["exec"] = GitRepo, Exec
+			mkTree(t, h.dir, "apps/site/")
+			user := myMeta(t, "").Owner
+			d := h.directory("d", "apps", `,"purge_unmanaged":true`)
+			tool := h.file("tool", "tool", after("directory.d"))
+			repo := h.res("git_repo", "r", fmt.Sprintf(`{"url":%q,"path":"$/apps/site","user":%q}`, "file://"+r.dir, user), after("directory.d"))
+			x := h.res("exec", "x", fmt.Sprintf(`{"command":"touch $/apps/site/done","creates":"$/apps/site/done","undo":"cd $/apps/site && rm done","user":%q}`, user),
+				after("git_repo.r", "file.tool"))
+			h.apply("directory.d:create file.tool:create git_repo.r:create exec.x:create", d, tool, repo, x)
+			h.converged(d, tool, repo, x)
+			if tc.changed != "" {
+				write(t, filepath.Join(h.dir, tc.changed), "by hand", 0o644)
+			}
+			h.apply(tc.removal, d, tool)
+			h.has("apps/ apps/site/ tool")
+			h.apply("directory.d:update", d, tool)
+			h.converged(d, tool)
+			h.has("apps/ tool")
 		})
 	}
 }
