@@ -115,6 +115,7 @@ func (t *Type) CoreOnly() []string {
 		{"PathKeeper", t.managedPaths != nil},
 		{"FileOwner", t.ownedFiles != nil},
 		{"FileHider", t.hidesFile != nil},
+		{"FileChecker", t.filesUnchanged != nil},
 		{"FileEditor", t.editedFile != nil},
 		{"Placed", t.madeAt != nil},
 		{"SecretKeeper", t.secretPaths != nil},

@@ -419,6 +419,69 @@ systemd_service "s" {
 	})
 }
 
+// A unit file that goes from unit_file to a file resource stays tend's own, also when
+// the service was stopped or disabled or crashed since, which changes nothing about
+// the file: removing it needs no decision. One that someone changed is adopted.
+func TestSystemdUnitFileToAFile(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const path = "/etc/systemd/system/tend-outlined.service"
+		// The unit can run without its file by now. Then systemd 255 refuses "disable --now",
+		// and 239 a stop before it has reloaded.
+		const clean = "systemctl daemon-reload; systemctl stop tend-outlined 2>/dev/null; systemctl disable tend-outlined 2>/dev/null; rm -f " + path + " /etc/systemd/system/multi-user.target.wants/tend-outlined.service; systemctl daemon-reload; systemctl reset-failed tend-outlined 2>/dev/null; ! systemctl is-active tend-outlined"
+		h.fixture("true", clean)
+		file := `
+file "unit" {
+  path    = "` + path + `"
+  content = "[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\nWantedBy=multi-user.target\n"
+}
+`
+		service := `
+systemd_service "s" {
+  name = "tend-outlined"
+}
+`
+		for _, tc := range []struct{ name, byHand string }{
+			{"as it was", "true"},
+			{"stopped", "systemctl stop tend-outlined"},
+			{"disabled", "systemctl disable tend-outlined 2>/dev/null"},
+			{"crashed", "systemctl kill -s KILL tend-outlined; for i in $(seq 50); do ! systemctl is-failed -q tend-outlined || exit 0; sleep 0.1; done; exit 1"},
+		} {
+			for _, to := range []struct{ name, after, left string }{
+				{"the service stays", file + service, "file.unit:delete systemd_service.s:delete"},
+				{"the service leaves", file, "file.unit:delete"},
+			} {
+				h.apply(sleepService(h, "tend-outlined", "10001"))
+				h.sh(tc.byHand)
+				if got := summary(h.apply(h.graph(to.after))); !strings.Contains(got, "file.unit:create") || strings.Contains(got, "adopt") {
+					t.Errorf("%s, %s: got %s", tc.name, to.name, got)
+				}
+				p := h.plan(h.graph(""))
+				if got := attrSorted(summary(p)); got != to.left || len(p.Problems) > 0 {
+					t.Errorf("%s, %s: removed: got %s, problems %+v", tc.name, to.name, got, p.Problems)
+					h.apply(h.graph(removed("file.unit", "delete")))
+				} else {
+					h.apply(h.graph(""))
+				}
+				if h.exists(path) {
+					t.Errorf("%s, %s: unit file left behind", tc.name, to.name)
+				}
+				h.sh(clean)
+			}
+		}
+
+		h.apply(sleepService(h, "tend-outlined", "10001"))
+		h.sh("systemctl stop tend-outlined; sed -i s/10001/10002/ " + path)
+		if got := summary(h.apply(h.graph(file + service))); !strings.Contains(got, "file.unit:create(adopt)") {
+			t.Fatalf("changed by hand: got %s", got)
+		}
+		h.undecided(h.graph(""), "file.unit")
+		h.apply(h.graph(removed("file.unit", "delete")))
+		if h.exists(path) {
+			t.Fatal("changed by hand: unit file left behind")
+		}
+	})
+}
+
 // A unit file that does not start is taken back: a new unit leaves nothing
 // behind, so the next apply makes it as tend's own, and one that was there
 // runs on from its own file, also when it is tend's or a package's.

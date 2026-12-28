@@ -191,6 +191,15 @@ func (dnfRepoImpl) OwnedFiles(c *resource.Ctx, s *DnfRepositorySpec) ([]string, 
 	return []string{s.repoPath(), s.keyPath()}, nil
 }
 
+// FilesUnchanged: that the rpm keyring lost a key says nothing about the files.
+func (dnfRepoImpl) FilesUnchanged(_ *resource.Ctx, s *DnfRepositorySpec, was dnfRepoObserved) (bool, error) {
+	repo, err := fileHas(s.repoPath(), was.RepoSHA256)
+	if err != nil || !repo {
+		return false, err
+	}
+	return fileHas(s.keyPath(), was.KeySHA256)
+}
+
 func (dnfRepoImpl) Read(c *resource.Ctx, s *DnfRepositorySpec) (dnfRepoObserved, bool, error) {
 	o := dnfRepoObserved{Trusted: []string{}}
 	if err := requireFamily("dnf_repository", "rhel"); err != nil {

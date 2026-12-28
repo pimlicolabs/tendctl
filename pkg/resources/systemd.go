@@ -297,6 +297,11 @@ func hidesUnit(c *resource.Ctx, s *SystemdServiceSpec, path string) (bool, error
 	return false, nil
 }
 
+// FilesUnchanged: that the unit was stopped or disabled says nothing about its file.
+func (unitImpl) FilesUnchanged(_ *resource.Ctx, s *SystemdServiceSpec, was unitObserved) (bool, error) {
+	return fileHas(s.unitPath(), was.UnitSHA256)
+}
+
 func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool, error) {
 	var o unitObserved
 	fileExists := false
