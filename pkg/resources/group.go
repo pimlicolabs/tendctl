@@ -45,6 +45,9 @@ var Group = resource.Define[GroupSpec, groupObserved, struct{}]("group",
 	"A group. Users join it through the user type's groups; a user of its name takes it as its primary group, must refer to it (name = group.<name>.name) or list it in depends_on, and leaves it in place when removed. Removing it deletes the group (files keep its gid); it fails while the group is some user's primary group, or is sudo, wheel or admin and the user tend connects as is in it.",
 	false, groupImpl{})
 
+// DeleteUnused: groupdel refuses a user's primary group.
+func (groupImpl) DeleteUnused() {}
+
 func (groupImpl) ID(s *GroupSpec) string { return s.Name }
 
 func (groupImpl) Read(c *resource.Ctx, s *GroupSpec) (groupObserved, bool, error) {

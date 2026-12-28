@@ -66,7 +66,7 @@ Keep the package on hold (apt-mark hold): apt, unattended upgrades included, doe
 
 ### `absent`
 
-Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Packages that depend on it go with it when the config keeps them absent too; while any other installed package depends on it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes version, deb and hold.
+Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Packages that depend on it go with it when the config keeps them absent too; while any other installed package depends on it, it fails, removing nothing. A name without an architecture stands for every architecture: to keep only one off, qualify the name, such as `"libc6:amd64"`. Removing the resource leaves it uninstalled. Excludes version, deb and hold.
 
 </Attribute>
 

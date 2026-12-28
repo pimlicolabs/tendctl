@@ -426,7 +426,7 @@ func TestSELinuxBooleanOldNameWithoutSemanage(t *testing.T) {
 }
 
 // TestSELinuxBooleanSemanageRemoved: semanage removed by hand after the
-// apply. The boolean reads as gone, and creating it again fails naming the
+// apply. The boolean cannot be read, and creating it again fails naming the
 // package; its removal needs no semanage.
 func TestSELinuxBooleanSemanageRemoved(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
@@ -436,11 +436,8 @@ func TestSELinuxBooleanSemanageRemoved(t *testing.T) {
 		h.fixture("dnf -y -q remove policycoreutils-python-utils", "dnf -y -q install policycoreutils-python-utils")
 
 		g := sbConfig(h, "tend_test", true)
-		p := h.plan(g)
-		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "selinux_boolean.b:create" {
-			t.Fatalf("plan: %s, drift %+v", summary(p), p.Drift)
-		}
-		if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "policycoreutils-python-utils is not installed: install it first") {
+		h.unread(g, "semanage is not installed", "selinux_boolean.b")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "policycoreutils-python-utils is not installed: install it first") {
 			t.Fatalf("apply: %v", err)
 		}
 

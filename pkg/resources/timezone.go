@@ -186,6 +186,12 @@ func desiredTimezone(s *TimezoneSpec) (timezoneObserved, error) {
 	return o, nil
 }
 
+// Follows: the host's tzdata says which zone an alias is, and /etc/timezone is
+// managed only where it is a file.
+func (timezoneImpl) Follows() map[string][]string {
+	return map[string][]string{"zone": {"zone"}, "etc_timezone": {"zone"}}
+}
+
 func (timezoneImpl) Desired(c *resource.Ctx, s *TimezoneSpec) (timezoneObserved, error) {
 	return desiredTimezone(s)
 }

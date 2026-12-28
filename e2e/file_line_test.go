@@ -853,6 +853,52 @@ file_line "keyed" {
 	})
 }
 
+// The plan of a removal says whether the line goes, as the apply then does it,
+// and prevent_destroy refuses it only when it goes.
+func TestFileLineRemovalPlan(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		const path, created = "/etc/tend-removal.conf", "/etc/tend-removal-new.conf"
+		h.fixture("true", "rm -f "+created)
+		fileLineFixture(h, path, "a=0\n")
+		line := func(name, path, attrs string, prevent bool) string {
+			return fmt.Sprintf("file_line %q {\n  path = %q\n  %s\n  lifecycle {\n    prevent_destroy = %v\n  }\n}\n", name, path, attrs, prevent)
+		}
+		changed := line("changed", path, "line = \"a=1\"\n  regexp = \"^a=\"", true)
+		added := func(prevent bool) string { return line("added", path, `line = "b=1"`, prevent) }
+		inNew := func(prevent bool) string { return line("new", created, "line = \"c=1\"\n  create = true", prevent) }
+		content := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("file: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(changed + added(true) + inNew(false)))
+		content("a=1\nb=1\n")
+		h.refused(h.graph(changed+inNew(false)), "file_line.added: removed from config, but it has prevent_destroy")
+		h.apply(h.graph(changed + added(false) + inNew(true)))
+		h.refused(h.graph(changed+added(false)), "file_line.new: removed from config, but it has prevent_destroy")
+
+		// A line that another file_line keeps stays.
+		h.apply(h.graph(changed + added(false) + inNew(false)))
+		p := h.apply(h.graph(changed + inNew(false) + line("keeps", path, "line = \"b=1\"\n  regexp = \"^b=\"", false)))
+		if !stays(t, p, "file_line.added") {
+			t.Errorf("a line that another keeps: %+v", p.Changes)
+		}
+		content("a=1\nb=1\n")
+
+		h.sh("printf 'a=1\\n' > " + path)
+		h.apply(h.graph(changed + added(false) + inNew(false)))
+		p = h.apply(h.graph(""))
+		if !stays(t, p, "file_line.changed") || stays(t, p, "file_line.added") || stays(t, p, "file_line.new") {
+			t.Errorf("the plan does not say what goes: %+v", p.Changes)
+		}
+		content("a=1\n")
+		if h.exists(created) {
+			t.Error("the file that tend created is left")
+		}
+	})
+}
+
 // A new regexp that also finds the line the old resource added changes that
 // line where it is, as the plan shows: a line added at the end again could
 // land in a section it does not belong in, such as sshd's Match.

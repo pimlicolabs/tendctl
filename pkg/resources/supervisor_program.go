@@ -288,6 +288,15 @@ func (supervisorProgramImpl) OwnedFiles(c *resource.Ctx, s *SupervisorProgramSpe
 	return []string{l.program(s.Name)}, nil
 }
 
+// FilesUnchanged: that the program was stopped says nothing about its file.
+func (supervisorProgramImpl) FilesUnchanged(_ *resource.Ctx, s *SupervisorProgramSpec, was supervisorObserved) (bool, error) {
+	l, err := supervisorPaths()
+	if err != nil {
+		return false, err
+	}
+	return fileHas(l.program(s.Name), was.ConfigSHA256)
+}
+
 // SecretPaths: a sensitive program's file stays out of every plan, also of
 // another resource's diff of it.
 func (supervisorProgramImpl) SecretPaths(c *resource.Ctx, s *SupervisorProgramSpec) []string {

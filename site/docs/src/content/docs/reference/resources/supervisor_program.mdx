@@ -111,9 +111,10 @@ Hide the program's file in plans: a change to it, by this or another resource, s
 
 What a change to another resource does to this one: list that resource in the
 argument of the action, or name the action in its
-[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire in one
-apply, only the last of them in this order runs, once: it does everything that
-those before it do.
+[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire
+together, only the last of them in this order runs: it does everything that those
+before it do. One that comes [at the end of the
+apply](/docs/reference/meta-arguments/#triggered_by) runs as well.
 
 <Attribute type="list of resources">
 

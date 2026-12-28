@@ -647,6 +647,10 @@ func TestLaunchdServiceDelete(t *testing.T) {
 				c.Declared["file "+f.plist()] = &FileSpec{}
 			}
 			s := normalized(t, LaunchdServiceSpec{Name: "x", Plist: k.plist})
+			// Of a setting, the plan says what Delete then does.
+			if deletes, err := (launchdImpl{}).Deletes(c, s, k.d); err != nil || deletes != (k.plist != "" || !k.left) {
+				t.Errorf("deletes: %v, %v", deletes, err)
+			}
 			if err := (launchdImpl{}).Delete(c, s, k.d); err != nil {
 				t.Fatal(err)
 			}

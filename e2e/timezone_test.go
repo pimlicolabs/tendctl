@@ -301,28 +301,44 @@ func TestTimezoneEtcTimezoneMadeSince(t *testing.T) {
 	})
 }
 
-// TestTimezoneIgnoredEtcTimezoneMadeSince: an /etc/timezone that an earlier
-// resource of the apply makes stays as it is when etc_timezone is ignored.
+// TestTimezoneIgnoredEtcTimezoneMadeSince: an /etc/timezone made where there was
+// none, by an earlier resource of the apply or by hand, stays as it is when
+// etc_timezone is ignored, until the config sets another zone.
 func TestTimezoneIgnoredEtcTimezoneMadeSince(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		tzKeep(h)
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime && rm -f /etc/timezone")
-		cfg := func(before, after string) *graph.Graph {
+		cfg := func(zone, before, after string) *graph.Graph {
 			return h.graph(before + `
 timezone "tz" {
-  zone       = "Europe/Belgrade"
+  zone       = "` + zone + `"
   depends_on = [` + after + `]
   lifecycle {
     ignore_changes = ["etc_timezone"]
   }
 }`)
 		}
-		h.apply(cfg("", ""))
-		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
-		applyLate(h, cfg(lateExec("echo Asia/Tokyo > /etc/timezone", "/etc/timezone"), "exec.late"))
-		if link, zone := tzLink(h), tzEtcTimezone(h); link != "/usr/share/zoneinfo/Europe/Belgrade" || zone != "Asia/Tokyo\n" {
-			t.Errorf("/etc/localtime leads to %q, /etc/timezone has %q", link, zone)
+		check := func(zone, etc string) {
+			t.Helper()
+			if link, got := tzLink(h), tzEtcTimezone(h); link != "/usr/share/zoneinfo/"+zone || got != etc+"\n" {
+				t.Errorf("/etc/localtime leads to %q, /etc/timezone has %q", link, got)
+			}
 		}
+		h.apply(cfg("Europe/Belgrade", "", ""))
+		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
+		h.apply(cfg("Europe/Belgrade", lateExec("echo Asia/Tokyo > /etc/timezone", "/etc/timezone"), "exec.late"))
+		check("Europe/Belgrade", "Asia/Tokyo")
+
+		h.apply(cfg("Asia/Tokyo", "", ""))
+		tzHand(h, "rm /etc/timezone")
+		h.apply(cfg("Europe/Belgrade", "", ""))
+		tzHand(h, "echo Etc/UTC > /etc/timezone")
+		if got := summary(h.apply(cfg("Europe/Belgrade", "", ""))); got != "" {
+			t.Errorf("made by hand: got %s", got)
+		}
+		check("Europe/Belgrade", "Etc/UTC")
+		h.apply(cfg("Asia/Tokyo", "", ""))
+		check("Asia/Tokyo", "Asia/Tokyo")
 	})
 }
 

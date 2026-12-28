@@ -2,10 +2,12 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -94,24 +96,30 @@ func TestDaemonReload(t *testing.T) {
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
-	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
+	const props = "show x.service -p Id,LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
+	const section = "is-enabled x.service, cat x.service, --root=/ --quiet enable x.service"
 	for _, k := range []struct {
-		name           string
-		s              SystemdServiceSpec
-		d              unitData
-		marked, hidden bool // tend's mark on the file; a package's unit under it
-		others         bool // another resource manages the file
-		forgotten      bool // another resource's removal forgets the file
-		cmds           string
-		left           bool
+		name      string
+		s         SystemdServiceSpec
+		d         unitData
+		marked    bool   // tend's mark on the file
+		hidden    string // the state of a package's unit under it
+		others    bool   // another resource manages the file
+		forgotten bool   // another resource's removal forgets the file
+		cmds      string
+		left      bool
 	}{
 		{name: "unit_file", s: SystemdServiceSpec{UnitFile: "[Service]"}, cmds: gone},
 		{name: "unit_file, another resource's file", s: SystemdServiceSpec{UnitFile: "[Service]"}, others: true, cmds: "stop x.service, disable x.service", left: true},
 		{name: "unit_file, a forgotten file", s: SystemdServiceSpec{UnitFile: "[Service]"}, forgotten: true, cmds: "stop x.service, disable x.service", left: true},
 		{name: "a setting", left: true},
 		{name: "unit_file dropped", marked: true, cmds: gone + ", " + props},
-		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: true,
-			cmds: gone + ", " + props + ", " + props + ", show -p UnitPath, enable x.service, start x.service"},
+		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: "disabled",
+			cmds: gone + ", " + props + ", " + section + ", " + props + ", show -p UnitPath, " + section + ", enable x.service, start x.service"},
+		{name: "unit_file dropped with enabled = false, a package's unit under it", s: SystemdServiceSpec{Enabled: new(bool)}, marked: true, hidden: "disabled",
+			cmds: gone + ", " + props + ", " + props + ", show -p UnitPath, start x.service"},
+		{name: "unit_file dropped, one with nothing to enable under it", marked: true, hidden: "static",
+			cmds: gone + ", " + props + ", is-enabled x.service, cat x.service, " + props + ", show -p UnitPath, start x.service"},
 		{name: "a file from before tend", d: unitData{HadFile: true}, marked: true, left: true},
 		{name: "another resource's file", marked: true, others: true, left: true},
 		{name: "a forgotten file", marked: true, forgotten: true, left: true},
@@ -124,11 +132,17 @@ func TestSystemdServiceDelete(t *testing.T) {
 			old := unitDir
 			unitDir = dir
 			t.Cleanup(func() { unitDir = old })
-			state := "not-found"
-			if k.hidden {
-				state = "loaded"
+			load := "not-found"
+			if k.hidden != "" {
+				load = "loaded"
 			}
-			args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=`+state+`\nUnitFileState=disabled\nActiveState=inactive\n'`+"\n")
+			args := fakeTool(t, dir, "systemctl", `case $1 in
+show) printf 'LoadState=`+load+`\nUnitFileState=`+k.hidden+`\nActiveState=inactive\n' ;;
+is-enabled) echo `+k.hidden+` ;;
+cat) [ `+k.hidden+` = static ] || echo '[Install]' ;;
+--root=*) wants=${1#--root=}/etc/systemd/system/a.target.wants && mkdir -p $wants && ln -s /x $wants/x.service ;;
+esac
+`)
 			s := k.s
 			s.Name = "x"
 			if err := s.Normalize(); err != nil {
@@ -148,12 +162,16 @@ func TestSystemdServiceDelete(t *testing.T) {
 			if k.forgotten {
 				c.Declared["file "+s.unitPath()] = &FileSpec{}
 			}
+			// Of a setting, the plan says what Delete then does.
+			if deletes, err := (unitImpl{}).Deletes(c, &s, k.d); err != nil || deletes != (s.UnitFile != "" || !k.left) {
+				t.Errorf("deletes: %v, %v", deletes, err)
+			}
 			if err := (unitImpl{}).Delete(c, &s, k.d); err != nil {
 				t.Fatal(err)
 			}
 			var got string
 			if _, err := os.Stat(args); err == nil {
-				got = strings.Join(readLines(t, args), ", ")
+				got = regexp.MustCompile(`--root=\S+`).ReplaceAllString(strings.Join(readLines(t, args), ", "), "--root=/")
 			}
 			if got != k.cmds {
 				t.Errorf("systemctl ran with %q, want %q", got, k.cmds)
@@ -169,6 +187,46 @@ func TestSystemdServiceDelete(t *testing.T) {
 	}
 }
 
+// TestFilesUnchanged: the file of a service is the one that tend wrote as long as it has
+// the text of the last apply. What someone put in its place is not, also when it is a
+// link to that text.
+func TestFilesUnchanged(t *testing.T) {
+	units, jobs := unitDir, launchDaemons
+	t.Cleanup(func() { unitDir, launchDaemons = units, jobs })
+	unitDir, launchDaemons = t.TempDir(), t.TempDir()
+	c := &resource.Ctx{Context: context.Background()}
+	for _, k := range []struct {
+		typ        *resource.Type
+		spec       any
+		path, attr string
+	}{
+		{SystemdService, &SystemdServiceSpec{Name: "x.service", UnitFile: "text"}, filepath.Join(unitDir, "x.service"), "unit_sha256"},
+		{LaunchdService, &LaunchdServiceSpec{Name: "x", Plist: "text"}, filepath.Join(launchDaemons, "x.plist"), "plist_sha256"},
+	} {
+		was := map[string]any{k.attr: sha256Hex([]byte("text")), "enabled": true, "running": true}
+		beside := k.path + ".theirs"
+		for _, by := range []struct {
+			name      string
+			hand      func() error
+			unchanged bool
+		}{
+			{"nobody", func() error { return nil }, true},
+			{"another text", func() error { return os.WriteFile(k.path, []byte("theirs"), 0o644) }, false},
+			{"a link to the same text", func() error { return errors.Join(os.Rename(k.path, beside), os.Symlink(beside, k.path)) }, false},
+			{"deleted", func() error { return os.Remove(k.path) }, false},
+		} {
+			if err := errors.Join(os.RemoveAll(k.path), os.WriteFile(k.path, []byte("text"), 0o644), by.hand()); err != nil {
+				t.Fatal(err)
+			}
+			// An error, as for a link, counts as a change.
+			got, err := k.typ.FilesUnchanged(c, k.spec, was)
+			if got = got && err == nil; got != by.unchanged {
+				t.Errorf("%s, %s: unchanged %v, %v", k.typ.Name, by.name, got, err)
+			}
+		}
+	}
+}
+
 // TestConvergeUnitStarted: a unit that tend starts or restarts has read what its
 // triggers hold. One that something else has started may not have.
 func TestConvergeUnitStarted(t *testing.T) {
@@ -176,24 +234,24 @@ func TestConvergeUnitStarted(t *testing.T) {
 	for _, k := range []struct {
 		name, active string
 		running      *bool
-		change       *unitChange
+		file         bool
 		cmd          string
 		started      bool
 	}{
-		{"it runs", "active", &yes, nil, "", false},
-		{"it runs, with a new file", "active", &yes, &unitChange{}, "restart", true},
-		{"it is stopped", "inactive", &yes, nil, "start", true},
-		{"it has failed", "failed", &yes, nil, "start", true},
-		{"something else is starting it", "activating", &yes, nil, "start", false},
-		{"it is to stop", "active", &no, nil, "stop", false},
-		{"running is ignored", "inactive", nil, nil, "", false},
-		{"running is ignored, with a new file", "active", nil, &unitChange{}, "restart", true},
+		{"it runs", "active", &yes, false, "", false},
+		{"it runs, with a new file", "active", &yes, true, "restart", true},
+		{"it is stopped", "inactive", &yes, false, "start", true},
+		{"it has failed", "failed", &yes, false, "start", true},
+		{"something else is starting it", "activating", &yes, false, "start", false},
+		{"it is to stop", "active", &no, false, "stop", false},
+		{"running is ignored", "inactive", nil, false, "", false},
+		{"running is ignored, with a new file", "active", nil, true, "restart", true},
 	} {
 		dir := t.TempDir()
 		onPath(t, dir)
 		args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=`+k.active+`\nType=simple\n'`+"\n")
 		c := &resource.Ctx{Context: context.Background()}
-		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change); err != nil {
+		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, &unitChange{file: k.file}, &socketStart{}); err != nil {
 			t.Fatal(err)
 		}
 		var cmds []string
@@ -205,6 +263,159 @@ func TestConvergeUnitStarted(t *testing.T) {
 		if got := strings.Join(cmds, " "); got != k.cmd || c.Started != k.started {
 			t.Errorf("%s: ran %q, started %v, want %q", k.name, got, c.Started, k.cmd)
 		}
+	}
+}
+
+// TestNothingToEnable: a plan fails for a unit that is to start at boot and that
+// systemctl enable would do nothing for, and so does an apply, before it changes
+// anything. What systemd calls the unit is not enough to tell.
+func TestNothingToEnable(t *testing.T) {
+	real, err := exec.LookPath("systemctl")
+	if err != nil {
+		t.Skip("no systemctl")
+	}
+	const none, target = "[Service]\nExecStart=/bin/x\n", "[Install]\nWantedBy=multi-user.target\n"
+	const also, self = none + "[Install]\nAlso=y.socket\n", none + "[Install]\nAlias=x.service\n"
+	yes, no := true, false
+	for _, k := range []struct {
+		name     string
+		unit     string // x.service
+		unitFile string
+		enabled  *bool
+		state    string            // what systemd calls the unit
+		notice   string            // what systemctl prints before that, as an error
+		host     string            // its files, as systemctl cat prints them
+		dropIns  map[string]string // drop-ins on the host, by their path in its directory of units
+		files    map[string]string // what file resources write there
+		link     string            // a link there, to x.service
+		managed  string            // what another resource has there
+		leaving  bool              // that resource leaves the config
+		changes  bool              // something that the service depends on changes
+		ignored  bool
+		plan     bool // the plan goes ahead
+		apply    bool // and without unit_file, so does the apply
+	}{
+		{name: "no section", unitFile: none, state: "disabled"},
+		{name: "an empty section", unitFile: none + "[Install]\n"},
+		{name: "a section with other units alone", unitFile: also},
+		{name: "a target", unitFile: none + target, plan: true},
+		{name: "an alias alone", unitFile: none + "[Install]\nAlias=y.service\n", plan: true},
+		{name: "an alias of its own name alone", unitFile: self},
+		{name: "a section that systemctl refuses", unitFile: none + "[Install]\nWantedBy=a/b\n", plan: true},
+		{name: "a section lost by a unit that is enabled", unitFile: none, link: "multi-user.target.wants/x.service", plan: true},
+		{name: "a section lost by one that has an alias alone", unitFile: none, link: "y.service"},
+		{name: "a link of another unit", unitFile: none, link: "multi-user.target.wants/xx.service"},
+		{name: "enabled = false", unitFile: none, enabled: &no, plan: true},
+		{name: "enabled is ignored", unitFile: none, ignored: true, plan: true},
+		{name: "a drop-in on the host", unitFile: none, dropIns: map[string]string{"x.service.d/a.conf": target}, plan: true},
+		{name: "one without a section", unitFile: none, dropIns: map[string]string{"x.service.d/a.conf": none}},
+		{name: "one of another unit", unitFile: none, dropIns: map[string]string{"xx.service.d/a.conf": target}},
+		{name: "no drop-in", unitFile: none, dropIns: map[string]string{"x.service.d/a.conf.bak": target}},
+		{name: "a drop-in of a file resource", unitFile: none, files: map[string]string{"x.service.d/a.conf": target}, plan: true},
+		{name: "a file resource's without a section", unitFile: none, files: map[string]string{"x.service.d/a.conf": none}},
+		{name: "a drop-in of another resource", unitFile: none, managed: "x.service.d/a.conf", plan: true},
+		{name: "the directory of drop-ins alone", unitFile: none, managed: "x.service.d"},
+		{name: "a link of another resource", unitFile: none, managed: "multi-user.target.wants/x.service", plan: true},
+		{name: "the resource's own file", unitFile: none, managed: "x.service"},
+
+		{name: "a package's unit without a section", state: "static", host: none},
+		{name: "one that names other units", state: "indirect", host: also},
+		{name: "one that is linked", state: "linked", host: none},
+		{name: "a linked one that names other units", state: "linked", host: also},
+		{name: "a linked one with a target", state: "linked", host: none + target, plan: true, apply: true},
+		{name: "one that is linked until the next boot", state: "linked-runtime", host: none},
+		{name: "one with a target that is linked until the next boot", state: "linked-runtime", host: none + target, plan: true, apply: true},
+		{name: "one that is enabled until the next boot", state: "enabled-runtime", host: none},
+		{name: "one with a target that is enabled until the next boot", state: "enabled-runtime", host: none + target, plan: true, apply: true},
+		{name: "one with a target", state: "disabled", host: none + target, plan: true, apply: true},
+		{name: "one with an alias of its own name alone", state: "disabled", host: self},
+		{name: "one that is enabled", state: "enabled", host: none, plan: true, apply: true},
+		{name: "one that is not there yet", state: "not-found", plan: true, apply: true},
+		{name: "an init script", state: "disabled", notice: "x.service is not a native service, redirecting to systemd-sysv-install.", host: none, plan: true, apply: true},
+		{name: "a unit with an alias made by hand", state: "indirect", host: none + target, plan: true, apply: true},
+		{name: "a file resource that adds a section", state: "static", host: none, files: map[string]string{"x.service": none + target}, plan: true},
+		{name: "a file resource that adds none", state: "static", host: none, files: map[string]string{"x.service": none}},
+		{name: "a drop-in for a package's unit", state: "static", host: none, files: map[string]string{"x.service.d/a.conf": target}, plan: true},
+
+		{name: "a unit that a changing package may give one", state: "static", host: none, changes: true, plan: true},
+		{name: "a changing package, for a unit_file", unitFile: none, changes: true},
+		{name: "a link of another resource, which stays as it is", state: "linked", host: none, managed: "x.service"},
+		{name: "a file that a removal takes off a package's unit", state: "static", host: none, managed: "x.service", leaving: true, plan: true},
+
+		{name: "an instance without a section", unit: "x@1.service", state: "static", host: none},
+		{name: "an instance that a package's link starts", unit: "x@1.service", state: "static", host: none + target, plan: true, apply: true},
+		{name: "a drop-in for the template", unit: "x@1.service", state: "static", host: none, files: map[string]string{"x@.service.d/a.conf": target}, plan: true},
+		{name: "a template of a file resource", unit: "x@1.service", state: "static", host: none, files: map[string]string{"x@.service": none + target}, plan: true},
+	} {
+		t.Run(k.name, func(t *testing.T) {
+			dir := t.TempDir()
+			onPath(t, dir)
+			old := unitDir
+			unitDir = filepath.Join(dir, "units")
+			t.Cleanup(func() { unitDir = old })
+			for path, text := range k.dropIns {
+				path = filepath.Join(unitDir, path)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if k.link != "" {
+				path := filepath.Join(unitDir, k.link)
+				if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.Symlink("/etc/systemd/system/x.service", path)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			host := filepath.Join(dir, "host")
+			if err := os.WriteFile(host, []byte(k.host), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Without the variable, cat shows what systemd has read: not yet this.
+			args := fakeTool(t, dir, "systemctl", `case "$*" in
+--root=*) exec `+real+` "$@" ;;
+is-enabled*) echo "`+k.notice+`" >&2; echo "`+k.state+`"; case "`+k.state+`" in linked*|disabled) exit 1 ;; esac ;;
+cat*) [ "$SYSTEMCTL_INSTALL_CLIENT_SIDE" != 1 ] || cat `+host+` ;;
+"show -p UnitPath") echo "UnitPath=`+unitDir+`" ;;
+show*) printf 'LoadState=loaded\nUnitFileState=`+k.state+`\nActiveState=inactive\n' ;;
+esac
+`)
+			s := SystemdServiceSpec{Name: "x.service", UnitFile: k.unitFile, Enabled: &yes, Running: &yes}
+			if k.unit != "" {
+				s.Name = k.unit
+			}
+			if k.enabled != nil {
+				s.Enabled = k.enabled
+			}
+			managed := filepath.Join(unitDir, k.managed)
+			c := &resource.Ctx{Context: t.Context(), Files: map[string][]byte{}, Managed: map[string]bool{managed: true}, Leaving: map[string]bool{managed: k.leaving}, Unsettled: k.changes}
+			for path, text := range k.files {
+				path = filepath.Join(unitDir, path)
+				c.Files[path], c.Managed[path] = []byte(text), true
+			}
+			if k.ignored {
+				c.Ignored = map[string]any{"enabled": true}
+			}
+			const want = " has nothing to enable: set enabled = false, or give the unit an [Install] section with a WantedBy="
+			if _, err := (unitImpl{}).Preview(c, &s); (err == nil) != k.plan || err != nil && err.Error() != s.Name+want {
+				t.Errorf("plan: %v", err)
+			}
+
+			if k.unitFile != "" {
+				return // systemd says what the unit is once its file is there
+			}
+			if err := os.RemoveAll(args); err != nil {
+				t.Fatal(err)
+			}
+			if err := convergeUnit(c, &s, &unitChange{}, &socketStart{}); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
+				t.Errorf("apply: %v", err)
+			}
+			started := slices.Contains(readLines(t, args), "start "+s.Name)
+			if touched := started || slices.Contains(readLines(t, args), "enable "+s.Name); touched != k.apply {
+				t.Errorf("systemctl ran with %q", readLines(t, args))
+			}
+		})
 	}
 }
 
@@ -289,47 +500,9 @@ func TestDropInNames(t *testing.T) {
 	}
 }
 
-// TestCompareInstall: a unit is enabled again only for a section that enables
-// something else, and that names a target or an alias at all.
-func TestCompareInstall(t *testing.T) {
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		t.Skip("no systemctl")
-	}
-	const unit = "[Unit]\nWants=x\n[Service]\nExecStart=/bin/x\n"
-	for _, tc := range []struct {
-		name, old, new string
-		relink         bool
-	}{
-		{"other sections", "[Install]\nWantedBy=a.target\n" + unit, "[Service]\nExecStart=/bin/y\n[Install]\nWantedBy=a.target", false},
-		{"comments, blanks and order", unit + "[Install]\n# why\nWantedBy=a.target b.target\nAlias=y.service\n", "[Install]\n\n; x\n Alias = y.service\nWantedBy=b.target\nWantedBy=a.target\n", false},
-		{"a continued line", "[Install]\nWantedBy=a.target \\\n  b.target\n", "[Install]\nWantedBy=a.target b.target\n", false},
-		{"an empty value", "[Install]\nWantedBy=a.target\nWantedBy=\nWantedBy=b.target\n", "[Install]\nWantedBy=b.target\n", false},
-		{"another target", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=b.target\n", true},
-		{"another key", "[Install]\nWantedBy=a.target\n", "[Install]\nRequiredBy=a.target\n", true},
-		{"one more unit", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=a.target\nAlso=x.socket\n", true},
-		{"a specifier", "[Install]\nWantedBy=%p.target\n", "[Install]\nWantedBy=x.target\n", false},
-		{"the first section", unit, "[Install]\nWantedBy=a.target\n", true},
-		{"commented out", "[Install]\nWantedBy=a.target\n", "[Install]\n#WantedBy=a.target\n", false},
-		{"no section", "[Install]\nWantedBy=a.target\n", unit, false},
-		{"other units alone", "[Install]\nWantedBy=a.target\n", "[Install]\nAlso=x.socket\n", false},
-	} {
-		c := &resource.Ctx{Context: t.Context()}
-		var ch unitChange
-		if err := ch.compareInstall(c, "x.service", []byte(tc.old), []byte(tc.new)); err != nil || ch.relink != tc.relink {
-			t.Errorf("%s: relink is %v (%v)", tc.name, ch.relink, err)
-		}
-	}
-
-	t.Setenv("TMPDIR", "/nonexistent")
-	c := &resource.Ctx{Context: t.Context()}
-	if err := new(unitChange).compareInstall(c, "x.service", []byte("[Install]\nWantedBy=a.target\n"), []byte("[Install]\nWantedBy=b.target\n")); err == nil {
-		t.Error("no error without a temporary directory")
-	}
-}
-
-// TestSaveUnitFile: what was at a unit's path goes back over the file tend
+// TestSaveFile: what was at a unit's path goes back over the file tend
 // wrote there: a file with its mode and tend's mark, a link, or nothing.
-func TestSaveUnitFile(t *testing.T) {
+func TestSaveFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.service")
 	needXattr(t, filepath.Dir(path), "x")
 	overwritten := func(before func()) {
@@ -338,7 +511,7 @@ func TestSaveUnitFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		before()
-		putBack, err := saveUnitFile(path)
+		putBack, err := saveFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -152,6 +152,36 @@ They need their tool (uv, npm and so on) on the host first. Their commands go in
 those directories: each apply would delete the commands, and the next would put
 them back.
 
+On AlmaLinux 8 and Rocky Linux 8, `nodejs` brings npm 6, and `npm_package` needs npm 7
+or later. Enable a newer module stream first. It has `npm` in a package of its own:
+
+```hcl
+exec "nodejs_stream" {
+  command = "dnf module enable -y nodejs:22"
+  unless  = "dnf module list --enabled nodejs 2>/dev/null | grep -q '^nodejs *22'"
+  undo    = "dnf module reset -y nodejs"
+}
+
+dnf_package "nodejs" {
+  name       = "nodejs"
+  depends_on = [exec.nodejs_stream]
+}
+
+dnf_package "npm" {
+  name       = "npm"
+  depends_on = [exec.nodejs_stream]
+}
+
+npm_package "typescript" {
+  name       = "typescript"
+  version    = "5.6.3"
+  depends_on = [dnf_package.nodejs, dnf_package.npm]
+}
+```
+
+On a host that already has `nodejs` from the default stream, the command has to be
+`dnf module switch-to -y nodejs:22`.
+
 On a Mac these types are for a user: set `user`, such as `host.user`, and have
 the tool installed with Homebrew first (`brew_package`, in `depends_on`).
 Without `user` tend works as root, and root runs nothing from Homebrew's

@@ -68,7 +68,7 @@ type gemImpl struct{}
 
 // GemPackage manages one version of a Ruby gem.
 var GemPackage = resource.Define[GemPackageSpec, gemObserved, struct{}]("gem_package",
-	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family, /Library/Ruby/Gems on a Mac), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. On a Mac it is Apple's Ruby: Homebrew leaves its own off PATH. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
+	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family, /Library/Ruby/Gems on a Mac), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. gem reads gemrc, for its sources and proxies: the options of a gem: line there apply too, such as --development, except those that tend sets itself, such as --install-dir, --user-install and --force. On a Mac it is Apple's Ruby: Homebrew leaves its own off PATH. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
 	false, gemImpl{})
 
 func (gemImpl) Systems() []string { return linuxAndMacOS }
@@ -466,7 +466,10 @@ func (gemImpl) Read(c *resource.Ctx, s *GemPackageSpec) (gemObserved, bool, erro
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if gemMissing(err) {
-		c.Unseen = true // the same apply may install Ruby
+		c.Unseen, c.Unmet.Now = true, "ruby is not installed" // the same apply may install it
+		if errors.Is(err, errNoRubyGems) {
+			c.Unmet.Now = errNoRubyGems.Error()
+		}
 		return gemObserved{}, false, nil
 	}
 	if err != nil || !st.has(s.Version) {

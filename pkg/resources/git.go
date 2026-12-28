@@ -279,9 +279,9 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 // GitRepoSpec is a git checkout that tracks a branch, or is pinned to a tag or
 // a commit.
 type GitRepoSpec struct {
-	URL    string `hcl:"url" json:"url" doc:"Repository URL."`
+	URL    string `hcl:"url" json:"url" doc:"Repository URL. A password or token in it is not recommended: plans and logs show it, unless the URL comes from a sensitive variable, and every user of the host can read it in .git/config of the checkout. Give git a credential helper instead, with git_config."`
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist. The checkout's directory is made for user, also where they could not make it themselves, with permissions 0755. For others, manage it with a directory resource and refer to its path: an empty directory that belongs to user is cloned into."`
-	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\", unless tag or commit is set."`
+	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. With commit in ignore_changes, only a change of branch, tag or commit moves it. Default \"main\", unless tag or commit is set."`
 	Tag    string `hcl:"tag,optional" json:"tag,omitempty" doc:"Check out this tag's commit, detached, instead of a branch. When the tag is moved in the repository, the next apply follows it. Set only one of branch, tag and commit."`
 	Commit string `hcl:"commit,optional" json:"commit,omitempty" doc:"Check out this commit, detached, instead of a branch: its full ID, 40 (or, in a SHA-256 repository, 64) lowercase hexadecimal digits. Plans do not contact the repository for it. Set only one of branch, tag and commit."`
 	User   string `hcl:"user,optional" json:"user" doc:"Clone and update as this user, who owns the checkout and whose git credentials are used. Root needs a directory that no other user can change. Default \"root\"."`
@@ -346,10 +346,13 @@ type gitRepoImpl struct{}
 
 // GitRepo manages a git checkout.
 var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_repo",
-	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
+	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
 	true, gitRepoImpl{})
 
 func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
+
+// DeleteUnused: as a directory.
+func (gitRepoImpl) DeleteUnused() {}
 
 func (gitRepoImpl) ID(s *GitRepoSpec) string { return s.Path }
 
@@ -415,6 +418,12 @@ func cannotAsk(err error, user string) string {
 		return "unknown: user " + user + " does not exist"
 	}
 	return ""
+}
+
+// Follows: the commit is the latest one of the branch or tag. A new url alone moves
+// no checkout that ignore_changes keeps where it is.
+func (gitRepoImpl) Follows() map[string][]string {
+	return map[string][]string{"commit": {"branch", "tag", "commit"}}
 }
 
 // Desired asks the remote for the commit of the branch or tag; a pinned commit
@@ -520,7 +529,11 @@ func cloneInto(c *resource.Ctx, s *GitRepoSpec) error {
 	if _, err := gitAs(c, s.User, "clone", "--no-checkout", s.URL, s.Path); err != nil {
 		return err
 	}
-	if err := checkOut(c, s, "origin"); err != nil {
+	err := checkOut(c, s, "origin")
+	if err == nil && s.Commit != "" {
+		err = keepPinned(c, s) // all that a new clone has came from the remote
+	}
+	if err != nil {
 		// The next plan must not adopt half a checkout.
 		return errors.Join(err, clearDir(s.Path))
 	}
@@ -557,12 +570,108 @@ func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, 
 	return updateRepo(c, s, cur, live)
 }
 
+// Preview shows nothing. It fails the plan of an update that would drop
+// commits, which updateRepo refuses too.
+func (gitRepoImpl) Preview(c *resource.Ctx, s *GitRepoSpec) (resource.Preview, error) {
+	if there, err := hasCheckout(s.Path); err != nil || !there || c.Cleared || ignored(c, "commit") {
+		return resource.Preview{}, nil // an error is of what makes way for the clone
+	}
+	err := refuseLocalCommits(c, s)
+	if cannotAsk(err, s.User) != "" {
+		err = nil // the same apply may install git or create the user
+	}
+	return resource.Preview{}, err
+}
+
+// refuseLocalCommits fails when moving the checkout to what the spec names
+// would drop commits: those of HEAD, which moves, and of the spec's branch,
+// which is reset, that nothing else holds. Local changes that are not committed
+// are for git to refuse.
+//
+// What the remote had is no local commit, also after its history was
+// rewritten. So this goes by the remote's branches as they were last fetched,
+// and comes before a fetch. A fetch since the last apply can leave the commit
+// of that without a ref. It came from the remote too, unless the config pinned
+// it by its ID: then pinnedRefs tells.
+func refuseLocalCommits(c *resource.Ctx, s *GitRepoSpec) error {
+	args := []string{"-C", s.Path, "rev-list", "--oneline", "--ignore-missing", "HEAD"}
+	if !s.pinned() {
+		args = append(args, "refs/heads/"+s.Branch)
+	}
+	// The apply also resets the spec's tag, when it has one.
+	args = append(args, "--not", "--exclude="+s.Branch, "--branches", "--exclude="+s.Tag, "--tags", "--remotes", "--glob="+pinnedRefs)
+	last, _ := c.Recorded["commit"].(string)
+	if was, ok := c.Applied.(*GitRepoSpec); ok && was.Commit == "" && gitCommitID.MatchString(last) {
+		args = append(args, last)
+	}
+	// After "--" nothing is taken for a file, such as one called HEAD.
+	out, err := gitAs(c, s.User, append(args, "--")...)
+	if err != nil || out == "" {
+		return err
+	}
+	// The checkout moves to the remote's commit, which can have them: that of
+	// the tag, or one that was pushed from elsewhere.
+	to, err := gitRepoImpl{}.Desired(c, s)
+	if err != nil {
+		return err
+	}
+	out, err = gitAs(c, s.User, append(args, to.Commit, "--")...)
+	if err != nil || out == "" {
+		return err
+	}
+	var commits []string
+	for line := range strings.Lines(out) {
+		id, subject, _ := strings.Cut(strings.TrimSpace(line), " ")
+		commits = append(commits, fmt.Sprintf("%s %q", id, c.Shown(subject)))
+	}
+	newest, _, _ := strings.Cut(commits[0], " ")
+	drop := "git fetch origin && git checkout -B " + s.Branch + " origin/" + s.Branch
+	if s.pinned() {
+		drop = "git fetch origin " + cmp.Or(s.Commit, "refs/tags/"+s.Tag) + " && git checkout --detach FETCH_HEAD"
+	}
+	return fmt.Errorf("%s has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: %s; push them, put them on another branch (git branch <name> %s), or drop them yourself (%s)",
+		s.Path, strings.Join(atMost(commits), ", "), newest, drop)
+}
+
+// pinnedRefs holds refs of tend's own, each called by the ID of its commit: those
+// that the config pinned and the remote had. No branch or tag may hold such a
+// commit, and one made in the checkout can be pinned too: only that is lost when
+// the checkout moves on.
+const pinnedRefs = "refs/tend/"
+
+// keepPinned gives the pinned commit, which the remote had, its ref in
+// pinnedRefs. That holds the commits before it too, so the refs of those go.
+func keepPinned(c *resource.Ctx, s *GitRepoSpec) error {
+	ref := pinnedRefs + s.Commit
+	if _, err := gitAs(c, s.User, "-C", s.Path, "update-ref", ref, s.Commit); err != nil {
+		return err
+	}
+	refs, err := gitAs(c, s.User, "-C", s.Path, "for-each-ref", "--format=%(refname)", "--merged="+s.Commit, pinnedRefs)
+	if err != nil {
+		return err
+	}
+	for _, old := range strings.Fields(refs) {
+		if old == ref {
+			continue
+		}
+		if _, err := gitAs(c, s.User, "-C", s.Path, "update-ref", "-d", old); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // updateRepo points origin at the URL and checks out what the spec names,
 // each where cur differs from the config: live, what is there, is something
 // else than cur only where the lifecycle ignores it.
 func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) error {
 	if err := s.refuseRootWork(c); err != nil {
 		return err
+	}
+	if !ignored(c, "commit") {
+		if err := refuseLocalCommits(c, s); err != nil {
+			return err
+		}
 	}
 	from := "origin"
 	if cur.URL != s.URL {
@@ -608,7 +717,8 @@ func checkOut(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	return git("checkout", "-B", s.Branch, remote)
 }
 
-// fetchCommit makes sure that the checkout's repository has the pinned commit.
+// fetchCommit makes sure that the checkout's repository has the pinned commit,
+// and notes in pinnedRefs one that the remote had.
 // Asked for by its ID, a server gives also one that no branch or tag holds, but
 // not every server does that: then everything its branches and tags hold is
 // fetched.
@@ -623,8 +733,15 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 		}
 		return err == nil, err
 	}
-	if ok, err := has(); err != nil || ok {
+	if ok, err := has(); err != nil {
 		return err
+	} else if ok {
+		// It can be one that was made here, unless a branch of the remote has it.
+		local, err := gitAs(c, s.User, "-C", s.Path, "rev-list", "--max-count=1", s.Commit, "--not", "--remotes", "--")
+		if err != nil || local != "" {
+			return err
+		}
+		return keepPinned(c, s)
 	}
 	_, byID := gitAs(c, s.User, "-C", s.Path, "fetch", from, s.Commit)
 	if resource.Interrupted(byID) {
@@ -637,13 +754,21 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	}
 	ok, err := has()
 	switch {
-	case err != nil || ok:
+	case err != nil:
+	case ok:
+		return keepPinned(c, s)
 	case byID == nil:
 		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, withoutLogin(c, s.URL, redactGitURLs))
 	default:
 		err = fmt.Errorf("commit %s is on no branch or tag of %s, and asking for it by its ID failed: %w", s.Commit, withoutLogin(c, s.URL, redactGitURLs), byID)
 	}
 	return err
+}
+
+// Deletes: the directory goes when tend made it. One that the checkout was
+// cloned into stays, empty.
+func (gitRepoImpl) Deletes(_ *resource.Ctx, _ *GitRepoSpec, d gitRepoData) (bool, error) {
+	return !d.InDir, nil
 }
 
 func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, d gitRepoData) error {
@@ -675,7 +800,7 @@ func removeRepo(c *resource.Ctx, path string, d placed) error {
 // GitBareRepoSpec is an empty bare repository that people push to.
 type GitBareRepoSpec struct {
 	Path          string `hcl:"path" json:"path" doc:"Absolute path of the repository, such as \"/srv/git/app.git\". Its parent directory must exist."`
-	User          string `hcl:"user,optional" json:"user" doc:"Owns the repository and everything in it: people push to it as this user. An entry in its previous owner's primary group gets this user's; any other group, such as a shared repository's, stays. An entry this user may not read, in a directory others may write, could have been moved in to get it: it stays as it is, and the apply fails naming it. Root needs a directory that no other user can change. Default \"root\"."`
+	User          string `hcl:"user,optional" json:"user" doc:"Owns the repository and everything in it: people push to it as this user. An entry in its previous owner's primary group gets this user's; any other group, such as a shared repository's, stays. An entry this user may not read, in a directory others may write, could have been moved in to get it: it stays as it is, and the apply fails naming it. tend runs the git commands that write, and with them the repository's hooks, as the account that owns its directory: let nobody else write its hooks or its config. Root needs a directory that no other user can change. Default \"root\"."`
 	DefaultBranch string `hcl:"default_branch,optional" json:"default_branch" doc:"The branch HEAD names: the one a clone checks out. Default \"main\"."`
 }
 
@@ -748,6 +873,9 @@ var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, placed](
 	true, gitBareRepoImpl{})
 
 func (gitBareRepoImpl) Systems() []string { return linuxAndMacOS }
+
+// DeleteUnused: as a directory.
+func (gitBareRepoImpl) DeleteUnused() {}
 
 func (gitBareRepoImpl) ID(s *GitBareRepoSpec) string { return s.Path }
 

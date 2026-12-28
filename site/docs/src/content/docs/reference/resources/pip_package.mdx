@@ -14,7 +14,7 @@ A Python package installed in a virtual environment, from the index or from a lo
 
 A change in `triggered_by` reinstalls it: list the `python_venv` there, so a rebuilt environment gets it again. When the environment's pip is a `pip_package` too, those that run it list it in `depends_on`.
 
-Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other `pip_package` resources run.
+Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other `pip_package` resources run. A package kept so stays also when a later apply removes what needed it: uninstall it by hand, or remove both in one apply.
 
 Works on Linux and macOS.
 

@@ -235,6 +235,18 @@ func (n pathNames) mark(set map[string]bool, path string) {
 	}
 }
 
+// without is c in which nothing manages paths.
+func (n pathNames) without(c *resource.Ctx, paths []string) *resource.Ctx {
+	v := *c
+	v.Managed = maps.Clone(c.Managed)
+	for _, path := range paths {
+		for _, p := range n.of(path) {
+			delete(v.Managed, p)
+		}
+	}
+	return &v
+}
+
 func (n pathNames) add(name, real string) {
 	if _, ok := n.real[name]; !ok {
 		n.real[name] = real
@@ -365,8 +377,9 @@ func madeFilesOf(c *resource.Ctx, it *item, links *planLinks, made func(file str
 // owns rec, and would delete the file with it without asking. A setting's file
 // can have been there before. So can what is at the path by now, when a link on
 // the way was moved since rec was made, or when it is not as the last apply left
-// it: someone can have put their own file there. Nothing says which of the
-// attributes tell the two apart, so any that differs counts.
+// it: someone can have put their own file there. A resource.FileChecker tells that by
+// its files alone. For another type nothing says which of its attributes do, so any
+// that differs counts.
 func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
 	t := e.Registry[rec.Type]
 	spec, err := t.Decode(rec.Spec)
@@ -380,6 +393,10 @@ func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
 	at := t.MadeAt(rec.Data)
 	if at != "" && !slices.ContainsFunc(files, func(p string) bool { return resource.SamePath(resource.RealEntry(p), at) }) {
 		return false
+	}
+	if t.ChecksFiles() {
+		unchanged, err := t.FilesUnchanged(c, spec, rec.Observed)
+		return err == nil && unchanged
 	}
 	live, exists, err := t.Read(c, spec)
 	return err == nil && exists && len(diff(rec.Observed, live, nil)) == 0
