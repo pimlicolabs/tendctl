@@ -211,7 +211,7 @@ func TestConvergeUnitStarted(t *testing.T) {
 		onPath(t, dir)
 		args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=`+k.active+`\nType=simple\n'`+"\n")
 		c := &resource.Ctx{Context: context.Background()}
-		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change); err != nil {
+		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change, &socketStart{}); err != nil {
 			t.Fatal(err)
 		}
 		var cmds []string
@@ -368,7 +368,7 @@ esac
 			if err := os.RemoveAll(args); err != nil {
 				t.Fatal(err)
 			}
-			if err := convergeUnit(c, &s, nil); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
+			if err := convergeUnit(c, &s, nil, &socketStart{}); (err == nil) != k.apply || err != nil && err.Error() != s.Name+want {
 				t.Errorf("apply: %v", err)
 			}
 			started := slices.Contains(readLines(t, args), "start "+s.Name)

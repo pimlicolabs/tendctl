@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A systemd unit: its unit file, whether it starts at boot and whether it runs.
 
-A new unit file whose unit does not start is taken back.
+A new unit file whose unit does not start is taken back. A socket does not start while its service runs: to start, change or restart one, tend stops that service and its other sockets, also when they are not in the config, and starts them again after.
 
 Removing it stops, disables and deletes a unit with `unit_file`, and leaves one without it as it is. When `unit_file` was taken out of the config earlier and tend made the file, that unit is stopped, disabled and deleted too, unless another resource manages the file by then. The plan says what happens.
 
