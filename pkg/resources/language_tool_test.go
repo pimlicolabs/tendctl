@@ -40,8 +40,8 @@ func TestPythonMissing(t *testing.T) {
 		{"darwin", "/usr/bin/python3", "root", "/usr/bin/python3" + tools},
 		{"darwin", "python3.12", "dev", `python3.12 is not installed: install it first, with brew_package "python@3.12" in depends_on`},
 		{"darwin", "python3.12", "root", "root has no python3.12" + root + `Set user, such as user = host.user, and install python3.12 for that user first, with brew_package "python@3.12" in depends_on`},
-		// Root runs a path that the config names.
-		{"darwin", "/opt/homebrew/bin/python3.12", "root", `/opt/homebrew/bin/python3.12 is not installed: install it first, with brew_package "python@3.12" in depends_on`},
+		// Root runs none of Homebrew's, by a path either.
+		{"darwin", "/opt/homebrew/bin/python3.12", "root", "root has no /opt/homebrew/bin/python3.12" + root + `Set python = "python3", which is Apple's, or the full path of another`},
 		{"darwin", "/opt/homebrew/bin/python3.12", "dev", `/opt/homebrew/bin/python3.12 is not installed: install it first, with brew_package "python@3.12" in depends_on`},
 		{"darwin", "/usr/local/bin/python3.12", "root", "/usr/local/bin/python3.12" + other},
 		{"darwin", "/opt/homebrew/bin/python3", "dev", "/opt/homebrew/bin/python3" + other},

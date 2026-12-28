@@ -47,7 +47,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `venv`
 
-Absolute path of the virtual environment, such as `python_venv.app.path`. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory.
+Absolute path of the virtual environment, such as `python_venv.app.path`. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory. When root owns the environment, let only root change anything in it: tend runs its Python as root.
 
 </Attribute>
 

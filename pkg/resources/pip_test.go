@@ -844,17 +844,23 @@ func TestPipPackageWhenPythonMoved(t *testing.T) {
 	}
 }
 
-// TestPipPackageNeedsPip: a package pip installs needs the pip_package of its
-// venv's pip, which so comes first and is removed last; one uv installs, and
-// pip itself, need none.
-func TestPipPackageNeedsPip(t *testing.T) {
-	got := PipPackage.Needs(&PipPackageSpec{Venv: "/v", Name: "six", Installer: "pip"})
-	if len(got) != 1 || got[0].Type != PipPackage.Name || got[0].ID != PipPackage.ID(&PipPackageSpec{Venv: "/v", Name: "pip"}) || got[0].What != "the pip it runs" {
-		t.Fatalf("needs %+v", got)
-	}
-	for _, s := range []PipPackageSpec{{Venv: "/v", Name: "six", Installer: "uv"}, {Venv: "/v", Name: "pip", Installer: "pip"}} {
-		if got := PipPackage.Needs(&s); got != nil {
-			t.Fatalf("%+v needs %+v", s, got)
+// TestPipPackageNeeds: a package needs the python_venv of its environment, which
+// can rebuild it, and one that pip installs the pip_package of its venv's pip too,
+// which so come first and are removed last.
+func TestPipPackageNeeds(t *testing.T) {
+	const venv = "/opt/app/venv"
+	env := resource.Need{Type: PythonVenv.Name, ID: PythonVenv.ID(&PythonVenvSpec{Path: venv}), What: "the environment it is in"}
+	pip := resource.Need{Type: PipPackage.Name, ID: PipPackage.ID(&PipPackageSpec{Venv: venv, Name: "pip"}), What: "the pip it runs"}
+	for _, tc := range []struct {
+		name, installer string
+		want            []resource.Need
+	}{
+		{"six", "pip", []resource.Need{env, pip}},
+		{"pip", "pip", []resource.Need{env}},
+		{"six", "uv", []resource.Need{env}},
+	} {
+		if got := PipPackage.Needs(&PipPackageSpec{Venv: venv, Name: tc.name, Installer: tc.installer}); !slices.Equal(got, tc.want) {
+			t.Errorf("%s with %s needs %+v, want %+v", tc.name, tc.installer, got, tc.want)
 		}
 	}
 }

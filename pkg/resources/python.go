@@ -280,9 +280,9 @@ var pythonFormula = regexp.MustCompile(`^python(3\.[0-9]+)$`)
 // an absolute path, that user, who would run it, does not have.
 func pythonMissing(python, user string) error { return pythonMissingOn(runtime.GOOS, python, user) }
 
-// pythonMissingOn is pythonMissing on the system goos. On a Mac, root runs a
-// path that the config names, also one of Homebrew's. Homebrew has a formula for
-// each version, and none for "python", an alias that brew_package refuses.
+// pythonMissingOn is pythonMissing on the system goos. Homebrew has a formula for
+// each version, and none for "python", an alias that brew_package refuses. Root
+// runs none of Homebrew's, by a path either (refusePython).
 func pythonMissingOn(goos, python, user string) error {
 	tool := languageTool{Name: python, Linux: anyLinuxPackage}
 	if goos != "darwin" {
@@ -294,6 +294,8 @@ func pythonMissingOn(goos, python, user string) error {
 	switch {
 	case python == "python3" || python == applePython:
 		return fmt.Errorf("%s is not installed: install Apple's Command Line Tools first, which have it, with xcode-select --install", python)
+	case strings.HasPrefix(python, "/opt/homebrew/") && user == "root":
+		return tool.notForRoot(`Set python = "python3", which is Apple's, or the full path of another`)
 	case strings.HasPrefix(python, "/opt/homebrew/") && tool.Formula != "":
 		return fmt.Errorf("%s is not installed: install it first, with brew_package %q in depends_on", python, tool.Formula)
 	case strings.Contains(python, "/"):
@@ -325,8 +327,12 @@ func probePython(c *resource.Ctx, python, user string) (version string, err erro
 
 // probeInterpreter is probePython that also returns what a venv built on
 // the interpreter records of it: its home, with its symlinks resolved (as
-// written when that fails), and the real path of its file.
+// written when that fails), and the real path of its file. It takes one that the
+// config names, and refusePython's error is one of its own.
 func probeInterpreter(c *resource.Ctx, python, user string) (version, home, executable string, err error) {
+	if err := refusePython(python, user); err != nil {
+		return "", "", "", err
+	}
 	if err := checkApplePython(c, runtime.GOOS, python, user); err != nil {
 		return "", "", "", err
 	}
@@ -342,7 +348,8 @@ func probeInterpreter(c *resource.Ctx, python, user string) (version, home, exec
 	if real, err := filepath.EvalSymlinks(home); err == nil {
 		home = real
 	}
-	return version, home, executable, nil
+	// A script of root's can start another: an environment is built on that one.
+	return version, home, executable, refusePython(python, user, home, executable)
 }
 
 // parseProbe reads probeScript's output: an X.Y line and an absolute

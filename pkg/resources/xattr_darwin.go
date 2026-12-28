@@ -164,9 +164,30 @@ const refusedACL = "an ACL that gives other users access to it, or to what root 
 // f or what is in it, which its mode does not show.
 func aclLetsChange(f *os.File) (bool, error) {
 	a, err := aclOf(f)
+	return a.letsChange(), err
+}
+
+func (a acl) letsChange() bool {
 	return a.has(func(kind, flags, rights uint32) bool {
 		return kind == aclPermit && flags&aclOnly == 0 && rights&^aclLooks != 0
-	}), err
+	})
+}
+
+// aclLetsChangeAt is aclLetsChange for what is at path, also a file, not following
+// a link there.
+func aclLetsChangeAt(path string, _ *unix.Stat_t) (bool, error) {
+	p, err := unix.BytePtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	a, err := readACL(path, func(list, buf unsafe.Pointer, size uintptr) unix.Errno {
+		_, _, errno := unix.Syscall6(unix.SYS_GETATTRLIST, uintptr(unsafe.Pointer(p)), uintptr(list), uintptr(buf), size, unix.FSOPT_NOFOLLOW, 0)
+		return errno
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return a.letsChange(), err
 }
 
 // aclDeniesRead reports whether an ACL keeps somebody from reading what is open
