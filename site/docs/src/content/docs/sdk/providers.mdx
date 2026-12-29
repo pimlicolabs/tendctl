@@ -49,7 +49,7 @@ go get "github.com/pimlicolabs/tendctl@$version"
 go mod tidy
 
 mkdir dist
-go run . schema > dist/schema.json
+go run . schema > dist/tend-redis-schema.json
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/tend-redis-linux-amd64 .
 ```
 
@@ -118,7 +118,7 @@ Plan: 1 to update.
 
 `main` names the provider and its types.
 [`provider.Main`](/docs/reference/go/provider/#main) does the rest: it prints
-`schema.json`, and answers tend on the host.
+the schema, and answers tend on the host.
 
 ```go title="examples/sdk/provider-redis/main.go" wrap
 func main() { provider.Main("redis", User, Library) }
@@ -177,7 +177,7 @@ type userSpec struct {
 | --- | --- |
 | `hcl` | the attribute's name in a config. Without `,optional` it is required |
 | `json` | the same name. An optional one takes `omitempty` |
-| `doc` | what it is, for people. It is in `schema.json` |
+| `doc` | what it is, for people. It is in the schema |
 
 An attribute is a string, a bool, a number, a list or a map of these, a
 [secret](#secrets) or a [host file](#files-on-the-host). There are no nested blocks or
@@ -195,7 +195,7 @@ if s.Enabled == nil {
 ```
 
 `Normalize` runs on the host. So `tend validate` finds an unknown or missing attribute
-and a wrong type, which it knows from `schema.json`, and a plan finds the rest:
+and a wrong type, which it knows from the schema, and a plan finds the rest:
 
 ```text wrap
 Error: redis_user.app: commands "@read": use the name of a command, in lower case, such as "get"
@@ -532,7 +532,7 @@ To leave app on the host instead, set
 
 The interfaces that [`Type.CoreOnly`](/docs/reference/go/resource/#typecoreonly) lists,
 such as `FileOwner`, are for tend's own types. A provider with one of them does not start,
-and prints no `schema.json`.
+and prints no schema.
 
 ## What a build has
 
@@ -541,12 +541,12 @@ provider:
 
 ```text
 dist/
-├── schema.json               # what "go run . schema" prints
+├── tend-redis-schema.json    # what "go run . schema" prints
 ├── tend-redis-linux-amd64    # tend-<provider>-linux-<architecture>
 └── tend-redis-linux-arm64
 ```
 
-`schema.json` is for the machine that you start tend on, which checks a config with it.
+The schema is for the machine that you start tend on, which checks a config with it.
 The programs are for the hosts, one for each architecture that you have. tend copies the
 right one to the host and runs it there. Build all of them from the same code, with
 `CGO_ENABLED=0`, so that they need no libraries of the host.
@@ -558,7 +558,7 @@ makes this directory.
 ## Which tend it works with
 
 tend and a provider talk in a protocol with a number, `provider.Protocol`, which is in
-`schema.json`. A tend works with the providers of its own protocol and of some older ones,
+the schema. A tend works with the providers of its own protocol and of some older ones,
 down to `provider.OldestProtocol`. So a provider goes on working when people upgrade tend,
 until a release of tend raises the oldest protocol, which its notes say:
 
@@ -585,15 +585,17 @@ Release the files of the directory on GitHub, together with a `SHA256SUMS`, and 
 name your repository as the source:
 
 ```sh
-(cd dist && sha256sum schema.json tend-redis-* > SHA256SUMS)
+(cd dist && sha256sum tend-* > SHA256SUMS)
 gh release create v0.1.0 dist/*
 ```
 
 Their configs then have `source = "github.com/acme/tend-redis"`, the `version` and the
 `sha256` of the release, which is that of `SHA256SUMS`. Put it in the release's notes. Never
-change the files of a release after that: tend refuses
-them then. A repository with several providers tags a release `redis/v0.1.0`, and its source
-is `github.com/acme/tools/redis`. [Other servers](/docs/guides/providers/#where-providers-come-from)
+change the files of a release after that: tend refuses them then.
+
+A release can hold several providers. Put the files of all of them in the directory, with
+one `SHA256SUMS`. The source then ends with the name of one, such as
+`github.com/acme/tools/redis`. [Other servers](/docs/guides/providers/#where-providers-come-from)
 work too.
 
 ## Test it
@@ -618,7 +620,7 @@ func TestChanges(t *testing.T) {
 }
 ```
 
-**`tend validate`** checks a config with your `schema.json`.
+**`tend validate`** checks a config with your schema.
 
 **[`tend test`](/docs/guides/ci/#check-every-change)** applies a config in a container, and fails when a
 second plan is not empty. That finds a `Read` and a `Desired` that differ. The

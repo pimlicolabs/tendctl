@@ -17,7 +17,7 @@ import (
 func TestBinaries(t *testing.T) {
 	dir := t.TempDir()
 	for name, text := range map[string]string{
-		"schema.json":           fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "attributes": []}]}`, provider.Protocol),
+		"tend-acme-schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "attributes": []}]}`, provider.Protocol),
 		"tend-acme-linux-amd64": "binary",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {

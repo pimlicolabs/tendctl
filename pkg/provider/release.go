@@ -14,16 +14,17 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-// The files of a release, next to a binary tend-<name>-<os>-<arch> for each
-// platform.
-const (
-	schemaFile = "schema.json"
-	// sumsFile has the SHA-256 of every other file, as sha256sum prints them. A
-	// config names the hash of this file, which so covers them all.
-	sumsFile = "SHA256SUMS"
-)
+// sumsFile has the SHA-256 of every other file of a release, as sha256sum prints
+// them. A config names the hash of this file, which so covers them all.
+const sumsFile = "SHA256SUMS"
 
-// Release is a provider's release: a directory with its files.
+// schemaFile is the file of a release with what the provider called name prints
+// for "schema".
+func schemaFile(name string) string { return "tend-" + name + "-schema.json" }
+
+// Release is a provider in a release: a directory with tend-<name>-schema.json and
+// a binary tend-<name>-<os>-<arch> for each platform. Other providers can be in the
+// same directory.
 type Release struct {
 	Dir    string
 	Schema Schema
@@ -44,9 +45,9 @@ func OpenRelease(name, dir string) (*Release, error) {
 
 // open reads the schema.
 func (r *Release) open(ctx context.Context, name string) error {
-	path, err := r.file(ctx, schemaFile)
+	path, err := r.file(ctx, schemaFile(name))
 	if r.fetch != nil && errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("this is no release of a provider: its %s does not list %s", sumsFile, schemaFile)
+		return fmt.Errorf("the release has no provider %s: %w", name, err)
 	}
 	if err != nil {
 		return err
@@ -62,7 +63,7 @@ func (r *Release) open(ctx context.Context, name string) error {
 		return err
 	}
 	if r.Schema.Name != name {
-		return fmt.Errorf("it is the provider %s: declare it with that name", r.Schema.Name)
+		return fmt.Errorf("%s is of the provider %s", path, r.Schema.Name)
 	}
 	return nil
 }

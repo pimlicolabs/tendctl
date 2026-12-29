@@ -106,8 +106,8 @@ directory "data" {
   settings, the firewall and SELinux.
 - A `provider` block adds the types of a provider, a separate program that tend
   downloads from the `source` in the block: a GitHub repository, any other server, or
-  a directory. tend has two of its own, for Docker and PostgreSQL, with releases of
-  their own in this repository. `scripts/build-provider docker ./tend-docker` builds
+  a directory. tend has two of its own, for Docker and PostgreSQL, released together
+  in `pimlicolabs/tend-providers` and built from this repository. `scripts/build-provider docker ./tend-docker` builds
   one, and `--provider docker=./tend-docker` tries it in place of the release.
 
 The [documentation](site/docs/src/content/docs), served at `/docs/` on the

@@ -19,7 +19,7 @@ func TestConfigs(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "schema.json"), schema, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tend-redis-schema.json"), schema, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	release, err := provider.OpenRelease("redis", dir)

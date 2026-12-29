@@ -322,7 +322,7 @@ func TestFacts(t *testing.T) {
 func TestHostsShareNothing(t *testing.T) {
 	const n = 8
 	write(t, map[string]string{
-		"schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "doc": "", "attributes": [{"name": "name", "type": "string", "required": true, "doc": ""}]}]}`, provider.Protocol),
+		"tend-acme-schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "doc": "", "attributes": [{"name": "name", "type": "string", "required": true, "doc": ""}]}]}`, provider.Protocol),
 		"base/main.hcl": `provider "acme" { source = "github.com/acme/tend-acme" }
 variable "names" { type = list(string) }
 module "m" {

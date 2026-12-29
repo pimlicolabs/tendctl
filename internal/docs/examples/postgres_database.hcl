@@ -1,5 +1,5 @@
 provider "postgres" {
-  source  = "github.com/pimlicolabs/tendctl/postgres"
+  source  = "github.com/pimlicolabs/tend-providers/postgres"
   version = "0.1.0"
 }
 

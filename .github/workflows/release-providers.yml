@@ -1,0 +1,61 @@
+name: release-providers
+
+# Releases every provider in providers/ as one release of the repository
+# pimlicolabs/tend-providers, with the tag v<version>. A config names one of them
+# with the source github.com/pimlicolabs/tend-providers/<name>.
+#
+# Start it by hand: gh workflow run release-providers.yml -f version=0.1.0
+#
+# The providers speak the protocol of the commit they are built from. When that is
+# newer than the one of the last release of tend, release tend first.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version, such as 0.1.0"
+        required: true
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: |
+          for dir in providers/*/; do
+            scripts/build-provider "$(basename "$dir")" dist
+          done
+          (cd dist && sha256sum tend-* > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Publish
+        env:
+          # The workflow's own token reaches only this repository.
+          GH_TOKEN: ${{ secrets.TEND_PROVIDERS_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          {
+            echo "Built from $GITHUB_REPOSITORY@$GITHUB_SHA."
+            for dir in providers/*/; do
+              name=$(basename "$dir")
+              cat <<EOF
+
+          \`\`\`hcl
+          provider "$name" {
+            source  = "github.com/pimlicolabs/tend-providers/$name"
+            version = "$VERSION"
+            sha256  = "$(sha256sum dist/SHA256SUMS | cut -d ' ' -f 1)"
+          }
+          \`\`\`
+          EOF
+            done
+          } > notes.md
+          gh release create "v$VERSION" dist/* --repo pimlicolabs/tend-providers --title "v$VERSION" --notes-file notes.md

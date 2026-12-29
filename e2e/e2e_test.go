@@ -46,7 +46,7 @@ var providers = &provider.Releases{Overrides: map[string]*provider.Release{}}
 
 // provided declares one of them.
 func provided(name string) string {
-	return fmt.Sprintf("provider %q {\n  source = \"github.com/pimlicolabs/tendctl/%s\"\n}\n", name, name)
+	return fmt.Sprintf("provider %q {\n  source = \"github.com/pimlicolabs/tend-providers/%s\"\n}\n", name, name)
 }
 
 func TestMain(m *testing.M) {

@@ -435,7 +435,7 @@ func TestOpenRelease(t *testing.T) {
 	write := func(s Schema) string {
 		dir := t.TempDir()
 		raw, _ := json.Marshal(s)
-		if err := os.WriteFile(filepath.Join(dir, "schema.json"), raw, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "tend-fake-schema.json"), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return dir

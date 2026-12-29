@@ -21,7 +21,7 @@ Declare the provider, then use its types like any other:
 
 ```hcl
 provider "postgres" {
-  source  = "github.com/pimlicolabs/tendctl/postgres"
+  source  = "github.com/pimlicolabs/tend-providers/postgres"
   version = "0.1.0"
 }
 
@@ -55,7 +55,9 @@ Error: provider postgres: it has no sha256, which makes sure that tend always ge
 ```
 
 One hash is enough for every platform. The page of each
-[release](https://github.com/pimlicolabs/tendctl/releases) has the whole block to copy.
+[release](https://github.com/pimlicolabs/tend-providers/releases) has the whole blocks to
+copy. All of tend's own providers are in each of its releases, so those of one version
+have the same hash.
 To upgrade a provider, change `version` and `sha256` together. Upgrading tend leaves your
 providers as they are.
 
@@ -76,7 +78,7 @@ The `source` of a provider is one of these:
 | Source | Is |
 | --- | --- |
 | `github.com/acme/tend-redis` | A release of a repository on GitHub, with the tag `v<version>` |
-| `github.com/acme/tools/redis` | The same for a repository with several providers. The tag is `redis/v<version>` |
+| `github.com/acme/tools/redis` | The provider `redis` in a release that holds several. The tag is `v<version>` too |
 | `https://example.com/redis/{version}` | A directory on any other server. `{version}` stands for the version |
 | `./redis` | A directory next to the config, from the file that names it. It takes no `version` and no `sha256` |
 
@@ -111,7 +113,7 @@ the config that calls it says which release that is:
 
 ```hcl title="modules/database/main.hcl"
 provider "postgres" {
-  source = "github.com/pimlicolabs/tendctl/postgres"
+  source = "github.com/pimlicolabs/tend-providers/postgres"
 }
 ```
 

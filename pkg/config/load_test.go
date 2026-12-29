@@ -930,7 +930,7 @@ file "x" {
 
 // testProviders has a provider "acme" with one type, acme_thing.
 func testProviders(t *testing.T) func(graph.Provider) (resource.Registry, error) {
-	dir := write(t, map[string]string{"schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{
+	dir := write(t, map[string]string{"tend-acme-schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{
   "name": "acme_thing", "doc": "A thing.", "observed": ["size"], "attributes": [
     {"name": "name", "type": "string", "required": true, "doc": ""},
     {"name": "size", "type": "number", "required": false, "doc": ""},
@@ -993,7 +993,7 @@ removed {
 
 	for config, want := range map[string]string{
 		`acme_thing "x" { name = "x" }`:                                                                  `Blocks of type "acme_thing" are not expected here`,
-		`provider "other" { source = "./x" }`:                                                            "it is the provider acme",
+		`provider "other" { source = "./x" }`:                                                            "tend-other-schema.json: no such file or directory",
 		"provider \"acme\" {\n  url = \"x\"\n}":                                                          `An argument named "url" is not expected here`,
 		"provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nacme_thing \"x\" {}":              `The argument "name" is required`,
 		"provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nacme_thing \"x\" {\n  nam = 1\n}": `An argument named "nam" is not expected here`,

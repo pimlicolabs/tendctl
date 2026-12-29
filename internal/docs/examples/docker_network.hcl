@@ -1,5 +1,5 @@
 provider "docker" {
-  source  = "github.com/pimlicolabs/tendctl/docker"
+  source  = "github.com/pimlicolabs/tend-providers/docker"
   version = "0.1.0"
 }
 

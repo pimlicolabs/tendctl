@@ -16,7 +16,7 @@ import "github.com/pimlicolabs/tendctl/pkg/provider"
 
 Package provider adds resource types to tend from programs of their own.
 
-A provider is a binary that calls Main with types made by [`resource.Define`](/docs/reference/go/resource/#define). tend copies it to the host, where the agent starts it and calls its types through JSON lines on its standard input and output. Only the agent runs providers: the controller reads their types from `schema.json`.
+A provider is a binary that calls Main with types made by [`resource.Define`](/docs/reference/go/resource/#define). tend copies it to the host, where the agent starts it and calls its types through JSON lines on its standard input and output. Only the agent runs providers: the controller reads their types from a file, their schema.
 
 A provider is for software with an API or server of its own. Its types find what they manage by a stable ID, and know of the host's files only what a [`HostFile`](/docs/reference/go/provider/#hostfile) attribute names: of [`resource.Ctx`](/docs/reference/go/resource/#ctx) they have `DataDir`, Ignored, Logf, Once, Keep, RunValue, the commands, what tells tend how a Read, a Create or an Update went (Unseen, Unmet, Started), and what keeps the output of programs out of messages (HidesOutput, Shown, Misread, Conceal). They have no interface that [`resource.Type.CoreOnly`](/docs/reference/go/resource/#typecoreonly) names.
 
@@ -71,7 +71,7 @@ func IsDir(source string) bool
 func Main(name string, types ...*resource.Type)
 ```
 
-Main is the main function of a provider: `schema` prints its `schema.json`, and `serve` is how the agent starts it. The name of each type starts with the provider's name and `"_"`.
+Main is the main function of a provider: `schema` prints its schema, and `serve` is how the agent starts it. The name of each type starts with the provider's name and `"_"`.
 
 ### `OpenRelease`
 
@@ -246,7 +246,7 @@ type Release struct {
 }
 ```
 
-Release is a provider's release: a directory with its files.
+Release is a provider in a release: a directory with tend-&lt;name>`-schema.json` and a binary tend-&lt;name>-&lt;os>-&lt;arch> for each platform. Other providers can be in the same directory.
 
 #### `Release.Binary`
 
@@ -278,7 +278,7 @@ type Releases struct {
 
 Releases finds the releases of the providers that configs declare, and downloads what it does not have. The source of a provider is one of
 
-- `github.com`/&lt;owner>/&lt;repo>: the release of that repository with the tag v&lt;version>. With a name behind it, `github.com`/&lt;owner>/&lt;repo>/&lt;name>, for a repository with several providers, it is the tag &lt;name>/v&lt;version>.
+- `github.com`/&lt;owner>/&lt;repo>: the release of that repository with the tag v&lt;version>. A release can hold several providers. `github.com`/&lt;owner>/&lt;repo>/&lt;name> says which one is meant, and has to agree with the provider's name.
 - `https://<host>/<path>`: the directory at that URL with the files of the release, where &#123;version&#125; stands for the version.
 - ./&lt;path> or ../&lt;path>: a directory on this machine, [`graph.Provider.Dir`](/docs/reference/go/graph/#providerdir).
 
@@ -344,7 +344,7 @@ type Schema struct {
 }
 ```
 
-Schema describes a provider: what `schema.json` holds.
+Schema describes a provider: what its program prints for `"schema"`.
 
 ### `Secret`
 

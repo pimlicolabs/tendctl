@@ -196,7 +196,7 @@ func TestValidateProviders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("acme/schema.json", fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "attributes": [{"name": "name", "type": "string", "required": true}]}]}`, provider.Protocol))
+	write("acme/tend-acme-schema.json", fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "attributes": [{"name": "name", "type": "string", "required": true}]}]}`, provider.Protocol))
 	const thing = "acme_thing \"x\" { name = \"x\" }\n"
 	write("local/main.hcl", "provider \"acme\" { source = \"../acme\" }\n"+thing)
 	write("remote/main.hcl", "provider \"acme\" { source = \"github.com/acme/tend-acme\" }\n"+thing)

@@ -3,7 +3,7 @@
 // A provider is a binary that calls Main with types made by resource.Define.
 // tend copies it to the host, where the agent starts it and calls its types
 // through JSON lines on its standard input and output. Only the agent runs
-// providers: the controller reads their types from schema.json.
+// providers: the controller reads their types from a file, their schema.
 //
 // A provider is for software with an API or server of its own. Its types find
 // what they manage by a stable ID, and know of the host's files only what a
@@ -45,7 +45,7 @@ const (
 	OldestProtocol = 6
 )
 
-// Schema describes a provider: what schema.json holds.
+// Schema describes a provider: what its program prints for "schema".
 type Schema struct {
 	Protocol int    `json:"protocol"`
 	Name     string `json:"name"`

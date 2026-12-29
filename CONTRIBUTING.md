@@ -29,8 +29,9 @@ its contract. The rules of this file hold for its types too, with these differen
 - A change to the messages or the schema raises `provider.Protocol`. tend works with
   older providers down to `provider.OldestProtocol`, whose comment says when to raise that
   too. This is the one place where tend stays compatible with what is older than itself.
-- The tag `<name>/v<version>` releases a provider (`release-provider.yml`). When its
-  protocol is newer than that of tend's last release, release tend first.
+- `release-providers.yml` releases all of tend's own providers together, in the repository
+  `pimlicolabs/tend-providers`. When their protocol is newer than that of tend's last
+  release, release tend first.
 
 ## Systems
 

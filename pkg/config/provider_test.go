@@ -67,9 +67,9 @@ func TestProviderRelease(t *testing.T) {
 // it, and two that lead to the same one agree.
 func TestProviderDirectory(t *testing.T) {
 	dir := write(t, map[string]string{
-		"config/main.hcl":   "provider \"acme\" { source = \"../dist\" }\nmodule \"m\" { source = \"./m\" }\n",
-		"config/m/main.hcl": "provider \"acme\" { source = \"../../dist\" }\n",
-		"dist/schema.json":  "",
+		"config/main.hcl":            "provider \"acme\" { source = \"../dist\" }\nmodule \"m\" { source = \"./m\" }\n",
+		"config/m/main.hcl":          "provider \"acme\" { source = \"../../dist\" }\n",
+		"dist/tend-acme-schema.json": "",
 	})
 	g, errs := load(t, Options{Dirs: []string{filepath.Join(dir, "config")}, Facts: testFacts, Providers: testProviders(t)})
 	if errs != "" {

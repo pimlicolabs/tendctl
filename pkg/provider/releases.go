@@ -25,8 +25,8 @@ import (
 // downloads what it does not have. The source of a provider is one of
 //
 //   - github.com/<owner>/<repo>: the release of that repository with the tag
-//     v<version>. With a name behind it, github.com/<owner>/<repo>/<name>, for a
-//     repository with several providers, it is the tag <name>/v<version>.
+//     v<version>. A release can hold several providers. github.com/<owner>/<repo>/<name>
+//     says which one is meant, and has to agree with the provider's name.
 //   - https://<host>/<path>: the directory at that URL with the files of the
 //     release, where {version} stands for the version.
 //   - ./<path> or ../<path>: a directory on this machine, graph.Provider.Dir.
@@ -134,9 +134,15 @@ func check(p graph.Provider) error {
 		case !strings.Contains(p.Source, versionMark):
 			return fmt.Errorf("the source must have %s where the version is in the URL", versionMark)
 		}
-	case !gitHub.MatchString(p.Source):
-		return fmt.Errorf(`the source %q is none that tend knows: use "github.com/<owner>/<repo>", or "github.com/<owner>/<repo>/<name>" for one of several providers in a repository, `+
-			`"https://<host>/<path with %s>" for the files of a release elsewhere, or "./<path>" for a directory`, p.Source, versionMark)
+	default:
+		in := gitHub.FindStringSubmatch(p.Source)
+		if in == nil {
+			return fmt.Errorf(`the source %q is none that tend knows: use "github.com/<owner>/<repo>", or "github.com/<owner>/<repo>/<name>" for one of several providers in a release, `+
+				`"https://<host>/<path with %s>" for the files of a release elsewhere, or "./<path>" for a directory`, p.Source, versionMark)
+		}
+		if in[2] != "" && in[2] != p.Name {
+			return fmt.Errorf("the source is that of the provider %s: declare it as provider %q", in[2], in[2])
+		}
 	}
 	if p.Version != "" && (strings.HasPrefix(p.Version, "v") || !semver.IsValid("v"+p.Version)) {
 		return fmt.Errorf(`the version %q is not one such as "0.3.0"`, p.Version)
@@ -227,9 +233,6 @@ func (r *Releases) fetch(ctx context.Context, p graph.Provider, file string) ([]
 		return r.get(ctx, dir+"/"+file, nil)
 	}
 	repo, tag := in[1], "v"+p.Version
-	if in[2] != "" {
-		tag = in[2] + "/" + tag
-	}
 	content, err := r.get(ctx, "https://github.com/"+repo+"/releases/download/"+tag+"/"+file, nil)
 	if !errors.Is(err, errNotFound) {
 		return content, err

@@ -62,7 +62,7 @@ func fakeRelease(t *testing.T) (map[string]string, string) {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(schema)
-	files := map[string]string{"schema.json": string(raw), "tend-fake-linux-amd64": "a binary"}
+	files := map[string]string{"tend-fake-schema.json": string(raw), "tend-fake-linux-amd64": "a binary"}
 	var sums strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		fmt.Fprintf(&sums, "%s  %s\n", Sum([]byte(files[name])), name)
@@ -84,7 +84,7 @@ func TestDownload(t *testing.T) {
 	files, sum := fakeRelease(t)
 	for source, dir := range map[string]string{
 		"github.com/acme/tend-fake":                                 "https://github.com/acme/tend-fake/releases/download/v0.3.0",
-		"github.com/acme/tools/fake":                                "https://github.com/acme/tools/releases/download/fake/v0.3.0",
+		"github.com/acme/tools/fake":                                "https://github.com/acme/tools/releases/download/v0.3.0",
 		"https://codeberg.org/acme/x/releases/download/v{version}":  "https://codeberg.org/acme/x/releases/download/v0.3.0",
 		"https://gitlab.com/acme/x/-/releases/{version}/downloads/": "https://gitlab.com/acme/x/-/releases/0.3.0/downloads",
 	} {
@@ -97,7 +97,7 @@ func TestDownload(t *testing.T) {
 		if err != nil || types["fake_thing"] == nil {
 			t.Fatalf("%s: %v, %v", source, types, err)
 		}
-		if want := []string{dir + "/SHA256SUMS", dir + "/schema.json"}; !slices.Equal(w.asked, want) {
+		if want := []string{dir + "/SHA256SUMS", dir + "/tend-fake-schema.json"}; !slices.Equal(w.asked, want) {
 			t.Errorf("%s: asked for %v, want %v", source, w.asked, want)
 		}
 		release, err := r.Open(t.Context(), p)
@@ -124,19 +124,47 @@ func TestDownload(t *testing.T) {
 		next := &web{files: w.files}
 		again := next.releases(t)
 		again.Cache = r.Cache
-		if err := os.WriteFile(filepath.Join(r.Cache, sum, "schema.json"), []byte("{"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(r.Cache, sum, "tend-fake-schema.json"), []byte("{"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := again.Open(t.Context(), p); err != nil || !slices.Equal(next.asked, []string{dir + "/schema.json"}) {
+		if _, err := again.Open(t.Context(), p); err != nil || !slices.Equal(next.asked, []string{dir + "/tend-fake-schema.json"}) {
 			t.Errorf("%s: with a cache: %v, asked for %v", source, err, next.asked)
 		}
+	}
+}
+
+// TestDownloadSeveral: a release can hold several providers, and only the files of
+// those that a config declares are downloaded.
+func TestDownloadSeveral(t *testing.T) {
+	files, _ := fakeRelease(t)
+	for name, text := range files {
+		files[strings.Replace(name, "fake", "other", 1)] = strings.ReplaceAll(text, "fake", "other")
+	}
+	delete(files, sumsFile)
+	var sums strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		fmt.Fprintf(&sums, "%s  %s\n", Sum([]byte(files[name])), name)
+	}
+	files[sumsFile] = sums.String()
+	const dir = "https://github.com/acme/tools/releases/download/v0.3.0/"
+	w := &web{files: at(strings.TrimSuffix(dir, "/"), files)}
+	r := w.releases(t)
+	for _, name := range []string{"fake", "other"} {
+		p := graph.Provider{Name: name, Source: "github.com/acme/tools/" + name, Version: "0.3.0", SHA256: Sum([]byte(files[sumsFile]))}
+		types, err := r.Types(t.Context())(p)
+		if err != nil || len(types) != 1 || types[name+"_thing"] == nil {
+			t.Errorf("%s: %v, %v", name, types, err)
+		}
+	}
+	if want := []string{dir + sumsFile, dir + "tend-fake-schema.json", dir + "tend-other-schema.json"}; !slices.Equal(w.asked, want) {
+		t.Errorf("asked for %v, want %v", w.asked, want)
 	}
 }
 
 func TestDownloadPrivate(t *testing.T) {
 	files, sum := fakeRelease(t)
 	const api = "https://api.github.com/repos/acme/tools/releases/"
-	w := &web{files: map[string]string{}, private: map[string]bool{api + "tags/fake/v0.3.0": true}}
+	w := &web{files: map[string]string{}, private: map[string]bool{api + "tags/v0.3.0": true}}
 	var assets []string
 	for name, text := range files {
 		assets = append(assets, fmt.Sprintf(`{"name": %q, "url": %q}`, name, api+"assets/"+name))
@@ -144,11 +172,11 @@ func TestDownloadPrivate(t *testing.T) {
 		w.files[api+"assets/"+name] = "-> https://storage.example/" + name
 		w.files["https://storage.example/"+name] = text
 	}
-	w.files[api+"tags/fake/v0.3.0"] = `{"assets": [` + strings.Join(assets, ",") + `]}`
+	w.files[api+"tags/v0.3.0"] = `{"assets": [` + strings.Join(assets, ",") + `]}`
 	p := graph.Provider{Name: "fake", Source: "github.com/acme/tools/fake", Version: "0.3.0", SHA256: sum}
 	for token, want := range map[string]string{
-		"":      "The release would have the tag fake/v0.3.0. If the repository is private, set GH_TOKEN",
-		"other": "The repository has no release with the tag fake/v0.3.0, or the token in GH_TOKEN or GITHUB_TOKEN cannot read it",
+		"":      "The release would have the tag v0.3.0. If the repository is private, set GH_TOKEN",
+		"other": "The repository has no release with the tag v0.3.0, or the token in GH_TOKEN or GITHUB_TOKEN cannot read it",
 	} {
 		r := w.releases(t)
 		r.GitHubToken = token
@@ -176,7 +204,7 @@ func TestDownloadRefused(t *testing.T) {
 		return p
 	}
 	changed := maps.Clone(files)
-	changed["schema.json"] += " "
+	changed["tend-fake-schema.json"] += " "
 	insecure := maps.Clone(files)
 	insecure[sumsFile] = "-> http://github.com/x"
 	for name, c := range map[string]struct {
@@ -187,10 +215,10 @@ func TestDownloadRefused(t *testing.T) {
 		"no version":        {with(func(p *graph.Provider) { p.Version = "" }), files, "it has no version"},
 		"no hash":           {with(func(p *graph.Provider) { p.SHA256 = "" }), files, "If you trust this one, add\n  sha256 = \"" + sum + "\""},
 		"another hash":      {with(func(p *graph.Provider) { p.SHA256 = strings.Repeat("0", 64) }), files, "the release 0.3.0 has the sha256 " + sum + ", not that of the config"},
-		"another file":      {good, changed, "schema.json has the SHA-256 "},
+		"another file":      {good, changed, "tend-fake-schema.json has the SHA-256 "},
 		"no release":        {good, nil, "download SHA256SUMS: " + dir + "/SHA256SUMS: 404 Not Found"},
 		"no hashes in it":   {with(func(p *graph.Provider) { p.SHA256 = Sum([]byte("<html>")) }), map[string]string{sumsFile: "<html>"}, "a line that is no hash and file name"},
-		"another provider":  {with(func(p *graph.Provider) { p.Name = "other" }), files, "it is the provider fake: declare it with that name"},
+		"another provider":  {with(func(p *graph.Provider) { p.Name = "other" }), files, "the release has no provider other: its SHA256SUMS does not list tend-other-schema.json"},
 		"without https":     {good, insecure, "it redirects to a URL without https"},
 		"version with a v":  {with(func(p *graph.Provider) { p.Version = "v0.3.0" }), files, `the version "v0.3.0" is not one such as "0.3.0"`},
 		"range":             {with(func(p *graph.Provider) { p.Version = ">= 0.3" }), files, `the version ">= 0.3" is not one`},
@@ -198,6 +226,7 @@ func TestDownloadRefused(t *testing.T) {
 		"short hash":        {with(func(p *graph.Provider) { p.SHA256 = "abc" }), files, "64 hexadecimal digits"},
 		"other host":        {with(func(p *graph.Provider) { p.Source = "gitlab.com/acme/x" }), files, `the source "gitlab.com/acme/x" is none that tend knows: use "github.com/<owner>/<repo>"`},
 		"http":              {with(func(p *graph.Provider) { p.Source = "http://x.example/{version}" }), files, "is none that tend knows"},
+		"name of another":   {with(func(p *graph.Provider) { p.Source = "github.com/acme/tools/other" }), files, `the source is that of the provider other: declare it as provider "other"`},
 		"deep":              {with(func(p *graph.Provider) { p.Source = "github.com/a/b/c/d" }), files, "is none that tend knows"},
 		"no place for it":   {with(func(p *graph.Provider) { p.Source = "https://x.example/fake" }), files, "must have {version} where the version is"},
 		"query":             {with(func(p *graph.Provider) { p.Source = "https://x.example/{version}?a=b" }), files, "with nothing behind the path"},
@@ -243,7 +272,7 @@ func TestDownloadOnce(t *testing.T) {
 func TestSourceOnThisMachine(t *testing.T) {
 	files, _ := fakeRelease(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "schema.json"), []byte(files["schema.json"]), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tend-fake-schema.json"), []byte(files["tend-fake-schema.json"]), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	local, err := (&Releases{}).Open(t.Context(), graph.Provider{Name: "fake", Source: "./dist", Dir: dir})

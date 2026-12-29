@@ -65,14 +65,14 @@ Adds the resource types of a [provider](/docs/guides/providers/).
 
 ```hcl
 provider "docker" {
-  source  = "github.com/pimlicolabs/tendctl/docker"
+  source  = "github.com/pimlicolabs/tend-providers/docker"
   version = "0.1.0"
 }
 ```
 
 | Argument | |
 | --- | --- |
-| `source` | [Where the provider's releases are](/docs/guides/providers/#where-providers-come-from): `github.com/<owner>/<repo>`, with `/<name>` behind it for one of several providers, a URL with `{version}` in it, or a directory that starts with `./` or `../`. Required. |
+| `source` | [Where the provider's releases are](/docs/guides/providers/#where-providers-come-from): `github.com/<owner>/<repo>`, with `/<name>` behind it for one of several providers in a release, a URL with `{version}` in it, or a directory that starts with `./` or `../`. Required. |
 | `version` | The version of the release, such as `"0.1.0"`: one exact version, without a `v`. Not for a directory. |
 | `sha256` | The SHA-256 of the release's `SHA256SUMS`. Without it, tend stops and says what it is. Not for a directory. |
 
