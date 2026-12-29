@@ -1,0 +1,294 @@
+---
+title: Graphs
+description: Describe what a host is to have, in Go or in HCL files that a program loads.
+---
+
+A [`graph.Graph`](/docs/reference/go/graph/) is the desired state of one host: a list of
+resources, and what to do about some that are there already or have left. A program builds
+one in Go, or loads it from the HCL that the CLI takes. From there on both are the same.
+
+A graph is everything that tend manages on the host. A resource that an earlier apply made
+and that is not in the graph is deleted.
+
+## Build one in Go
+
+A resource has a type, a name and a spec, the attributes of its type:
+
+```go title="examples/sdk/graph/main.go"
+config, err := graph.New("file", "config", resources.FileSpec{
+	Path:    "/srv/app/config.json",
+	Content: string(settings),
+	Mode:    "0600",
+})
+if err != nil {
+	return nil, err
+}
+config.DependsOn = []string{dir.Address()}
+config.Sensitive = []string{"content"}
+config.Lifecycle.PreventDestroy = true
+
+g := &graph.Graph{Resources: []graph.Resource{dir, config}}
+```
+
+- **The types** are [those of the CLI](/docs/reference/resources/), with the same
+  attributes. [`pkg/resources`](/docs/reference/go/resources/) has a struct for the spec
+  of each, so that the compiler checks the names. A `map[string]any` with the names that
+  HCL has does as well, such as for the types of a
+  [provider](/docs/sdk/targets/#providers).
+- **The address** is the type and the name, `file.config`. tend knows the resource by it
+  in the next apply.
+- **`g.Add`** is `graph.New` for a resource that needs nothing but a spec.
+
+Nothing in Go refers to an attribute of another resource, as `directory.app.path` does in
+HCL. So write the path in both places, and say the order yourself. What HCL says around
+the attributes, a [`graph.Resource`](/docs/reference/go/graph/#resource) has as fields:
+
+| Field | In HCL |
+| --- | --- |
+| `DependsOn` | [`depends_on`](/docs/reference/meta-arguments/#depends_on), and every reference. It has addresses. |
+| `TriggeredBy` | [`triggered_by`](/docs/reference/meta-arguments/#triggered_by) |
+| `TriggerActions` | The action for each address in `TriggeredBy`, for a type that names its actions: `{"file.caddyfile": "reload"}` is `reloaded_by = file.caddyfile` of a `systemd_service`. |
+| `Lifecycle` | [`lifecycle`](/docs/reference/meta-arguments/#lifecycle) |
+| `Sensitive` | The attributes that hold a [sensitive value](/docs/guides/secrets-and-data/#secrets). No plan, event or error shows them. |
+| `Secrets` | The sensitive texts that are only a part of such an attribute, such as a password in a command. |
+
+### Several of a kind
+
+What `for_each` makes in HCL, a loop makes in Go. Give each a key, and the name without
+one stands for all of them:
+
+```go title="examples/sdk/graph/main.go"
+// One file for each site: file.site["blog"], file.site["shop"]. The names
+// are sorted, so that every run builds the same graph.
+site := graph.Step{Type: "file", Name: "site"}
+for _, name := range slices.Sorted(maps.Keys(sites)) {
+	r, err := graph.New("file", site.At(name).Instance(), resources.FileSpec{
+		Path:    "/srv/app/" + name + ".site",
+		Content: fmt.Sprintf("port %d\n", sites[name]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.DependsOn = []string{dir.Address()}
+	g.Resources = append(g.Resources, r)
+}
+
+// Runs again when a site or the settings change.
+reload, err := graph.New("exec", "reload", resources.ExecSpec{
+	Command:      "date > /srv/app/reloaded",
+	Creates:      "/srv/app/reloaded",
+	Irreversible: true,
+})
+if err != nil {
+	return nil, err
+}
+reload.TriggeredBy = []string{config.Address(), site.String()}
+g.Resources = append(g.Resources, reload)
+```
+
+Resources are applied in the order of the graph, each after what it depends on. The order
+of a Go map is another one each time, so sort its keys: a [saved
+plan](/docs/sdk/plan-and-apply/#apply-what-was-approved) is refused when the same changes
+come in another order.
+
+### What is there, and what left
+
+```go title="examples/sdk/graph/main.go"
+// The host has /etc/issue already. With an import it becomes tend's own, as
+// if tend had made it.
+issue := resources.FileSpec{Path: "/etc/issue", Content: "Managed by tend.\n"}
+if err := g.Add("file", "issue", issue); err != nil {
+	return nil, err
+}
+g.Imports = append(g.Imports, graph.Import{To: "file.issue"})
+
+// An earlier version of this program wrote a file.motd. Leave it there.
+g.Removed = append(g.Removed, graph.Removed{From: "file.motd", OnRemove: graph.OnRemoveForget})
+
+return g, g.Validate()
+```
+
+These are the [`import`](/docs/reference/config-language/#import) and
+[`removed`](/docs/reference/config-language/#removed) blocks of HCL. Without an import,
+tend [adopts](/docs/how-it-works/#ownership) what is there, and a later graph without the
+resource is a [problem](/docs/sdk/plan-and-apply/#what-is-in-a-plan) until it says what
+happens to it.
+
+`Validate` finds two resources with one address, a reference or an import that names a
+resource that is not in the graph, an `OnRemove` that is neither `"delete"` nor `"forget"`,
+and a cycle. It does not look at types and attributes: these are checked on the host, by
+the plan, which fails with an error such as `fil.app: unknown resource type "fil"`. To
+check a spec before that, decode it with `resources.Registry()["file"].Decode(r.Spec)`.
+
+### Run it
+
+```sh
+docker run -d --name graph ubuntu:24.04 sleep infinity
+go run ./examples/sdk/graph -container graph -apply
+```
+
+```text
+create directory.app (/srv/app)
+create file.config (/srv/app/config.json)
+create file.site["blog"] (/srv/app/blog.site)
+create file.site["shop"] (/srv/app/shop.site)
+create exec.reload (exec.reload)
+create file.issue (/etc/issue)
+```
+
+With another token, the plan has the change of the file, and the command that runs again
+because of it:
+
+```sh
+go run ./examples/sdk/graph -container graph -token other
+```
+
+```text
+update file.config (/srv/app/config.json)
+trigger exec.reload (exec.reload), triggered by [file.config]
+```
+
+## Load HCL
+
+[`config.Load`](/docs/reference/go/config/#load) evaluates directories of `*.hcl` files,
+as `tend -c` does, with [modules](/docs/guides/modules/), functions and templates:
+
+```go title="examples/sdk/load/main.go"
+func load(dir string, vars map[string]string, providers target.Providers, host *facts.Facts) (*config.Result, error) {
+	result, diags := config.Load(config.Options{
+		Dirs:      []string{dir},
+		Vars:      vars,
+		Facts:     host,
+		Registry:  resources.Registry(),
+		Providers: providers.Types,
+	})
+	hcl.NewDiagnosticTextWriter(os.Stderr, result.Files, 80, false).WriteDiagnostics(diags)
+	if diags.HasErrors() {
+		return nil, errors.New("the config has errors")
+	}
+	return result, nil
+}
+```
+
+`result.Graph` is the graph.
+
+| Option | What it is |
+| --- | --- |
+| `Dirs` | The directories, [loaded as one config](/docs/guides/writing-configs/#layer-directories). |
+| `Vars` | Values of variables, as text. A list, map or object is JSON: `[3000,3001]`. A name that the config does not declare is an error. |
+| `EnvVars` | The same, but a name that is not declared is ignored, and a value in `Vars` wins. The CLI puts `TEND_VAR_<name>` here. Your program's own environment is not looked at for variables, though `env()` in a config reads it. |
+| `Facts` | What the config sees as `host`, from [`Target.Facts`](/docs/sdk/targets/#facts). |
+| `Registry` | The types that the config can use. Set it: without one, there are none. |
+| `Providers` | The types of a [provider](/docs/sdk/targets/#providers) that the config names. |
+| `Fleet` | What a fleet file gives the config of a host. [`fleet.Host.Config`](/docs/sdk/fleets/#read-the-file) sets it, in place of `Vars` and `EnvVars`. |
+
+### Errors
+
+What is wrong comes as `hcl.Diagnostics`, from the package `github.com/hashicorp/hcl/v2`.
+One that is about a place in a file has the file and the position in its `Subject`, for an
+editor or a web page to point at. HCL's own writer, as above, prints the lines too:
+
+```text
+Error: Unsupported attribute
+
+  on config/main.hcl line 14, in file "env":
+  14:   content = "DOMAIN=${var.domian}\nPORTS=${join(",", var.ports)}\n"
+
+This object does not have an attribute named "domian".
+```
+
+`result` is never nil: after an error too, `result.Files` has the sources for this, with
+sensitive text masked. Don't use `result.Graph` then: it is nil after most errors.
+
+An error that is about no place in a file has no `Subject`, such as a value in `Vars` for
+a variable that the config does not declare. Some messages name the flags of the CLI, such
+as `--var domain=...` for a variable without a value.
+
+### Check without a host
+
+Without `Facts`, a config is only checked, as `tend validate` does it: a variable without
+a value and everything about the host are unknown, and the rest is evaluated as far as
+that goes. The graph is not complete then. Don't plan it.
+
+It is also how to find out what to ask a person for:
+
+```go title="examples/sdk/load/main.go"
+result, err := load(dir, vars, providers, nil)
+if err != nil {
+	return err
+}
+for _, v := range result.Variables {
+	if !v.Value.IsWhollyKnown() {
+		fmt.Println("needs a value:", v.Name)
+	}
+}
+```
+
+### For a host
+
+With the facts, the same function gives the graph to plan:
+
+```go title="examples/sdk/load/main.go"
+// The config is evaluated here, with what it may know about the host.
+host, err := t.Facts(ctx)
+if err != nil {
+	return err
+}
+result, err := load(dir, vars, providers, &host)
+if err != nil {
+	return err
+}
+g := result.Graph
+
+// The graph is data: a program can look at it, change it or refuse it.
+for _, r := range g.Resources {
+	if r.Type == "exec" {
+		return fmt.Errorf("%s: configs of this program cannot run commands", r.Address())
+	}
+}
+```
+
+The files are read where your program runs, not on the host: `file()` and `templatefile()`
+read files there, and `env()` reads your program's environment. Think of that before you
+load configs that somebody else wrote.
+
+### Run it
+
+This is the config in the example:
+
+```hcl title="examples/sdk/load/config/main.hcl"
+variable "domain" {}
+
+variable "ports" {
+  type    = list(number)
+  default = [3000]
+}
+
+directory "app" {
+  path = "/srv/app"
+}
+
+file "env" {
+  path    = "${directory.app.path}/app.env"
+  content = "DOMAIN=${var.domain}\nPORTS=${join(",", var.ports)}\n"
+}
+```
+
+```sh
+go run ./examples/sdk/load -config examples/sdk/load/config
+```
+
+```text
+needs a value: domain
+The config is valid.
+```
+
+```sh
+docker run -d --name load ubuntu:24.04 sleep infinity
+go run ./examples/sdk/load -config examples/sdk/load/config -container load \
+  -var domain=example.com -var 'ports=[3000,3001]'
+```
+
+```text
+2 changes applied
+```

@@ -69,6 +69,10 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Go SDK',
+					items: ['sdk', 'sdk/graphs', 'sdk/targets', 'sdk/plan-and-apply', 'sdk/fleets', 'sdk/providers'],
+				},
+				{
 					label: 'Reference',
 					items: [
 						'reference/config-language',

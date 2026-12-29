@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"go/doc/comment"
+	"html"
 	"io/fs"
 	"maps"
 	"os"
@@ -168,9 +169,10 @@ const fleetFile = "fleet.hcl"
 
 // TestConfigsInPages loads every config in the handwritten pages, next to the
 // modules that they show. On a page with a fleet file, those with a title are
-// the configs of its hosts. It can show several versions of the fleet file.
+// the configs of its hosts. It can show several versions of the fleet file. What
+// is from a file of the repository is not loaded.
 func TestConfigsInPages(t *testing.T) {
-	blocks := pageBlocks(t)
+	blocks := slices.DeleteFunc(pageBlocks(t), block.quotes)
 	modules := map[string]string{}
 	fleets := map[string]bool{} // the pages with a fleet file
 	for _, b := range blocks {
@@ -208,6 +210,139 @@ func TestConfigsInPages(t *testing.T) {
 	for _, b := range blocks {
 		if fleets[b.page] && b.file != "" && b.file != fleetFile && !used[filepath.Join(b.page, b.file)] {
 			t.Errorf("%s: no host gets %s", b.page, b.file)
+		}
+	}
+}
+
+// quotes reports whether the block is some lines of a file of the repository.
+// All Go code in the guide of the SDK is, and what else has a title that is a
+// path in examples/.
+func (b block) quotes() bool {
+	return strings.HasPrefix(b.page, "sdk/") && (b.lang == "go" || strings.HasPrefix(b.file, "examples/"))
+}
+
+// TestQuotesInPages looks for the blocks of the SDK's guide in the files that
+// their titles name, which compile and run. A block is some lines in a row of
+// its file. Only how they are indented can differ.
+func TestQuotesInPages(t *testing.T) {
+	const repo = "../.."
+	found := 0
+	for _, b := range pageBlocks(t) {
+		if !b.quotes() {
+			continue
+		}
+		found++
+		if b.file == "" {
+			t.Errorf("%s: a block of Go has no title that names its file:\n%s", b.page, b.text)
+			continue
+		}
+		if !filepath.IsLocal(b.file) {
+			t.Errorf("%s: %s is not a path in the repository", b.page, b.file)
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(repo, b.file))
+		if err != nil {
+			t.Errorf("%s: %v", b.page, err)
+			continue
+		}
+		if !hasLines(string(src), b.text) {
+			t.Errorf("%s: %s does not have these lines in a row:\n%s", b.page, b.file, b.text)
+		}
+	}
+	if found == 0 {
+		t.Fatal("found no blocks of a file")
+	}
+}
+
+// hasLines reports whether part is some lines of src in a row, however they are
+// indented.
+func hasLines(src, part string) bool {
+	lines := func(s string) []string {
+		out := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+		for i := range out {
+			out[i] = strings.TrimLeft(out[i], " \t")
+		}
+		return out
+	}
+	all, want := lines(src), lines(part)
+	for i := range len(all) - len(want) + 1 {
+		if slices.Equal(all[i:i+len(want)], want) {
+			return strings.TrimSpace(part) != ""
+		}
+	}
+	return false
+}
+
+// TestExampleConfigs loads the configs that the examples of the SDK's guide
+// come with, as tend validate does: the pages quote them, and TestConfigsInPages
+// leaves out what is from a file. The provider's example loads its own.
+func TestExampleConfigs(t *testing.T) {
+	const examples = "../../examples/sdk/"
+	_, diags := config.Load(config.Options{Dirs: []string{examples + "load/config"}, Registry: resources.Registry()})
+	if diags.HasErrors() {
+		t.Errorf("load/config: %v", diags)
+	}
+	file, diags := fleet.Load(examples + "fleet/fleet.hcl")
+	if diags.HasErrors() {
+		t.Fatalf("fleet/fleet.hcl: %v", diags)
+	}
+	if len(file.Hosts) == 0 {
+		t.Error("fleet/fleet.hcl has no hosts")
+	}
+	for _, h := range file.Hosts {
+		if _, diags := h.Config(nil, nil); diags.HasErrors() {
+			t.Errorf("fleet/fleet.hcl, host %s: %v", h.Name, diags)
+		}
+	}
+}
+
+// landingExample is the program that the Go code of the landing page is from.
+const landingExample = "examples/sdk/caddy/main.go"
+
+var htmlTag = regexp.MustCompile(`<[^>]*>`)
+
+// TestLandingSnippet looks for the Go code of the landing page's section about
+// the SDK in the example that it is from, as TestQuotesInPages does for the
+// guide.
+func TestLandingSnippet(t *testing.T) {
+	const repo = "../.."
+	page, err := os.ReadFile(filepath.Join(repo, "site/index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(page), `<section id="sdk"`)
+	section, _, _ = strings.Cut(section, "</section>")
+	_, code, hasCode := strings.Cut(section, "<pre")
+	_, code, _ = strings.Cut(code, ">")
+	code, _, _ = strings.Cut(code, "</pre>")
+	if !found || !hasCode {
+		t.Fatal("site/index.html has no section with the id sdk and a pre in it")
+	}
+	code = html.UnescapeString(htmlTag.ReplaceAllString(code, ""))
+	src, err := os.ReadFile(filepath.Join(repo, landingExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasLines(string(src), code) {
+		t.Errorf("%s does not have the lines of the landing page in a row:\n%s", landingExample, code)
+	}
+}
+
+func TestHasLines(t *testing.T) {
+	const src = "func main() {\n\tif ok {\n\t\trun()\n\t}\n\n\tstop()\n}\n"
+	for part, want := range map[string]bool{
+		src:                               true,
+		"if ok {\n  run()\n}\n\nstop()\n": true,
+		"stop()\n}\n":                     true,
+		"if ok {\n\trun()\n}\nstop()\n":   false, // without the empty line
+		"run()\nstop()\n":                 false,
+		"run\n":                           false, // a part of a line
+		src + "\n\n":                      false,
+		"":                                false,
+		"\n":                              false,
+	} {
+		if got := hasLines(src, part); got != want {
+			t.Errorf("%q: %v, want %v", part, got, want)
 		}
 	}
 }
