@@ -264,6 +264,7 @@ names, not in that of the file:
 variable "private_ip" {}
 
 hostname "this" {
+  when = fleet.host.name != "try-1" # a container without systemd, which this needs
   name = fleet.host.name
 }
 

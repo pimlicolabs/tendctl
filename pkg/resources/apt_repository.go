@@ -13,7 +13,7 @@ import (
 
 // AptRepositorySpec is a third-party apt repository with its signing key.
 type AptRepositorySpec struct {
-	Name       string   `hcl:"name" json:"name" doc:"Names the files: /etc/apt/sources.list.d/<name>.sources and /etc/apt/keyrings/<name>.asc. Renaming a repository fails with on_remove = \"forget\": apt refuses the old and the new source side by side."`
+	Name       string   `hcl:"name" json:"name" doc:"Names the files: /etc/apt/sources.list.d/<name>.sources and /etc/apt/keyrings/<name>.asc. Renaming a repository fails with lifecycle { on_remove = \"forget\" }: apt refuses the old and the new source side by side."`
 	URL        string   `hcl:"url" json:"url" doc:"Repository URL. A password or token in it is not recommended: every user of the host can read it in the .sources file. Put it in a file in /etc/apt/auth.conf.d with mode 0600."`
 	Suite      string   `hcl:"suite" json:"suite" doc:"Suite, such as host.os.codename or \"stable\"."`
 	Components []string `hcl:"components,optional" json:"components" doc:"Components. Default [\"main\"]."`
