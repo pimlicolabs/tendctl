@@ -809,13 +809,68 @@ file "other" {
 	}
 }
 
+// A name that nothing declares is an error wherever it is, also in what is passed
+// over: a typo in it would give the other value for ever. What is only sometimes
+// there is passed over.
+func TestUndeclaredIsNotPassedOver(t *testing.T) {
+	for expr, want := range map[string]string{
+		`try(var.nope, 1)`:             `reference to undeclared variable "nope"`,
+		`try(var["nope"], 1)`:          `reference to undeclared variable "nope"`,
+		`try(local.nope.x, 1)`:         `reference to undeclared local "nope"`,
+		`try(file.nope.path, 1)`:       `reference to undeclared resource file.nope`,
+		`try(module.nope.x, 1)`:        `reference to undeclared module "nope"`,
+		`try(module.m.nope, 1)`:        `module.m has no output "nope"`,
+		`try(nope, 1)`:                 `There is no variable named "nope"`,
+		`try(nope(1), 1)`:              `There is no function named "nope"`,
+		`try(1, upper(nope(1)))`:       `There is no function named "nope"`,
+		`can(var.nope) ? 1 : 2`:        `reference to undeclared variable "nope"`,
+		`true ? 1 : var.nope`:          `reference to undeclared variable "nope"`,
+		`templatefile("t", { a = 1 })`: `There is no function named "nope"`,
+		`try(file.off.path, 1)`:        `file.x refers to file.off, which is disabled`,
+
+		`try(var.o.nope, 1)`:                 "",
+		`try(local.o.nope, 1)`:               "",
+		`try(file.each["b"].path, 1)`:        "",
+		`try(file.each["off"].path, 1)`:      "",
+		`[for x in [1] : try(x.nope, 1)][0]`: "",
+	} {
+		dir := write(t, map[string]string{"t": "${try(nope(a), 1)}", "m/main.hcl": "", "main.hcl": `
+variable "o" { default = {} }
+locals { o = {} }
+module "m" { source = "./m" }
+file "off" {
+  when = false
+  path = "/off"
+}
+file "each" {
+  for_each = ["a", "off"]
+  when     = each.key != "off"
+  path     = "/${each.key}"
+}
+file "x" {
+  path    = "/x"
+  content = "${` + expr + `}"
+}
+`})
+		for _, facts := range []*facts.Facts{testFacts, nil} {
+			g, errs := load(t, Options{Dirs: []string{dir}, Facts: facts})
+			if !strings.Contains(errs, want) || want == "" && errs != "" {
+				t.Errorf("%s: %q, want %q", expr, errs, want)
+			}
+			if want == "" && facts != nil && errs == "" && spec(t, g, "file.x")["content"] != "1" {
+				t.Errorf("%s: %v", expr, spec(t, g, "file.x"))
+			}
+		}
+	}
+}
+
 func TestLocalsAndForEachErrors(t *testing.T) {
 	cases := map[string]struct{ config, want string }{
 		"undeclared local": {`
 file "x" {
   path    = "/etc/x"
   content = local.missing
-}`, `Unsupported attribute`},
+}`, `reference to undeclared local "missing"`},
 		"local refers to local that is missing": {`
 locals {
   a = local.b

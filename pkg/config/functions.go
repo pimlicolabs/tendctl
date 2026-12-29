@@ -445,9 +445,16 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 				return cty.NilVal, fmt.Errorf("vars must be an object, such as { domain = var.domain }")
 			}
 			expr, diags := hclsyntax.ParseTemplate(src, path, hcl.InitialPos)
-			if dir.within != "" && !diags.HasErrors() {
-				if diags := envCalls(expr); diags.HasErrors() {
-					return cty.NilVal, diags
+			if !diags.HasErrors() {
+				var wrong hcl.Diagnostics
+				if dir.within != "" {
+					wrong = envCalls(expr)
+				}
+				if !wrong.HasErrors() {
+					wrong = UnknownFunctions(expr, fns)
+				}
+				if wrong.HasErrors() {
+					return cty.NilVal, wrong
 				}
 			}
 			if !vars.IsWhollyKnown() {

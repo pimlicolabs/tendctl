@@ -19,7 +19,7 @@ import (
 // tryFunc has no type before it has a value, so that its arguments are evaluated
 // once.
 var tryFunc = function.New(&function.Spec{
-	Description: "Returns the value of the first argument that has one, and passes over those with an error, such as that of an attribute that an object lacks. Fails if none has one. A name that is not declared is still an error.",
+	Description: "Returns the value of the first argument that has one, and passes over those with an error, such as that of an attribute that an object lacks. Fails if none has one. A name that is not declared is still an error, and so is a resource that is disabled.",
 	VarParam:    &function.Parameter{Name: "expressions", Type: customdecode.ExpressionClosureType},
 	Type:        function.StaticReturnType(cty.DynamicPseudoType),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {

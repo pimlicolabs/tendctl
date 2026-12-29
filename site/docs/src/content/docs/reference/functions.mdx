@@ -488,7 +488,7 @@ trimsuffix("web.service", ".service")
 
 `try(expressions...)`
 
-Returns the value of the first argument that has one, and passes over those with an error, such as that of an attribute that an object lacks. Fails if none has one. A name that is not declared is still an error.
+Returns the value of the first argument that has one, and passes over those with an error, such as that of an attribute that an object lacks. Fails if none has one. A name that is not declared is still an error, and so is a resource that is disabled.
 
 ```hcl
 try(jsondecode("{\"port\": 8080}").host, "127.0.0.1")

@@ -112,7 +112,7 @@ func TestFleetValuesAndModules(t *testing.T) {
 		call + "}":                           `config/main.hcl:2,1-11: module.m must set the variable "port", which has no default`,
 		call + " port = 1\n prot = 2\n}":     `config/main.hcl:5,2-6: module.m has no variable "prot": its variables are port, url`,
 		call + " port = \"${var.n}x\"\n}":    `config/main.hcl:4,9-20: variable "port" must be number: a number is required`,
-		call + " port = 1\n url = var.no\n}": `config/main.hcl:5,11-14: Unsupported attribute`,
+		call + " port = 1\n url = var.no\n}": `config/main.hcl:5,8-14: reference to undeclared variable "no"`,
 	} {
 		files := map[string]string{"config/main.hcl": src, "config/m/main.hcl": declared}
 		for _, facts := range []Options{{Facts: testFacts}, {}} {

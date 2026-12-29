@@ -222,8 +222,14 @@ func line(rng hcl.Range) string { return fmt.Sprintf("%s:%d", rng.Filename, rng.
 // for an expression that is evaluated for each host of a hosts block, to
 // each.key and each.value. It does not say to what: a password without quotes
 // is one. Once the locals are evaluated it reports an undeclared one too, as
-// config.Locals does within them.
+// config.Locals does within them, and the call of a function that there is not.
 func (r *reader) checkReferences(expr hcl.Expression, each bool) bool {
+	if r.ctx != nil {
+		if diags := config.UnknownFunctions(expr, r.ctx.Functions); diags.HasErrors() {
+			r.fail(diags...)
+			return false
+		}
+	}
 	for _, ref := range expr.Variables() {
 		if ref.RootName() == "each" {
 			if !each {
