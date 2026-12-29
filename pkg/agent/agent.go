@@ -43,7 +43,7 @@ type Input struct {
 func ProviderFile(sum string) string { return "provider-" + sum }
 
 // Message is one line of agent output. Exactly one field is set, but for those
-// that go with another; the last line carries Plan, Facts or Error.
+// that go with another; the last line carries Plan, Facts, Imported or Error.
 type Message struct {
 	Event *engine.Event `json:"event,omitempty"`
 	Plan  *engine.Plan  `json:"plan,omitempty"`

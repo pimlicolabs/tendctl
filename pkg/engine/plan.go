@@ -148,8 +148,12 @@ type Note struct {
 // Plan is what an apply would do. With Problems, an apply fails and changes
 // nothing.
 type Plan struct {
-	Drift    []Drift   `json:"drift"`
-	Changes  []Change  `json:"changes"`
+	// Drift lists what was changed outside tend since the last apply. It is
+	// for the reader: what an apply does about it is in Changes.
+	Drift []Drift `json:"drift"`
+	// Changes are what an apply does, in the order in which it does them.
+	Changes []Change `json:"changes"`
+	// Problems are what keeps the plan from being applied; see Err.
 	Problems []Problem `json:"problems,omitempty"`
 	// Notes are for the reader: an approval does not cover them.
 	Notes []Note `json:"notes,omitempty"`

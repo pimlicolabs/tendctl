@@ -14,6 +14,7 @@ import (
 // a part: it is shown also when the attribute that it is about is sensitive.
 type PlainError string
 
+// Error returns the text.
 func (e PlainError) Error() string { return string(e) }
 
 // DecodeSensitive is Decode for a spec of which some attributes are sensitive:

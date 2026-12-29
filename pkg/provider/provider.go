@@ -8,8 +8,10 @@
 // A provider is for software with an API or server of its own. Its types find
 // what they manage by a stable ID, and know of the host's files only what a
 // HostFile attribute names: of resource.Ctx they have DataDir, Ignored, Logf,
-// Once, Keep, RunValue, Shown and the commands, and no interface that
-// resource.Type.CoreOnly names.
+// Once, Keep, RunValue, the commands, what tells tend how a Read, a Create or
+// an Update went (Unseen, Unmet, Started), and what keeps the output of
+// programs out of messages (HidesOutput, Shown, Misread, Conceal). They have
+// no interface that resource.Type.CoreOnly names.
 //
 // For a resource that holds a sensitive value, tend shows nothing that a program
 // printed. The errors of the commands of resource.Ctx see to that themselves: a

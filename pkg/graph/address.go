@@ -20,9 +20,11 @@ type Step struct {
 	Keyed      bool // it has a key, which can be empty
 }
 
+// String returns the step as an address has it: `<type>.<name>`, or
+// `<type>.<name>["<key>"]`.
 func (s Step) String() string { return s.Type + "." + s.Instance() }
 
-// Instance returns the step without its type: "<name>", or "<name>["<key>"]".
+// Instance returns the step without its type: `<name>`, or `<name>["<key>"]`.
 func (s Step) Instance() string {
 	if s.Keyed {
 		return s.Name + "[" + strconv.Quote(s.Key) + "]"
@@ -44,6 +46,8 @@ func (s Step) At(key string) Step {
 // instance or copy.
 type Address []Step
 
+// String returns the address as configs and plans write it, such as
+// `module.site["blog"].file.vhost`.
 func (a Address) String() string {
 	parts := make([]string, len(a))
 	for i, s := range a {

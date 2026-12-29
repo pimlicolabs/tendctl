@@ -20,6 +20,9 @@ import (
 
 // Target is a host that tend manages.
 //
+// A target is for one goroutine at a time. A plan, an apply and an import take
+// the lock of the host, and fail at once while another run holds it.
+//
 // When a call's context ends, the run on the host stops: it interrupts the
 // command it is at, changes nothing more, keeps in the state what it had done,
 // and releases the lock. The call returns then, with an error that wraps
@@ -33,10 +36,17 @@ type Target interface {
 	Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error)
 	// Apply executes the plan for g. When approved is not nil, the host
 	// must still produce that plan, or nothing is changed and the error is
-	// engine.ErrPlanChanged.
+	// engine.ErrPlanChanged. onEvent gets the events of the run one after
+	// another, on the goroutine of the call; it may be nil.
+	//
+	// It returns the plan that it executed. With an error the plan can be
+	// nil, also when one was made: a Remote returns none then, and a Local
+	// returns the one that it made.
 	Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error)
 	// Import makes what is on the host tend's own; see engine.Engine.Import.
 	Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error)
+	// Close ends the connection to the host, if there is one. It is the last
+	// call on a target.
 	Close() error
 }
 
@@ -57,7 +67,8 @@ type Local struct {
 // Providers are the releases of providers, by name.
 type Providers map[string]*provider.Release
 
-// Types gives the types of the provider called name (config.Options).
+// Types gives the types of the provider called name. It is what
+// config.Options.Providers takes.
 func (p Providers) Types(name string) (resource.Registry, error) {
 	if r := p[name]; r != nil {
 		return r.Types()
@@ -98,8 +109,10 @@ func (l *Local) engine(g *graph.Graph, onEvent func(engine.Event)) (*engine.Engi
 	return &engine.Engine{Registry: resources.Registry(), Store: state.Store{Dir: dir}, OnEvent: onEvent, Providers: bins, Reveal: l.Reveal}, err
 }
 
+// Facts implements Target. It reads this machine as the user of this process.
 func (l *Local) Facts(ctx context.Context) (facts.Facts, error) { return facts.Gather() }
 
+// Plan implements Target.
 func (l *Local) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
 	e, err := l.engine(g, nil)
 	if err != nil {
@@ -108,6 +121,8 @@ func (l *Local) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) 
 	return e.Plan(ctx, g)
 }
 
+// Apply implements Target. Next to an error it returns the plan that it made,
+// if it came to make one.
 func (l *Local) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
 	e, err := l.engine(g, onEvent)
 	if err != nil {
@@ -116,6 +131,7 @@ func (l *Local) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan
 	return e.Apply(ctx, g, approved)
 }
 
+// Import implements Target.
 func (l *Local) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error) {
 	e, err := l.engine(g, nil)
 	if err != nil {
@@ -124,4 +140,5 @@ func (l *Local) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([
 	return e.Import(ctx, g, imp)
 }
 
+// Close implements Target. There is nothing to close.
 func (l *Local) Close() error { return nil }

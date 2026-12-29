@@ -448,7 +448,7 @@ func Printed(err error) string {
 }
 
 // OutputHidden stands where a program's output would be, in an error, a log line
-// or an observation. The engine adds why (engine.explain).
+// or an observation. The engine adds why to what it shows.
 const OutputHidden = "(output hidden)"
 
 // HidesOutput reports whether nothing that a program prints is shown.

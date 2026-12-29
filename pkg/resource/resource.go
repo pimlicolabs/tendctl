@@ -773,7 +773,15 @@ type Type struct {
 	concealID func(c *Ctx, spec any) string
 }
 
-// Define wraps an implementation into a Type.
+// Define wraps an implementation into a Type. name is what configs call the
+// type, and doc is its description, which the reference and tend schema show.
+// claimsPath is Type.ClaimsPath: true for a type whose ID is a path in the
+// file system that it manages, as a file's is. What S, O and D are is at
+// Impl.
+//
+// Define panics when S has an attribute with the name of a meta-argument, and
+// when the systems that the implementation names (Portable) are not all in
+// SystemNames.
 func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) *Type {
 	Fields(reflect.TypeFor[S]()) // panics on a spec that shadows a meta-argument
 	t := &Type{
