@@ -25,9 +25,11 @@ const modulePath = "github.com/pimlicolabs/tendctl"
 // registry lists every resource type.
 const registry = "pkg/resources.Registry"
 
-// tools are the packages of programs that no host runs: the generator of the
-// site's reference, the runner of the e2e tests, and this one.
-var tools = []string{"internal/docs", "scripts/e2e", "e2e/pick"}
+// tools are the directories of programs that no host of the tests runs: the
+// generator of the site's reference, the runner of the e2e tests, this one,
+// and the examples of the SDK's guide, which has each in a directory of its
+// own. The resource types of an example's provider are not tend's.
+var tools = []string{"internal/docs", "scripts/e2e", "e2e/pick", "examples/sdk"}
 
 // shared is how many resource types may reach a declaration before it counts
 // as shared by all. The tests of so many types are most of the suite, and a
@@ -160,6 +162,7 @@ func load(root, goos string) (*suite, error) {
 	if err != nil {
 		return nil, err
 	}
+	maps.DeleteFunc(tend.defines, func(decl, _ string) bool { return ofTool(decl) })
 
 	s := &suite{defines: tend.defines, decls: map[string]bool{}, types: map[string]map[string]bool{}, tests: map[string]*test{}}
 	isType := func(decl string) bool { return tend.defines[decl] != "" }
@@ -223,7 +226,9 @@ func (s *suite) onlyMac() {
 
 // ofTool reports whether a declaration belongs to one of tools.
 func ofTool(decl string) bool {
-	return slices.ContainsFunc(tools, func(dir string) bool { return strings.HasPrefix(decl, dir+".") })
+	return slices.ContainsFunc(tools, func(dir string) bool {
+		return strings.HasPrefix(decl, dir+".") || strings.HasPrefix(decl, dir+"/")
+	})
 }
 
 var (
