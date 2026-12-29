@@ -28,6 +28,7 @@ file "off" {
 }
 systemd_service "app" {
   name         = "app"
+  running      = true
   restarted_by = [file.a]
 }
 output "path" { value = file.a.path }

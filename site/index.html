@@ -179,6 +179,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 
 <span class="k">systemd_service</span> <span class="s">"caddy"</span> {
   <span class="a">name</span>         = <span class="s">"caddy"</span>
+  <span class="a">running</span>      = true
   <span class="a">depends_on</span>   = apt_package.caddy
   <span class="a">restarted_by</span> = file.caddyfile <span class="c"># restart when the Caddyfile changes</span>
 }</pre>
@@ -338,7 +339,7 @@ g.Add(<span class="s">"file"</span>, <span class="s">"caddyfile"</span>, map[str
     <span class="s">"content"</span>: caddyfile(site),
 })
 caddy, err := graph.New(<span class="s">"systemd_service"</span>, <span class="s">"caddy"</span>,
-    map[string]any{<span class="s">"name"</span>: <span class="s">"caddy"</span>})
+    map[string]any{<span class="s">"name"</span>: <span class="s">"caddy"</span>, <span class="s">"running"</span>: true})
 <span class="k">if</span> err != nil {
     <span class="k">return</span> err
 }

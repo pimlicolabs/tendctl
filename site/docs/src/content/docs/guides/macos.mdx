@@ -260,6 +260,17 @@ launchd_service "notes" {
 [`plistencode`](/docs/reference/functions/#plistencode) writes the property list that
 launchd reads. `man launchd.plist` lists its keys.
 
+Leave `plist` out for a job that something else installs, such as an app. tend then
+manages only whether it runs, and `running` is required. This keeps an updater off, also
+after a boot:
+
+```hcl
+launchd_service "updater" {
+  name    = "com.example.updater"
+  running = false
+}
+```
+
 ## Homebrew's directories and root
 
 Homebrew's programs belong to the user who installed it, and that user can change them.

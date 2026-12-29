@@ -47,6 +47,12 @@ launchd_service "notes" {
     StartCalendarInterval = { Hour = 9, Minute = 30 }
   })
 }
+
+# A job that an app installed: off, also after a boot.
+launchd_service "updater" {
+  name    = "com.example.updater"
+  running = false
+}
 ```
 
 ## Attributes
@@ -83,7 +89,7 @@ Whose job it is: a LaunchAgent of this user, which runs as them while they are l
 
 ### `enabled`
 
-Load the job at boot, or when the user logs in. It counts whatever the plist's Disabled key says. Default true.
+Load the job at boot, or when the user logs in. It counts whatever the plist's Disabled key says. Default: the value of running.
 
 </Attribute>
 
@@ -91,7 +97,7 @@ Load the job at boot, or when the user logs in. It counts whatever the plist's D
 
 ### `running`
 
-Keep the job loaded now. What launchd does with a loaded job is up to its plist: it keeps it running (KeepAlive), runs it once (RunAtLoad), or waits for its time, socket or path. So a job that waits for its schedule counts as running, and tend does not start it. false unloads the job, which stops it. Default true.
+Keep the job loaded now. What launchd does with a loaded job is up to its plist: it keeps it running (KeepAlive), runs it once (RunAtLoad), or waits for its time, socket or path. So a job that waits for its schedule counts as running, and tend does not start it. false unloads the job, which stops it. Required without plist, and otherwise default true.
 
 </Attribute>
 

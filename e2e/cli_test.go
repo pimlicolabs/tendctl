@@ -43,7 +43,7 @@ func tendTest(t *testing.T, h *host) func(args ...string) (container, out string
 func TestTestWithoutSystemd(t *testing.T) {
 	onFleet(t, 1, func(t *testing.T, h []*host) {
 		test := tendTest(t, h[0])
-		const service = "systemd_service \"app\" {\n  name = \"app\"\n  "
+		const service = "systemd_service \"app\" {\n  name = \"app\"\n  running = true\n  "
 		const says = "Error: tend test cannot apply systemd_service.app: a container of tend test does not run systemd\n" +
 			"Check this config on a real host: tend apply, then tend plan --detailed-exitcode\n"
 		plain := "file \"a\" {\n  path = \"/srv/a\"\n  content = \"x\"\n}\n"

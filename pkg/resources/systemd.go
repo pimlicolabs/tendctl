@@ -20,8 +20,8 @@ import (
 type SystemdServiceSpec struct {
 	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
 	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. A change to it restarts a running unit, also when the plan says reload for the same apply. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
-	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
-	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true. A job that ends by itself, such as one that a timer starts, needs false: otherwise every apply starts it again."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default: the value of running. A unit without an [Install] section needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in restarted_by or reloaded_by: the same apply then moves the links."`
+	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. false keeps it stopped. Required without unit_file, and otherwise default true. A job that ends by itself, such as one that a timer starts, needs false: otherwise every apply starts it again."`
 	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled (loginctl enable-linger). Cannot be combined with unit_file."`
 }
 
@@ -32,12 +32,8 @@ func (s *SystemdServiceSpec) Normalize() error {
 	if !strings.Contains(s.Name, ".") {
 		s.Name += ".service"
 	}
-	t := true
-	if s.Enabled == nil {
-		s.Enabled = &t
-	}
-	if s.Running == nil {
-		s.Running = &t
+	if err := serviceState(&s.Running, &s.Enabled, "unit_file", s.UnitFile); err != nil {
+		return err
 	}
 	if s.User != "" {
 		if err := checkAccountName("user", s.User); err != nil {
@@ -46,6 +42,22 @@ func (s *SystemdServiceSpec) Normalize() error {
 	}
 	if s.User != "" && s.UnitFile != "" {
 		return errors.New("unit_file cannot be combined with user: install user units with the tool that ships them, or a file resource")
+	}
+	return nil
+}
+
+// serviceState sets what a service's config leaves out. file is the attribute that
+// holds content, the service's own file. Without it the service is another's, and
+// nothing else in the config says what tend does with it, so running must.
+func serviceState(running, enabled **bool, file, content string) error {
+	if *running == nil {
+		if content == "" {
+			return fmt.Errorf("running is required without %s: true keeps the service running and has it start at boot, false keeps it stopped, also after a boot. Set enabled where the two differ", file)
+		}
+		*running = new(true)
+	}
+	if *enabled == nil {
+		*enabled = new(**running)
 	}
 	return nil
 }

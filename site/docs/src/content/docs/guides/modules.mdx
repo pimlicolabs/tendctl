@@ -56,6 +56,7 @@ file "caddyfile" {
 
 systemd_service "caddy" {
   name        = "caddy"
+  running     = true
   reloaded_by = file.caddyfile
   depends_on  = apt_package.caddy
 }

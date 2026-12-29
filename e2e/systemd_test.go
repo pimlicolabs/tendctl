@@ -121,6 +121,8 @@ func sleepService(h *host, name, sleep string) *graph.Graph {
 	src := "systemd_service \"s\" {\n  name = \"" + name + "\"\n"
 	if sleep != "" {
 		src += "  unit_file = <<-EOT\n    [Service]\n    ExecStart=/usr/bin/sleep " + sleep + "\n    [Install]\n    WantedBy=multi-user.target\n  EOT\n"
+	} else {
+		src += "  running = true\n"
 	}
 	return h.graph(src + "}\n")
 }
@@ -213,7 +215,7 @@ func TestSystemdUnitFileDroppedIsTends(t *testing.T) {
 		h.fixture("true", "systemctl disable --now tend-kept 2>/dev/null; rm -f "+file+"; systemctl daemon-reload")
 		h.unit("/usr/lib/systemd/system/tend-other.service", "10003")
 		service := func(name, lifecycle string) *graph.Graph {
-			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  lifecycle {\n    " + lifecycle + "\n  }\n}\n")
+			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  running = true\n  lifecycle {\n    " + lifecycle + "\n  }\n}\n")
 		}
 		runs := func(want string) {
 			t.Helper()
@@ -276,7 +278,8 @@ func TestSystemdUnitFileForgotten(t *testing.T) {
 		h.apply(sleepService(h, "tend-handed", "10001"))
 		g := h.graph(`
 systemd_service "s" {
-  name = "tend-handed"
+  name    = "tend-handed"
+  running = true
 }
 
 file "unit" {
@@ -437,7 +440,8 @@ file "unit" {
 `
 		service := `
 systemd_service "s" {
-  name = "tend-outlined"
+  name    = "tend-outlined"
+  running = true
 }
 `
 		for _, tc := range []struct{ name, byHand string }{
@@ -512,6 +516,7 @@ exec "reload" {
 		service := `
 systemd_service "s" {
   name       = "tend-between"
+  running    = true
   depends_on = [exec.reload]
 }
 `
@@ -588,7 +593,10 @@ systemd_service "s" {
 		// A failure after the service leaves no removal of the file pending, which
 		// would delete it once the service no longer has the text.
 		h.fails(h.graph(withText(other, "")+prepare("systemd_service.s")), "exec.prepare")
-		if got := summary(h.apply(h.graph(`systemd_service "s" { name = "tend-between" }`))); got != "" || !h.exists(path) || sleeping(h, "tend-between") != "10002" {
+		if got := summary(h.apply(h.graph(`systemd_service "s" {
+  name    = "tend-between"
+  running = true
+}`))); got != "" || !h.exists(path) || sleeping(h, "tend-between") != "10002" {
 			t.Fatalf("without the text: %s, sleeps for %q", got, sleeping(h, "tend-between"))
 		}
 	})
@@ -873,6 +881,7 @@ file "conf" {
 
 systemd_service "s" {
   name         = "` + unit + `"
+  running      = true
   restarted_by = [` + sources + `]
 }`)
 			if got := attrSorted(summary(h.apply(g))); got != changes {
@@ -933,8 +942,9 @@ func TestUserService(t *testing.T) {
 		}
 		g := h.graph(`
 systemd_service "mine" {
-  name = "tend-user"
-  user = "tend-linger"
+  name    = "tend-user"
+  running = true
+  user    = "tend-linger"
 }`)
 		if got := summary(h.apply(g)); got != "systemd_service.mine:create" {
 			t.Fatalf("got %s", got)
@@ -953,6 +963,7 @@ file "conf" {
 
 systemd_service "mine" {
   name         = "tend-user"
+  running      = true
   user         = "tend-linger"
   restarted_by = file.conf
 }`)
@@ -975,6 +986,7 @@ file "drop_in" {
 
 systemd_service "mine" {
   name         = "tend-user"
+  running      = true
   user         = "tend-linger"
   restarted_by = file.drop_in
 }`))
@@ -1006,6 +1018,7 @@ file "unit" {
 
 systemd_service "mine" {
   name         = "tend-user"
+  running      = true
   user         = "tend-linger"
   restarted_by = file.unit
 }`)
@@ -1218,13 +1231,13 @@ func TestSystemdServiceIgnoredState(t *testing.T) {
 		step(ignoredService(h, both, "6", "10004", "enabled = false"), "", "disabled inactive")
 		step(ignoredService(h, both, "6", "10004", "enabled = true"), update, "enabled inactive")
 		h.sh("systemctl disable tend-ignored 2>/dev/null; systemctl start tend-ignored")
-		step(ignoredService(h, both, "6", "10004", "running = false"), update, "disabled inactive")
+		step(ignoredService(h, both, "6", "10004", "enabled = true\n  running = false"), update, "disabled inactive")
 
 		// running = false, and started by hand.
 		h.sh("systemctl start tend-ignored")
-		step(ignoredService(h, both, "6", "10005", "running = false"), update, "disabled active 10005")
+		step(ignoredService(h, both, "6", "10005", "enabled = true\n  running = false"), update, "disabled active 10005")
 		old = pid()
-		step(ignoredService(h, both, "7", "10005", "running = false"), trigger, "disabled active 10005")
+		step(ignoredService(h, both, "7", "10005", "enabled = true\n  running = false"), trigger, "disabled active 10005")
 		if pid() == old {
 			t.Fatal("not restarted")
 		}
@@ -1544,7 +1557,7 @@ func TestSystemdServiceNothingToEnable(t *testing.T) {
 		write(linkedDir+"tend-linked.service", "")
 		h.sh("ln -s " + linkedDir + "tend-linked.service /etc/systemd/system/ && systemctl daemon-reload")
 		without := func(name, extra string) *graph.Graph {
-			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  " + extra + "\n}")
+			return h.graph("systemd_service \"s\" {\n  name = \"" + name + "\"\n  running = true\n  " + extra + "\n}")
 		}
 
 		for what, g := range map[string]func(extra string) (*graph.Graph, string){
@@ -1658,7 +1671,7 @@ symlink "boot" {
 		h.unit(vendor+"tend-given.service", "10001")
 		h.sh("sed -i '/Install/,$d' " + vendor + "tend-given.service && systemctl daemon-reload")
 		given := func(extra string) string {
-			return "systemd_service \"s\" {\n  name = \"tend-given\"\n  " + extra + "\n}\n"
+			return "systemd_service \"s\" {\n  name = \"tend-given\"\n  running = true\n  " + extra + "\n}\n"
 		}
 		nothingToEnable(h, h.graph(given("")), "tend-given.service")
 		// Something of which tend does not know what it does gives it one, as a new
@@ -1690,6 +1703,7 @@ file "unit" {
 
 systemd_service "s" {
   name         = "tend-hidden"
+  running      = true
   restarted_by = file.unit
 }`))
 
@@ -1699,7 +1713,7 @@ systemd_service "s" {
 		h.fixture("printf '[Unit]\\nWants=tend-late.service\\n[Service]\\nExecStart=/usr/bin/sleep infinity\\n' > "+dir+"tend-early.service",
 			"systemctl stop tend-early; rm -f "+dir+"tend-early.service; systemctl daemon-reload")
 		h.sh("cd " + vendor + " && mv tend-late.service tend-late && systemctl daemon-reload && systemctl start tend-early && mv tend-late tend-late.service")
-		enabled("a unit that systemd took for missing", "tend-late", h.graph("systemd_service \"s\" {\n  name = \"tend-late\"\n}"))
+		enabled("a unit that systemd took for missing", "tend-late", h.graph("systemd_service \"s\" {\n  name = \"tend-late\"\n  running = true\n}"))
 
 		// An instance that a package's link starts is static, and a unit with an
 		// alias made by hand indirect. Both have a target, for which tend enables them.
@@ -1711,8 +1725,8 @@ systemd_service "s" {
 		if got := h.sh("systemctl is-enabled tend-given@1 tend-named"); got != "static\nindirect\n" {
 			t.Errorf("systemd calls them %q", got)
 		}
-		enabled("a static instance", "tend-given@1", h.graph("systemd_service \"s\" {\n  name = \"tend-given@1\"\n}"))
-		enabled("an indirect unit", "tend-named", h.graph("systemd_service \"s\" {\n  name = \"tend-named\"\n}"))
+		enabled("a static instance", "tend-given@1", h.graph("systemd_service \"s\" {\n  name = \"tend-given@1\"\n  running = true\n}"))
+		enabled("an indirect unit", "tend-named", h.graph("systemd_service \"s\" {\n  name = \"tend-named\"\n  running = true\n}"))
 
 		// A unit file linked from elsewhere, and one enabled until the next boot.
 		linkedUnits(h)
@@ -1723,8 +1737,8 @@ systemd_service "s" {
 		if got := h.sh("systemctl is-enabled tend-linked tend-runtime || true"); got != "linked\nenabled-runtime\n" {
 			t.Errorf("systemd calls them %q", got)
 		}
-		enabled("a linked unit", "tend-linked", h.graph("systemd_service \"s\" {\n  name = \"tend-linked\"\n}"))
-		enabled("a unit enabled until the next boot", "tend-runtime", h.graph("systemd_service \"s\" {\n  name = \"tend-runtime\"\n}"))
+		enabled("a linked unit", "tend-linked", h.graph("systemd_service \"s\" {\n  name = \"tend-linked\"\n  running = true\n}"))
+		enabled("a unit enabled until the next boot", "tend-runtime", h.graph("systemd_service \"s\" {\n  name = \"tend-runtime\"\n  running = true\n}"))
 	})
 }
 
@@ -1744,6 +1758,7 @@ file "unit" {
 
 systemd_service "s" {
   name       = "tend-install"
+  running    = true
   depends_on = [file.unit]
 }`)
 		}
@@ -1771,6 +1786,7 @@ symlink "unit" {
 
 systemd_service "s" {
   name       = "tend-linked"
+  running    = true
   depends_on = [symlink.unit]
 }`)
 		if err := mountApplyErr(h, linked); err == nil || !strings.Contains(err.Error(), nothingToEnableText("tend-linked.service")) {
@@ -1807,7 +1823,7 @@ func TestSystemdUnitFileDroppedNothingToEnable(t *testing.T) {
 		h.unit(vendor, "10002")
 		h.sh("sed -i '/Install/,$d' " + vendor + " && systemctl daemon-reload")
 		h.apply(installService(h, "10001", "", "WantedBy=multi-user.target"))
-		h.apply(h.graph("systemd_service \"s\" {\n  name = \"tend-install\"\n}"))
+		h.apply(h.graph("systemd_service \"s\" {\n  name = \"tend-install\"\n  running = true\n}"))
 		h.apply(h.graph(""))
 		if got := installLinks(h) + serviceState(h, "tend-install"); got != "static active 10002" {
 			t.Errorf("the package's unit: %q", got)
@@ -1853,6 +1869,7 @@ file "limit" {
 
 systemd_service "s" {
   name         = "tend-other"
+  running      = true
   restarted_by = [file.unit, file.limit]
 }`)
 		}
@@ -1887,6 +1904,9 @@ func otherInstall(h *host) func(how, install, dropIn string) *graph.Graph {
 	h.t.Helper()
 	h.fixture("true", "systemctl disable --now tend-install 2>/dev/null; rm -rf "+unit+" "+unit+".d; find /etc/systemd/system -lname '*tend-install*' -delete; systemctl daemon-reload")
 	return func(how, install, dropIn string) *graph.Graph {
+		if !strings.Contains(how, "running = ") {
+			how = "running = true\n  " + how
+		}
 		return h.graph(`
 file "unit" {
   path    = "` + unit + `"
@@ -1946,8 +1966,8 @@ func TestSystemdServiceInstallOfAnother(t *testing.T) {
 		installStep(h, cfg(restarted, "", "[Install]"), update, graphicalLink, "enabled active 10001")
 
 		// One that is only started at boot, not kept running, gets them too.
-		installStep(h, cfg("running = false\n  "+restarted, "WantedBy=multi-user.target", "[Install]"), "file.unit:update systemd_service.s:update", multiUserLink, "enabled inactive")
-		installStep(h, cfg("running = false\n  "+restarted, "WantedBy=graphical.target", "[Install]"), update, graphicalLink, "enabled inactive")
+		installStep(h, cfg("enabled = true\n  running = false\n  "+restarted, "WantedBy=multi-user.target", "[Install]"), "file.unit:update systemd_service.s:update", multiUserLink, "enabled inactive")
+		installStep(h, cfg("enabled = true\n  running = false\n  "+restarted, "WantedBy=graphical.target", "[Install]"), update, graphicalLink, "enabled inactive")
 
 		// Whether and where it is enabled is not tend's.
 		ignored := restarted + "\n  lifecycle {\n    ignore_changes = [\"enabled\"]\n  }"
@@ -1978,7 +1998,7 @@ func TestSystemdServiceInstallOfAnother(t *testing.T) {
 		}
 		installStep(h, moved, "systemd_service.s:update", graphicalLink, "enabled active 10001")
 		// As a reload does.
-		installStep(h, cfg(reloaded+"\n  running = false", "WantedBy=multi-user.target", "[Install]"), "file.unit:update systemd_service.s:update", multiUserLink, "enabled inactive")
+		installStep(h, cfg(reloaded+"\n  enabled = true\n  running = false", "WantedBy=multi-user.target", "[Install]"), "file.unit:update systemd_service.s:update", multiUserLink, "enabled inactive")
 		h.apply(h.graph(""))
 	})
 }
@@ -2015,7 +2035,7 @@ func TestSystemdServiceInstallLeavesOthers(t *testing.T) {
 		h.unit(unit, "10001")
 		h.fixture("printf 'Alias=tend-install-alias.service\\nAlso=tend-install-also.service\\n' >> "+unit+" && systemctl daemon-reload && systemctl enable --now tend-install 2>/dev/null",
 			"rm -f "+alias)
-		g := h.graph("systemd_service \"s\" {\n  name = \"tend-install\"\n}")
+		g := h.graph("systemd_service \"s\" {\n  name = \"tend-install\"\n  running = true\n}")
 		check := func(what, links, aliasOf string) {
 			t.Helper()
 			h.apply(g)
@@ -2092,6 +2112,7 @@ exec "package" {
 
 systemd_service "s" {
   name         = "` + k.name + `"
+  running      = true
   restarted_by = exec.package
 }`)
 			}
@@ -2148,7 +2169,8 @@ file "` + name + `" {
 			service := func(sources string) string {
 				return `
 systemd_service "s" {
-  name = "tend-install-alias"
+  name    = "tend-install-alias"
+  running = true
   ` + k.by + ` = [` + sources + `]
   ` + k.attrs + `
 }`
@@ -2207,6 +2229,7 @@ systemd_service "x" {
 			return `
 systemd_service "y" {
   name       = "tend-install-alias"
+  running    = true
   depends_on = [` + depends + `]
 }`
 		}
@@ -2560,6 +2583,7 @@ systemctl daemon-reload; systemctl start tend-own.service`,
 		g := h.graph(`
 systemd_service "socket" {
   name    = "tend-own.socket"
+  running = true
   enabled = false
 }`)
 		for i := range 3 {
@@ -2583,6 +2607,7 @@ systemd_service "socket" {
 systemd_service "socket" {
   name    = "tend-own-pkg.socket"
   enabled = false
+  running = true
 ` + unitFile + `
 }`)
 		}
@@ -2621,6 +2646,7 @@ file "unit" {
 
 systemd_service "socket" {
   name         = "tend-next.socket"
+  running      = true
   restarted_by = file.unit
 }`)
 		}
@@ -2674,7 +2700,8 @@ systemd_service "socket" {
 		hiding := func(unitFile string) *graph.Graph {
 			return h.graph(`
 systemd_service "socket" {
-  name = "tend-next-pkg.socket"
+  name    = "tend-next-pkg.socket"
+  running = true
 ` + unitFile + `
 }`)
 		}
@@ -2910,6 +2937,7 @@ file "conf" {
 
 systemd_service "mine" {
   name         = "tend-user.socket"
+  running      = true
   user         = "tend-linger"
   restarted_by = file.conf
 }`)
@@ -2946,8 +2974,9 @@ file "conf" {
 }
 
 systemd_service "mine" {
-  name         = "tend-user"
-  user         = "tend-linger"
+  name    = "tend-user"
+  running = true
+  user    = "tend-linger"
   ` + argument + ` = file.conf
   ` + extra + `
   lifecycle {

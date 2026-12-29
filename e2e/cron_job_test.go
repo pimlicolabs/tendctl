@@ -151,6 +151,7 @@ file "root_canary" {
 			src += `
 systemd_service "cron" {
   name       = "` + unit + `"
+  running    = true
   depends_on = [apt_package.cron, dnf_package.cronie]
 }
 `

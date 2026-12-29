@@ -168,6 +168,7 @@ apt_package "supervisor" {
 
 systemd_service "supervisord" {
   name       = host.os.family == "debian" ? "supervisor" : "supervisord"
+  running    = true
   depends_on = [apt_package.supervisor, dnf_package.supervisor]
 }
 

@@ -140,6 +140,7 @@ symlink "snap" {
 }
 systemd_service "snapd" {
   name       = "snapd.socket"
+  running    = true
   depends_on = [apt_package.snapd, dnf_package.snapd]
 }
 snap_package "hello" {
@@ -497,7 +498,8 @@ func TestSnapPackageAdoptedWithoutSnapd(t *testing.T) {
 		h.fixture("systemctl stop snapd.socket snapd.service", "systemctl start snapd.socket")
 		g := h.graph(`
 systemd_service "snapd" {
-  name = "snapd.socket"
+  name    = "snapd.socket"
+  running = true
 }
 snap_package "hello" {
   name       = "hello-world"

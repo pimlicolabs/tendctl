@@ -40,7 +40,7 @@ func provision(ctx context.Context, site site) error {
 		"content": caddyfile(site),
 	})
 	caddy, err := graph.New("systemd_service", "caddy",
-		map[string]any{"name": "caddy"})
+		map[string]any{"name": "caddy", "running": true})
 	if err != nil {
 		return err
 	}

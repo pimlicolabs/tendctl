@@ -69,7 +69,7 @@ func TestTestNeedsSystemd(t *testing.T) {
 	const says = ": a container of tend test does not run systemd\n" +
 		"Check this config on a real host: tend apply, then tend plan --detailed-exitcode"
 	service := func(name, more string) string {
-		return "systemd_service \"" + name + "\" {\n  name = \"" + name + "\"\n" + more + "}\n"
+		return "systemd_service \"" + name + "\" {\n  name = \"" + name + "\"\n  running = true\n" + more + "}\n"
 	}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

@@ -4,6 +4,7 @@ apt_package "supervisor" {
 
 systemd_service "supervisor" {
   name       = "supervisor"
+  running    = true
   depends_on = apt_package.supervisor
 }
 

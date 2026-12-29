@@ -45,6 +45,7 @@ file "site" {
 }
 systemd_service "nginx" {
   name        = "nginx"
+  running     = true
   reloaded_by = file.site
   depends_on  = [` + pkg + `.nginx]
 }`)

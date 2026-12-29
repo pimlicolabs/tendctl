@@ -231,6 +231,7 @@ file "a" {
 }
 systemd_service "s" {
   name         = "ssh"
+  running      = true
   restarted_by = [apt_package.tools["nope"]]
 }`, nil, `refers to apt_package.tools["nope"], which does not exist`},
 		"triggers a missing instance": {`file "a" {
@@ -241,6 +242,7 @@ systemd_service "s" {
 systemd_service "s" {
   for_each = toset(["ssh"])
   name     = each.value
+  running  = true
 }`, nil, `refers to systemd_service.s["nope"], which does not exist`},
 	}
 	for name, tc := range cases {
@@ -385,6 +387,7 @@ file "c" {
 }
 systemd_service "s" {
   name         = "ssh"
+  running      = true
   restarted_by = [apt_package.a, file.b, apt_package.tools["htop"]]
 }
 `})
@@ -432,15 +435,18 @@ func TestTriggers(t *testing.T) {
 	const services = `
 systemd_service "s" {
   name         = "ssh"
+  running      = true
   restarted_by = [file.listed]
 }
 systemd_service "each" {
   for_each = toset(["a", "b"])
   name     = each.value
+  running  = true
 }
 systemd_service "off" {
-  when = false
-  name = "off"
+  when    = false
+  name    = "off"
+  running = true
 }
 file "listed" {
   path    = "/listed"
@@ -721,6 +727,7 @@ apt_package "tools" {
 
 systemd_service "caddy" {
   name         = "caddy"
+  running      = true
   restarted_by = [file.site]
 }
 

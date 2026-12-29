@@ -118,7 +118,8 @@ directory "sites" {
 }
 
 systemd_service "caddy" {
-  name = "caddy"
+  name    = "caddy"
+  running = true
 }
 
 output "sites_dir" {

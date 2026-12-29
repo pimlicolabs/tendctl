@@ -6,6 +6,7 @@ apt_package "redis" {
 
 systemd_service "redis" {
   name       = "redis-server"
+  running    = true
   depends_on = apt_package.redis
 }
 
