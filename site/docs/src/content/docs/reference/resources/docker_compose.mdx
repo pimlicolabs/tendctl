@@ -24,7 +24,10 @@ config has to declare.
 ## Example
 
 ```hcl
-provider "docker" {}
+provider "docker" {
+  source  = "github.com/pimlicolabs/tendctl/docker"
+  version = "0.1.0"
+}
 
 file "compose" {
   path    = "/srv/app/compose.yaml"

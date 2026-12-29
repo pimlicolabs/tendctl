@@ -15,6 +15,9 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/fleet"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
@@ -128,7 +131,7 @@ func (f *flags) openFleet(saved *fleet.SavedPlan) (*fleet.Run, error) {
 	return fleet.Open(hosts, f.fleetOptions(binary, providers)), nil
 }
 
-func (f *flags) fleetOptions(binary target.AgentBinary, providers target.Providers) fleet.Options {
+func (f *flags) fleetOptions(binary target.AgentBinary, providers *provider.Releases) fleet.Options {
 	return fleet.Options{
 		Binary:       binary,
 		Providers:    providers,
@@ -278,7 +281,7 @@ func (f *flags) validateFleet(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		c, diags := h.Config(nil, providers)
+		c, diags := h.Config(nil, providers.Types(ctx))
 		res := &fleet.Result{Host: h, Diags: diags, Files: c.Files}
 		if diags.HasErrors() {
 			res.Err = fleet.ErrConfig
@@ -323,7 +326,7 @@ func hostsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			results, vars := variablesOf(hosts, providers)
+			results, vars := variablesOf(hosts, providers.Types(cmd.Context()))
 			renderDetails(os.Stdout, results, vars, f.reveal, terminalWidth(os.Stdout))
 			if bad := failed(results); len(bad) > 0 {
 				fmt.Println() // the error is not about the last host
@@ -343,7 +346,7 @@ func hostsCmd() *cobra.Command {
 // variablesOf evaluates the variables of each host's config without connecting
 // to it. A host has failed when not every one got a value. Other errors of its
 // config change nothing in what it gets.
-func variablesOf(hosts []*fleet.Host, providers target.Providers) ([]*fleet.Result, map[*fleet.Host][]config.Variable) {
+func variablesOf(hosts []*fleet.Host, providers func(graph.Provider) (resource.Registry, error)) ([]*fleet.Result, map[*fleet.Host][]config.Variable) {
 	var results []*fleet.Result
 	vars := map[*fleet.Host][]config.Variable{}
 	for _, h := range hosts {

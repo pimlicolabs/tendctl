@@ -4,16 +4,17 @@ package target
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
-	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -58,51 +59,49 @@ type Target interface {
 type Local struct {
 	// StateDir defaults to state.DefaultDir.
 	StateDir string
-	// Providers finds the providers that graphs name.
-	Providers Providers
+	// Providers finds the providers that graphs declare.
+	Providers *provider.Releases
 	// Reveal is engine.Engine.Reveal.
 	Reveal bool
 }
 
-// Providers are the releases of providers, by name.
-type Providers map[string]*provider.Release
-
-// Types gives the types of the provider called name. It is what
-// config.Options.Providers takes.
-func (p Providers) Types(name string) (resource.Registry, error) {
-	if r := p[name]; r != nil {
-		return r.Types()
-	}
-	return nil, fmt.Errorf("say where it is with --provider %s=<directory>", name)
-}
-
-// binaries returns the binaries of the providers g names, for a host.
-func (p Providers) binaries(g *graph.Graph, goos, goarch string) ([]provider.Binary, error) {
+// binaries returns the binaries of the providers that g declares, for a host.
+func binaries(ctx context.Context, releases *provider.Releases, g *graph.Graph, goos, goarch string) ([]provider.Binary, error) {
 	var out []provider.Binary
-	for _, name := range g.Providers {
-		r := p[name]
-		if r == nil {
-			return nil, fmt.Errorf("the config needs the provider %s, which was not given", name)
+	for _, p := range g.Providers {
+		r, err := releases.Open(ctx, p)
+		if err != nil {
+			return nil, fmt.Errorf("provider %s: %w", p.Name, err)
 		}
-		path, err := r.Binary(goos, goarch)
+		path, err := r.Binary(ctx, goos, goarch)
+		if errors.Is(err, provider.ErrNoBinary) && !needs(g, r) {
+			continue // such as on a Mac, where a when leaves its resources out
+		}
 		if err != nil {
 			return nil, err
 		}
 		bin, err := os.ReadFile(path)
 		if err != nil {
-			return nil, fmt.Errorf("provider %s: %w", name, err)
+			return nil, fmt.Errorf("provider %s: %w", p.Name, err)
 		}
-		out = append(out, provider.Binary{Name: name, SHA256: provider.Sum(bin), Path: path})
+		out = append(out, provider.Binary{Name: p.Name, SHA256: provider.Sum(bin), Path: path})
 	}
 	return out, nil
 }
 
-func (l *Local) engine(g *graph.Graph, onEvent func(engine.Event)) (*engine.Engine, error) {
+// needs reports whether g has a resource of one of the types of r.
+func needs(g *graph.Graph, r *provider.Release) bool {
+	return slices.ContainsFunc(g.Resources, func(res graph.Resource) bool {
+		return slices.ContainsFunc(r.Schema.Types, func(t provider.Type) bool { return t.Name == res.Type })
+	})
+}
+
+func (l *Local) engine(ctx context.Context, g *graph.Graph, onEvent func(engine.Event)) (*engine.Engine, error) {
 	dir := l.StateDir
 	if dir == "" {
 		dir = state.DefaultDir
 	}
-	bins, err := l.Providers.binaries(g, runtime.GOOS, runtime.GOARCH)
+	bins, err := binaries(ctx, l.Providers, g, runtime.GOOS, runtime.GOARCH)
 	if err == nil {
 		err = hostenv.Set()
 	}
@@ -114,7 +113,7 @@ func (l *Local) Facts(ctx context.Context) (facts.Facts, error) { return facts.G
 
 // Plan implements Target.
 func (l *Local) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
-	e, err := l.engine(g, nil)
+	e, err := l.engine(ctx, g, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +123,7 @@ func (l *Local) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) 
 // Apply implements Target. Next to an error it returns the plan that it made,
 // if it came to make one.
 func (l *Local) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
-	e, err := l.engine(g, onEvent)
+	e, err := l.engine(ctx, g, onEvent)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +132,7 @@ func (l *Local) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan
 
 // Import implements Target.
 func (l *Local) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error) {
-	e, err := l.engine(g, nil)
+	e, err := l.engine(ctx, g, nil)
 	if err != nil {
 		return nil, err
 	}

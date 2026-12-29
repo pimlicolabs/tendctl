@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
@@ -20,6 +21,9 @@ import (
 // lists carry no values, unlike references from attributes, which stay errors.
 func (l *loader) graph() *graph.Graph {
 	g := &graph.Graph{}
+	for _, name := range slices.Sorted(maps.Keys(l.providers)) {
+		g.Providers = append(g.Providers, l.providers[name].Provider)
+	}
 	// The graph has one direction: what something triggers is triggered by it.
 	l.addTriggers(l.root.frames[0], l.root)
 	l.addResources(g, l.root.frames[0], l.root)
@@ -81,9 +85,6 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 				g.Resources = append(g.Resources, r.Resource)
 				if r.unsure || f.optional() {
 					l.unsure[r.Address()] = true
-				}
-				if p := l.providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
-					g.Providers = append(g.Providers, p)
 				}
 			}
 		case *moduleCall:

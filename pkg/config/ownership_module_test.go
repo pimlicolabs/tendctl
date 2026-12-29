@@ -280,7 +280,7 @@ removed {
 // A type of a provider that a module declares can be named in removed.
 func TestRemovedTypeOfAModulesProvider(t *testing.T) {
 	loaded(t, map[string]string{
-		"config/main.hcl":   "module \"m\" { source = \"./m\" }\nremoved {\n from = module.m.acme_thing.old\n on_remove = \"forget\"\n}",
-		"config/m/main.hcl": "provider \"acme\" {}",
+		"config/main.hcl":   "provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nmodule \"m\" { source = \"./m\" }\nremoved {\n from = module.m.acme_thing.old\n on_remove = \"forget\"\n}",
+		"config/m/main.hcl": "provider \"acme\" { source = \"github.com/acme/tend-acme\" }",
 	}, Options{Facts: &facts.Facts{}, Providers: testProviders(t)})
 }

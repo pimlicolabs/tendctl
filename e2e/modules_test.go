@@ -839,7 +839,7 @@ file "x" {
 func TestModuleWithAProvider(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		install := postgresInstall(h)
-		const provider = "provider \"postgres\" {}\n"
+		provider := provided("postgres")
 		role := func(name string) string {
 			return "postgres_role \"app\" {\n  name     = " + name + "\n  createdb = true\n}\n"
 		}

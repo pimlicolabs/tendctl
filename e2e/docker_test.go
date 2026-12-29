@@ -127,7 +127,7 @@ func takes(p *engine.Plan, addr string) string {
 	return "no change of " + addr
 }
 
-const dockerProvider = "provider \"docker\" {}\n"
+var dockerProvider = provided("docker")
 
 func TestDockerContainer(t *testing.T) {
 	onHosts(t, dockerHosts, func(t *testing.T, h *host) {

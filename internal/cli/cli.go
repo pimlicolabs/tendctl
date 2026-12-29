@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -100,6 +101,8 @@ type flags struct {
 	stateDir  string
 	agentBins []string
 	providers []string
+	// found is what releases returns.
+	found *provider.Releases
 
 	fleet     string
 	on        []string
@@ -119,7 +122,7 @@ func (f *flags) addConfig(cmd *cobra.Command) {
 }
 
 func (f *flags) addProvider(cmd *cobra.Command) {
-	cmd.Flags().StringArrayVar(&f.providers, "provider", nil, "directory with the release of a provider that the config declares: --provider name=./dir")
+	cmd.Flags().StringArrayVar(&f.providers, "provider", nil, "use a provider from this directory, such as one that you built, in place of the release that the config declares: --provider name=./dir")
 }
 
 func (f *flags) addTarget(cmd *cobra.Command) {
@@ -171,9 +174,18 @@ func (f *flags) varMap() (map[string]string, error) {
 	return m, nil
 }
 
-// releases opens the providers the flags name.
-func (f *flags) releases() (target.Providers, error) {
-	out := target.Providers{}
+// releases returns what finds the providers of configs: those that the flags
+// name are used in place of what a config declares.
+func (f *flags) releases() (*provider.Releases, error) {
+	if f.found != nil {
+		return f.found, nil
+	}
+	out := &provider.Releases{
+		Overrides: map[string]*provider.Release{},
+		// As GitHub's own command does.
+		GitHubToken: cmp.Or(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN")),
+		Log:         func(line string) { fmt.Fprintln(os.Stderr, line) },
+	}
 	for _, p := range f.providers {
 		name, dir, ok := strings.Cut(p, "=")
 		if !ok {
@@ -183,8 +195,9 @@ func (f *flags) releases() (target.Providers, error) {
 		if err != nil {
 			return nil, fmt.Errorf("--provider %s: %w", name, err)
 		}
-		out[name] = r
+		out.Overrides[name] = r
 	}
+	f.found = out
 	return out, nil
 }
 
@@ -237,8 +250,8 @@ func (f *flags) target() (target.Target, error) {
 }
 
 // load evaluates the config; nil facts only checks it.
-func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
-	res, err := f.result(fs)
+func (f *flags) load(ctx context.Context, fs *facts.Facts) (*graph.Graph, error) {
+	res, err := f.result(ctx, fs)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +259,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 }
 
 // result is load, with what else is known about the config.
-func (f *flags) result(fs *facts.Facts) (*config.Result, error) {
+func (f *flags) result(ctx context.Context, fs *facts.Facts) (*config.Result, error) {
 	vars, err := f.varMap()
 	if err != nil {
 		return nil, err
@@ -256,7 +269,7 @@ func (f *flags) result(fs *facts.Facts) (*config.Result, error) {
 		return nil, err
 	}
 	if f.one != nil {
-		res, diags := f.one.Config(fs, providers)
+		res, diags := f.one.Config(fs, providers.Types(ctx))
 		printDiags(res.Files, diags)
 		if diags.HasErrors() {
 			return nil, &exitError{code: 1, msg: f.one.Name + ": " + fleet.ErrConfig.Error()}
@@ -269,7 +282,7 @@ func (f *flags) result(fs *facts.Facts) (*config.Result, error) {
 			env[strings.TrimPrefix(name, "TEND_VAR_")] = val
 		}
 	}
-	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, EnvVars: env, Facts: fs, Registry: resources.Registry(), Providers: providers.Types})
+	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, EnvVars: env, Facts: fs, Registry: resources.Registry(), Providers: providers.Types(ctx)})
 	var files map[string]*hcl.File
 	if res != nil {
 		files = res.Files

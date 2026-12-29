@@ -1,4 +1,7 @@
-provider "postgres" {}
+provider "postgres" {
+  source  = "github.com/pimlicolabs/tendctl/postgres"
+  version = "0.1.0"
+}
 
 postgres_role "readers" {
   name  = "readers"

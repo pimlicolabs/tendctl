@@ -454,10 +454,10 @@ func TestOpenRelease(t *testing.T) {
 	if string(got) != string(want) {
 		t.Errorf("the schema of the type is\n%s, want\n%s", got, want)
 	}
-	if _, err := r.Binary("linux", "riscv64"); err == nil || !strings.Contains(err.Error(), "no binary for linux/riscv64") {
+	if _, err := r.Binary(t.Context(), "linux", "riscv64"); err == nil || !strings.Contains(err.Error(), "no binary for linux/riscv64") {
 		t.Errorf("a missing binary: %v", err)
 	}
-	if _, err := r.Binary("darwin", "arm64"); err == nil || !strings.Contains(err.Error(), `the provider fake does not work on macOS: guard its resources with when = host.os.family != "macos"`) {
+	if _, err := r.Binary(t.Context(), "darwin", "arm64"); err == nil || !strings.Contains(err.Error(), `the provider fake does not work on macOS: guard its resources with when = host.os.family != "macos"`) {
 		t.Errorf("a binary for macOS: %v", err)
 	}
 	if _, err := OpenRelease("other", dir); err == nil {

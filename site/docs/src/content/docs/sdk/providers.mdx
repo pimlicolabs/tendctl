@@ -56,7 +56,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/tend-redis-linux-amd64 .
 Its config installs Redis, and makes a user and a library in it:
 
 ```hcl title="examples/sdk/provider-redis/config/main.hcl"
-provider "redis" {}
+provider "redis" {
+  source = "../dist"
+}
 
 apt_package "redis" {
   name = "redis-server"
@@ -90,7 +92,7 @@ redis_user "app" {
 
 ```sh
 export APP_REDIS_PASSWORD=...
-tend apply -c config/ --provider redis=dist --host you@server
+tend apply -c config/ --host you@server
 ```
 
 A second plan is empty. Then somebody gives the user more rights by hand, and the next one
@@ -534,7 +536,8 @@ and prints no `schema.json`.
 
 ## What a build has
 
-`--provider` takes a directory with these files:
+A build is a directory with these files, which a config names as the `source` of the
+provider:
 
 ```text
 dist/
@@ -552,23 +555,46 @@ A provider imports only `pkg/provider` and `pkg/resource` of tend. Those of tend
 in `providers/<name>` in its repository, where `scripts/build-provider <name> <directory>`
 makes this directory.
 
-## Build it for your tend
+## Which tend it works with
 
-tend and a provider talk in a protocol with a number, `provider.Protocol`. The number
-is in `schema.json`, and both sides must have the same one:
+tend and a provider talk in a protocol with a number, `provider.Protocol`, which is in
+`schema.json`. A tend works with the providers of its own protocol and of some older ones,
+down to `provider.OldestProtocol`. So a provider goes on working when people upgrade tend,
+until a release of tend raises the oldest protocol, which its notes say:
 
 ```text wrap
-Error: --provider redis: it is too old for this tend: it speaks protocol 5, and this tend 6
+Error: provider redis: it is too old for this tend, which needs a newer release of it: it speaks protocol 5, and this tend 6
 ```
 
-tend supports no older protocols, and any release can raise the number. So build a provider
-from the release, or the commit, that your `tend` is from, and build it again when you
-upgrade tend.
+A provider needs a tend that knows its protocol. So build it with the oldest version of
+`github.com/pimlicolabs/tendctl` that has what you use, not with the newest.
+
+:::caution[Before version 1]
+The protocol and the Go packages still change, and a release of tend can end the support of
+the older protocols. Expect to build your provider again from time to time.
+:::
 
 The host keeps the program that last applied something, to be able to remove that after
 the provider left the config. A new build takes over at the next apply, and works with what
 the old one stored. Without a `Retirer`, it cannot delete a thing whose stored spec has an
 attribute that you dropped.
+
+## Publish it
+
+Release the files of the directory on GitHub, together with a `SHA256SUMS`, and people can
+name your repository as the source:
+
+```sh
+(cd dist && sha256sum schema.json tend-redis-* > SHA256SUMS)
+gh release create v0.1.0 dist/*
+```
+
+Their configs then have `source = "github.com/acme/tend-redis"`, the `version` and the
+`sha256` of the release, which is that of `SHA256SUMS`. Put it in the release's notes. Never
+change the files of a release after that: tend refuses
+them then. A repository with several providers tags a release `redis/v0.1.0`, and its source
+is `github.com/acme/tools/redis`. [Other servers](/docs/guides/providers/#where-providers-come-from)
+work too.
 
 ## Test it
 
@@ -608,7 +634,7 @@ exec "redis" {
 ```
 
 ```text
-$ tend test -c test/ --provider redis=dist
+$ tend test -c test/
 ...
 Pass: applied, and a second plan is empty.
 ```

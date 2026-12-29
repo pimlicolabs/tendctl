@@ -154,13 +154,13 @@ trigger exec.reload (exec.reload), triggered by [file.config]
 as `tend -c` does, with [modules](/docs/guides/modules/), functions and templates:
 
 ```go title="examples/sdk/load/main.go"
-func load(dir string, vars map[string]string, providers target.Providers, host *facts.Facts) (*config.Result, error) {
+func load(ctx context.Context, dir string, vars map[string]string, providers *provider.Releases, host *facts.Facts) (*config.Result, error) {
 	result, diags := config.Load(config.Options{
 		Dirs:      []string{dir},
 		Vars:      vars,
 		Facts:     host,
 		Registry:  resources.Registry(),
-		Providers: providers.Types,
+		Providers: providers.Types(ctx),
 	})
 	hcl.NewDiagnosticTextWriter(os.Stderr, result.Files, 80, false).WriteDiagnostics(diags)
 	if diags.HasErrors() {
@@ -213,7 +213,7 @@ that goes. The graph is not complete then. Don't plan it.
 It is also how to find out what to ask a person for:
 
 ```go title="examples/sdk/load/main.go"
-result, err := load(dir, vars, providers, nil)
+result, err := load(ctx, dir, vars, providers, nil)
 if err != nil {
 	return err
 }
@@ -234,7 +234,7 @@ host, err := t.Facts(ctx)
 if err != nil {
 	return err
 }
-result, err := load(dir, vars, providers, &host)
+result, err := load(ctx, dir, vars, providers, &host)
 if err != nil {
 	return err
 }

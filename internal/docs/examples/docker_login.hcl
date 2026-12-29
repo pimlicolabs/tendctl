@@ -1,4 +1,7 @@
-provider "docker" {}
+provider "docker" {
+  source  = "github.com/pimlicolabs/tendctl/docker"
+  version = "0.1.0"
+}
 
 docker_login "ghcr" {
   registry = "ghcr.io"

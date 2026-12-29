@@ -231,6 +231,7 @@ type State struct {
 	Imports   map[string]string   `json:"imports,omitempty"`
 	Due       map[string]*Due     `json:"due,omitempty"`
 	Listed    map[string]Triggers `json:"listed,omitempty"`
+	Providers map[string]string   `json:"providers,omitempty"`
 	// contains filtered or unexported fields
 }
 ```
@@ -282,6 +283,14 @@ Due holds the trigger actions that are owed, by `"<type> <id>"` of the resource 
 #### `State.Listed`
 
 Listed holds, until an apply is done, what triggered the resources that one is to make, by their addresses: the record of what such a resource replaces can be gone before it has its own. A commit does not write it: Save does.
+
+</Attribute>
+
+<Attribute type="map[string]string">
+
+#### `State.Providers`
+
+Providers has the source of each provider that the config declared at the last apply, by its name.
 
 </Attribute>
 

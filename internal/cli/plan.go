@@ -32,7 +32,7 @@ func prepare(cmd *cobra.Command, f *flags) (target.Target, *graph.Graph, error) 
 		t.Close()
 		return nil, nil, err
 	}
-	g, err := f.load(&fs)
+	g, err := f.load(cmd.Context(), &fs)
 	if err != nil {
 		t.Close()
 		return nil, nil, err

@@ -39,7 +39,7 @@ func validateCmd() *cobra.Command {
 			} else if onFleet {
 				return f.validateFleet(cmd.Context())
 			}
-			if _, err := f.load(nil); err != nil {
+			if _, err := f.load(cmd.Context(), nil); err != nil {
 				return err
 			}
 			fmt.Println("The config is valid.")
@@ -192,7 +192,7 @@ func testCmd() *cobra.Command {
 			if err := f.pickOne(cmd); err != nil {
 				return err
 			}
-			checked, err := f.result(nil)
+			checked, err := f.result(ctx, nil)
 			if err != nil {
 				return err
 			}

@@ -236,7 +236,7 @@ type Options struct {
 	EnvVars   map[string]string
 	Fleet     *Fleet
 	Registry  resource.Registry
-	Providers func(name string) (resource.Registry, error)
+	Providers func(graph.Provider) (resource.Registry, error)
 	Facts     *facts.Facts
 }
 ```
@@ -283,11 +283,11 @@ Registry has the resource types that the config can use, and must be set: [`reso
 
 </Attribute>
 
-<Attribute type="func(name string) (resource.Registry, error)">
+<Attribute type="func(graph.Provider) (resource.Registry, error)">
 
 #### `Options.Providers`
 
-Providers gives the types of a provider that the config declares. Nil means there are none to declare.
+Providers gives the types of a provider that the config declares: [`provider.Releases.Types`](/docs/reference/go/provider/#releasestypes) finds and downloads it. Nil means there are none to declare.
 
 </Attribute>
 

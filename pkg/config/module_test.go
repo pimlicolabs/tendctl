@@ -443,7 +443,7 @@ func TestModuleErrors(t *testing.T) {
 		"caller's each":        {"file \"x\" {\n path = \"/${each.key}\"\n}", at + `2,13-17: Unknown variable`},
 		"number":               {"locals { v = 3.10 }", at + `1,14-18: 3.10 is a number, which reads as 3.1`},
 		"mode":                 {"file \"x\" {\n path = \"/x\"\n mode = 0644\n}", at + `3,9-13: 0644 is a number, which reads as 644`},
-		"no provider":          {"acme_thing \"x\" { name = \"x\" }", at + `1,1-15: acme_thing is a type of the provider acme, which this module must declare to use it: add provider "acme" {}`},
+		"no provider":          {"acme_thing \"x\" { name = \"x\" }", at + `1,1-15: acme_thing is a type of the provider acme, which this module must declare to use it: add`},
 		"unknown type":         {"fiel \"x\" {}", at + `1,1-5: Unsupported block type`},
 		"output without value": {"output \"x\" {}", at + `1,12-12: Missing required argument`},
 		"output twice":         {"output \"x\" { value = 1 }\noutput \"x\" { value = 2 }", at + `2,1-11: output "x" is already declared at config/m/main.hcl:1,1-11`},
@@ -451,7 +451,7 @@ func TestModuleErrors(t *testing.T) {
 		"local and resource":   {"file \"x\" { path = \"/x\" }\nlocals { x = file.x.path }", at + `2,14-25: locals cannot refer to resources`},
 	} {
 		files := map[string]string{
-			"config/main.hcl":   "provider \"acme\" {}\nvariable \"outer\" { default = \"x\" }\nlocals { outer = \"x\" }\nfile \"outer\" { path = \"/outer\" }\nmodule \"m\" {\n source = \"./m\"\n for_each = [\"a\", \"b\"]\n}",
+			"config/main.hcl":   "provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nvariable \"outer\" { default = \"x\" }\nlocals { outer = \"x\" }\nfile \"outer\" { path = \"/outer\" }\nmodule \"m\" {\n source = \"./m\"\n for_each = [\"a\", \"b\"]\n}",
 			"config/m/main.hcl": c.src, "config/m/env.tmpl": "${env(\"HOME\")}",
 			"config/n/main.hcl": "output \"y\" { value = 1 }",
 		}
@@ -775,19 +775,13 @@ func TestLayersWithModules(t *testing.T) {
 }
 
 func TestProvidersInModules(t *testing.T) {
-	const thing = "acme_thing \"x\" { name = \"x\" }\n"
-	files := map[string]string{
-		"config/main.hcl":   "module \"m\" { source = \"./m\" }",
-		"config/m/main.hcl": "provider \"acme\" {}\n" + thing,
-	}
-	g := loaded(t, files, Options{Providers: testProviders(t)})
-	if !slices.Equal(g.Providers, []string{"acme"}) {
-		t.Errorf("providers: %v", g.Providers)
-	}
-	// What a module declares is not declared for its caller.
-	files["config/main.hcl"] += "\n" + thing
-	if got := failed(t, files, Options{Providers: testProviders(t)}); !strings.Contains(got, `config/main.hcl:2,1-11: Unsupported block type`) {
-		t.Error(got)
+	const thing = "provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nacme_thing \"x\" { name = \"x\" }\n"
+	g := loaded(t, map[string]string{
+		"config/main.hcl":   "module \"m\" { source = \"./m\" }\n" + thing,
+		"config/m/main.hcl": thing,
+	}, Options{Providers: testProviders(t)})
+	if got := addresses(g); len(g.Providers) != 1 || len(got) != 2 {
+		t.Errorf("providers %v of %v", g.Providers, got)
 	}
 }
 

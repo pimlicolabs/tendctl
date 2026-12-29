@@ -120,6 +120,9 @@ type State struct {
 	// is to make, by their addresses: the record of what such a resource replaces
 	// can be gone before it has its own. A commit does not write it: Save does.
 	Listed map[string]Triggers `json:"listed,omitempty"`
+	// Providers has the source of each provider that the config declared at the
+	// last apply, by its name.
+	Providers map[string]string `json:"providers,omitempty"`
 	// dues are the changes to Due that are not saved yet.
 	dues []dueChange
 }

@@ -15,26 +15,15 @@ programs that tend runs on the host. There are two:
 Installing the software is still up to tend's own types. The provider manages
 what is inside it.
 
-## Get a provider
-
-Releases don't include providers yet, so build them from tend's source, with Go.
-Take the source of the release that `tend --version` prints: the two refuse to work
-together when the protocol between them differs.
-
-```sh
-git clone --branch "$(tend --version | cut -d ' ' -f 3)" https://github.com/pimlicolabs/tendctl
-tendctl/scripts/build-provider postgres ./tend-postgres
-```
-
-This makes a directory with the provider's types and its Linux binaries for
-`amd64` and `arm64`. When you upgrade tend, build it again.
-
 ## Use it in a config
 
 Declare the provider, then use its types like any other:
 
 ```hcl
-provider "postgres" {}
+provider "postgres" {
+  source  = "github.com/pimlicolabs/tendctl/postgres"
+  version = "0.1.0"
+}
 
 apt_package "postgresql" {
   name = "postgresql"
@@ -57,23 +46,80 @@ postgres_database "app" {
 }
 ```
 
-Tell each command where the provider is:
+A provider runs as root on your hosts, so the config also says which files it trusts: it
+needs the hash of the release. Without it, `tend validate` says what to add:
 
-```sh
-tend plan -c config/ --provider postgres=./tend-postgres --host you@server
+```text wrap
+Error: provider postgres: it has no sha256, which makes sure that tend always gets the same release. If you trust this one, add
+  sha256 = "3f1c…"
 ```
 
-`tend validate` and `tend test` need the flag too. There is nothing to install on
-the host: tend copies the provider there, as it does itself.
+One hash is enough for every platform. The page of each
+[release](https://github.com/pimlicolabs/tendctl/releases) has the whole block to copy.
+To upgrade a provider, change `version` and `sha256` together. Upgrading tend leaves your
+providers as they are.
 
-A [module](/docs/guides/modules/) that uses the provider's types has the
-`provider` block itself. The flag is the same.
+There is nothing to install. The machine that you run tend on downloads the release once,
+keeps it in its cache, and copies the provider to the hosts, as it does with tend itself.
+The hosts need no access to GitHub.
 
 One apply can install the server and create the role and its database. While
 PostgreSQL or Docker is not running, the plan shows everything in it as new, and says
 of what tend knows there that it
 [could not be read](/docs/how-it-works/#drift). Nothing is lost: an apply that starts
 the server goes on with what it has.
+
+## Where providers come from
+
+The `source` of a provider is one of these:
+
+| Source | Is |
+| --- | --- |
+| `github.com/acme/tend-redis` | A release of a repository on GitHub, with the tag `v<version>` |
+| `github.com/acme/tools/redis` | The same for a repository with several providers. The tag is `redis/v<version>` |
+| `https://example.com/redis/{version}` | A directory on any other server. `{version}` stands for the version |
+| `./redis` | A directory next to the config, from the file that names it. It takes no `version` and no `sha256` |
+
+The URL also fits the releases of other git hosts, such as
+`https://codeberg.org/acme/tend-redis/releases/download/v{version}` or
+`https://gitlab.com/acme/tend-redis/-/releases/v{version}/downloads`.
+
+**Private repositories.** For one on GitHub, set `GH_TOKEN` or `GITHUB_TOKEN` to a token
+that can read it, such as that of GitHub's own command:
+
+```sh
+GH_TOKEN=$(gh auth token) tend plan -c config/ --host you@server
+```
+
+The token stays on the machine that you run tend on. For a private release elsewhere,
+download its files, and name their directory as the source.
+
+**A provider that you build.** `--provider name=directory` uses a build of your own in
+place of the release that the config declares, for that one command:
+
+```sh
+tendctl/scripts/build-provider postgres ./tend-postgres
+tend plan -c config/ --provider postgres=./tend-postgres --host you@server
+```
+
+[Write a provider](/docs/sdk/providers/) says how to make one.
+
+## In a module
+
+A [module](/docs/guides/modules/) that uses the types of a provider names its source, and
+the config that calls it says which release that is:
+
+```hcl title="modules/database/main.hcl"
+provider "postgres" {
+  source = "github.com/pimlicolabs/tendctl/postgres"
+}
+```
+
+So a module never gets another provider that has the same name: when the sources differ,
+that is an error. The module can have `version` and `sha256` too, for trying it by itself.
+They then have to be those of the config.
+
+A config can use only one provider of each name.
 
 ## Remove a database
 
@@ -123,10 +169,12 @@ it](/docs/guides/secrets-and-data/#when-a-command-fails).
 ## Stop using a provider
 
 Delete the `provider` block together with its resources, and the next apply
-removes them. It needs no `--provider`: the host keeps the provider's program for
-as long as it has something to remove. That is the program of the last apply, and a newer
-tend can refuse it as too old. So after an upgrade of tend, first apply once with the new
-provider while its resources are still in the config.
+removes them: the host keeps the provider's program for as long as it has something to
+remove.
+
+After an upgrade of tend, that program can be too old, and the plan then says so. Declare
+the provider again, with a newer version and without resources, apply, and delete the
+block after that.
 
 To decide what happens to a resource with a
 [`removed`](/docs/reference/config-language/#removed) block, keep the `provider`

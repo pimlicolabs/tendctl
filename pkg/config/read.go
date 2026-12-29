@@ -111,7 +111,7 @@ func (l *loader) readModule(dirs []*directory, newFunctions func(*directory) map
 			}
 		}
 	}
-	if !l.loadProviders(m) {
+	if !l.readProviders(m) {
 		return nil
 	}
 	for _, f := range m.files {
@@ -121,8 +121,6 @@ func (l *loader) readModule(dirs []*directory, newFunctions func(*directory) map
 	m.schema = topLevel(m.types)
 	return m
 }
-
-var providerBlock = hcl.BlockHeaderSchema{Type: "provider", LabelNames: []string{"name"}}
 
 // topLevel returns the blocks of a config file that can use types.
 func topLevel(types resource.Registry) *hcl.BodySchema {
@@ -139,66 +137,4 @@ func topLevel(types resource.Registry) *hcl.BodySchema {
 		s.Blocks = append(s.Blocks, hcl.BlockHeaderSchema{Type: t, LabelNames: []string{"name"}})
 	}
 	return s
-}
-
-// loadProviders gives m its types: tend's own, and those of the providers its
-// files declare. Config directories that are layered can each declare the
-// provider they need. It reports whether all of them were found.
-func (l *loader) loadProviders(m *module) bool {
-	var diags hcl.Diagnostics
-	m.types = maps.Clone(l.Registry)
-	seen := map[string]bool{}
-	for _, f := range m.files {
-		// What else is in the file is read later.
-		content, _, _ := f.Body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{providerBlock}})
-		for _, def := range content.Blocks {
-			_, d := def.Body.Content(&hcl.BodySchema{})
-			diags = append(diags, d...)
-			name := def.Labels[0]
-			if seen[name] {
-				continue
-			}
-			seen[name] = true
-			if l.Providers == nil {
-				diags = append(diags, errDiag("providers cannot be used here", &def.DefRange))
-				continue
-			}
-			types, err := l.Providers(name)
-			if err != nil {
-				diags = append(diags, errDiag(fmt.Sprintf("provider %s: %v", name, err), &def.DefRange))
-				continue
-			}
-			for _, t := range slices.Sorted(maps.Keys(types)) {
-				if l.Registry[t] != nil {
-					diags = append(diags, errDiag(fmt.Sprintf("provider %s: tend itself has a type %s", name, t), &def.DefRange))
-					continue
-				}
-				if other := l.providerOf[t]; other != "" && other != name {
-					diags = append(diags, errDiag(fmt.Sprintf("provider %s: provider %s has a type %s too", name, other, t), &def.DefRange))
-					continue
-				}
-				m.types[t], l.providerOf[t] = types[t], name
-			}
-		}
-	}
-	l.fail(diags...)
-	return !diags.HasErrors()
-}
-
-// undeclaredProvider returns the provider that a type of a block comes from
-// though the module does not declare it, or "".
-func (l *loader) undeclaredProvider(typ string) string {
-	if l.Providers == nil {
-		return ""
-	}
-	for i, c := range typ {
-		if c != '_' {
-			continue
-		}
-		// The types of a provider are called <provider>_<name>.
-		if types, err := l.Providers(typ[:i]); err == nil && types[typ] != nil {
-			return typ[:i]
-		}
-	}
-	return ""
 }

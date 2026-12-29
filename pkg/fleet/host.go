@@ -11,6 +11,8 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/secret"
 	"github.com/pimlicolabs/tendctl/pkg/target"
@@ -58,8 +60,9 @@ func (h *Host) Target(o Options) (target.Target, error) {
 
 // Config evaluates the host's config with its values. Without facts the config
 // is only checked: a value that needs an environment variable that is not set
-// is then unknown, and otherwise an error. The result is never nil.
-func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Result, hcl.Diagnostics) {
+// is then unknown, and otherwise an error. providers is
+// config.Options.Providers. The result is never nil.
+func (h *Host) Config(fs *facts.Facts, providers func(graph.Provider) (resource.Registry, error)) (*config.Result, hcl.Diagnostics) {
 	if diags := h.errors(fs != nil); diags.HasErrors() {
 		return &config.Result{}, h.fleet.hide(diags)
 	}
@@ -73,7 +76,7 @@ func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Resu
 		fs = &own
 	}
 	res, diags := config.Load(config.Options{
-		Dirs: h.paths(), Facts: fs, Registry: resources.Registry(), Providers: providers.Types,
+		Dirs: h.paths(), Facts: fs, Registry: resources.Registry(), Providers: providers,
 		Fleet: &config.Fleet{Host: h.Name, Values: values, Object: h.fleet.object(h), Errors: h.fleet.errors(fs != nil)},
 	})
 	return res, h.fleet.hide(diags)

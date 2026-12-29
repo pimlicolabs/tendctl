@@ -3,8 +3,8 @@ title: Docker
 description: Run Compose projects and containers, and see in the plan what a change does to them.
 ---
 
-The types for Docker are in the `docker` [provider](/docs/guides/providers/), so
-the commands here need `--provider docker=./tend-docker`.
+The types for Docker are in the `docker` [provider](/docs/guides/providers/), which a
+config declares with the `sha256` of its release: `tend validate` says what that is.
 
 ## Install Docker
 
@@ -30,7 +30,10 @@ apply installs Docker and starts them.
 Write the compose file with a `file`, and refer to it:
 
 ```hcl
-provider "docker" {}
+provider "docker" {
+  source  = "github.com/pimlicolabs/tendctl/docker"
+  version = "0.1.0"
+}
 
 directory "app" {
   path = "/srv/app"
@@ -87,7 +90,10 @@ tend writes. Such a change makes all the project's containers again.
 `docker run` does:
 
 ```hcl
-provider "docker" {}
+provider "docker" {
+  source  = "github.com/pimlicolabs/tendctl/docker"
+  version = "0.1.0"
+}
 
 docker_volume "pgdata" {
   name = "pgdata"

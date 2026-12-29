@@ -192,18 +192,19 @@ web-1: ubuntu 24.04 on amd64, as deploy
 ## Providers
 
 The types of a [provider](/docs/guides/providers/) are in a program of its own, which the
-target copies to the host too. Open the directory of its release, and give it to the
-target:
+target copies to the host too. `provider.Releases` finds the ones that a config declares,
+and downloads what is not in the cache. In place of a release it takes a directory that
+you opened:
 
 ```go title="examples/sdk/load/main.go"
-providers := target.Providers{}
-flag.Func("provider", "a provider's directory, as name=directory", func(s string) error {
+providers := &provider.Releases{Overrides: map[string]*provider.Release{}}
+flag.Func("provider", "use a provider from a directory, as name=directory", func(s string) error {
 	name, path, _ := strings.Cut(s, "=")
 	release, err := provider.OpenRelease(name, path)
 	if err != nil {
 		return err
 	}
-	providers[name] = release
+	providers.Overrides[name] = release
 	return nil
 })
 ```
@@ -216,9 +217,11 @@ t := &target.Remote{
 }
 ```
 
-A config says which providers it uses. In a graph built in Go, say it with
-`g.Providers = []string{"postgres"}`. `providers.Types` gives
-[`config.Load`](/docs/sdk/graphs/#load-hcl) the types.
+A config says which providers it uses. In a graph built in Go, `g.Providers` does, with the
+source, version and hash of each: it is a list of
+[`graph.Provider`](/docs/reference/go/graph/#provider). `providers.Types(ctx)` gives
+[`config.Load`](/docs/sdk/graphs/#load-hcl) the types. `GitHubToken` is for private
+repositories: the package reads no environment variable.
 
 ## What stays on the host
 

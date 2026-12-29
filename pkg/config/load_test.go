@@ -929,14 +929,14 @@ file "x" {
 }
 
 // testProviders has a provider "acme" with one type, acme_thing.
-func testProviders(t *testing.T) func(string) (resource.Registry, error) {
+func testProviders(t *testing.T) func(graph.Provider) (resource.Registry, error) {
 	dir := write(t, map[string]string{"schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{
   "name": "acme_thing", "doc": "A thing.", "observed": ["size"], "attributes": [
     {"name": "name", "type": "string", "required": true, "doc": ""},
     {"name": "size", "type": "number", "required": false, "doc": ""},
     {"name": "tags", "type": ["list", "string"], "required": false, "doc": ""}]}]}`, provider.Protocol)})
-	return func(name string) (resource.Registry, error) {
-		r, err := provider.OpenRelease(name, dir)
+	return func(p graph.Provider) (resource.Registry, error) {
+		r, err := provider.OpenRelease(p.Name, dir)
 		if err != nil {
 			return nil, err
 		}
@@ -946,9 +946,9 @@ func testProviders(t *testing.T) func(string) (resource.Registry, error) {
 
 func TestProviders(t *testing.T) {
 	// Layered directories can both declare the provider.
-	base := write(t, map[string]string{"a.hcl": "provider \"acme\" {}\n"})
+	base := write(t, map[string]string{"a.hcl": "provider \"acme\" { source = \"github.com/acme/tend-acme\" }\n"})
 	dir := write(t, map[string]string{"b.hcl": `
-provider "acme" {}
+provider "acme" { source = "github.com/acme/tend-acme" }
 acme_thing "one" {
   name = "one"
   size = 5432
@@ -970,8 +970,9 @@ removed {
 	if msg != "" {
 		t.Fatal(msg)
 	}
-	if len(g.Providers) != 1 || g.Providers[0] != "acme" {
-		t.Errorf("the graph needs the providers %v", g.Providers)
+	want := []graph.Provider{{Name: "acme", Source: "github.com/acme/tend-acme"}}
+	if !slices.Equal(g.Providers, want) {
+		t.Errorf("the graph has the providers %v", g.Providers)
 	}
 	one, _ := json.Marshal(spec(t, g, "acme_thing.one"))
 	if want := `{"name":"one","size":5432,"tags":[]}`; string(one) != want {
@@ -984,19 +985,19 @@ removed {
 		t.Errorf("got %v", f)
 	}
 
-	// One that no resource needs is not in the graph.
+	// The host can have records of one that no resource needs.
 	g, msg = load(t, Options{Dirs: []string{base}, Facts: testFacts, Providers: testProviders(t)})
-	if msg != "" || len(g.Providers) != 0 {
+	if msg != "" || !slices.Equal(g.Providers, want) {
 		t.Errorf("got %+v, %s", g, msg)
 	}
 
 	for config, want := range map[string]string{
-		`acme_thing "x" { name = "x" }`:                                 `Blocks of type "acme_thing" are not expected here`,
-		`provider "other" {}`:                                           "has the provider acme",
-		"provider \"acme\" {\n  url = \"x\"\n}":                         `An argument named "url" is not expected here`,
-		"provider \"acme\" {}\nacme_thing \"x\" {}":                     `The argument "name" is required`,
-		"provider \"acme\" {}\nacme_thing \"x\" {\n  nam = 1\n}":        `An argument named "nam" is not expected here`,
-		"removed {\n  from = acme_thing.x\n  on_remove = \"forget\"\n}": "needs its provider block",
+		`acme_thing "x" { name = "x" }`:                                                                  `Blocks of type "acme_thing" are not expected here`,
+		`provider "other" { source = "./x" }`:                                                            "it is the provider acme",
+		"provider \"acme\" {\n  url = \"x\"\n}":                                                          `An argument named "url" is not expected here`,
+		"provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nacme_thing \"x\" {}":              `The argument "name" is required`,
+		"provider \"acme\" { source = \"github.com/acme/tend-acme\" }\nacme_thing \"x\" {\n  nam = 1\n}": `An argument named "nam" is not expected here`,
+		"removed {\n  from = acme_thing.x\n  on_remove = \"forget\"\n}":                                  "needs its provider block",
 	} {
 		dir := write(t, map[string]string{"a.hcl": config + "\n"})
 		if _, msg := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Providers: testProviders(t)}); !strings.Contains(msg, want) {

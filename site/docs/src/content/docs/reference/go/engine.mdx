@@ -358,7 +358,7 @@ Engine plans and applies graphs on the host it runs on.
 
 #### `Engine.Providers`
 
-Providers are the binaries of the providers that the graph names ([`graph.Graph.Providers`](/docs/reference/go/graph/#graphproviders)).
+Providers are the binaries of the providers that the graph declares ([`graph.Graph.Providers`](/docs/reference/go/graph/#graphproviders)).
 
 </Attribute>
 
@@ -465,7 +465,7 @@ type Note struct {
 }
 ```
 
-Note is what a resource tells about the host that no apply changes, such as packages that nothing in the config declares.
+Note is what a resource tells about the host that no apply changes, such as packages that nothing in the config declares, or that a provider, at `"provider.<name>"`, comes from elsewhere than at the last apply.
 
 ### `Plan`
 

@@ -1,0 +1,46 @@
+name: release-provider
+
+# The tag postgres/v0.1.0 releases version 0.1.0 of providers/postgres. A config
+# names it with the source github.com/pimlicolabs/tendctl/postgres.
+#
+# A provider speaks the protocol of the commit it is built from. When that is newer
+# than the one of the last release of tend, release tend first.
+on:
+  push:
+    tags: ["docker/v*", "postgres/v*"]
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: |
+          scripts/build-provider "${GITHUB_REF_NAME%/v*}" dist
+          (cd dist && sha256sum schema.json tend-* > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Not the latest release: that is tend's own, which its install command downloads.
+        run: |
+          name=${GITHUB_REF_NAME%/v*} version=${GITHUB_REF_NAME##*/v}
+          cat > notes.md <<EOF
+          \`\`\`hcl
+          provider "$name" {
+            source  = "github.com/$GITHUB_REPOSITORY/$name"
+            version = "$version"
+            sha256  = "$(sha256sum dist/SHA256SUMS | cut -d ' ' -f 1)"
+          }
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$name $version" --notes-file notes.md --latest=false
