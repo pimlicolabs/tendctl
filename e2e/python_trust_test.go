@@ -360,7 +360,8 @@ func linkInPlace(h *host, env string) (check func()) {
 	return func() {
 		h.t.Helper()
 		notPwned(h, "a link in its place")
-		if got := h.sh("readlink " + admins + " " + command + " " + env + " || true"); got != "/opt/tend-other/bin/tool\n/opt\n" {
+		// One at a time: the readlink of ubuntu:26.04, of uutils and not of GNU, stops at the first that is gone.
+		if got := h.sh("for l in " + admins + " " + command + " " + env + "; do readlink $l || echo none; done"); got != "/opt/tend-other/bin/tool\nnone\n/opt\n" {
 			h.t.Errorf("a link in its place: the links left lead to %q", got)
 		}
 		h.sh("rm -rf " + env + " " + env + ".was")
