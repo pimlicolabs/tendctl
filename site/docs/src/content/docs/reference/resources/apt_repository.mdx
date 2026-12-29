@@ -43,7 +43,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `name`
 
-Names the files: `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`. Renaming a repository fails with `on_remove` = `"forget"`: apt refuses the old and the new source side by side.
+Names the files: `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`. Renaming a repository fails with `lifecycle { on_remove = "forget" }`: apt refuses the old and the new source side by side.
 
 </Attribute>
 

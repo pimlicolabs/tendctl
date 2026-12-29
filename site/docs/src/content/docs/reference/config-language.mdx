@@ -8,7 +8,7 @@ A config is one or more directories of `*.hcl` files, read as one. The syntax is
 
 A directory without such a file is an error, so that a wrong path is not read as an
 empty config: applying that deletes what tend created. A config that is meant to be
-empty has one empty file.
+empty has one empty file. Files in subdirectories are not read.
 
 ## Blocks
 
@@ -56,8 +56,8 @@ then from `default`.
 
 ### `locals`
 
-Names values to share. Locals can use variables, host facts and other locals,
-but not resources or the outputs of modules.
+Names values to share. Locals can use variables, host facts, `fleet` and other
+locals, but not resources or the outputs of modules.
 
 ### `provider`
 
@@ -181,8 +181,9 @@ removed {
 }
 ```
 
-- `from` is the [address](#addresses) of the resource. One with `for_each` stands
-  for all its instances. It can also be a module, or one copy of it, such as
+- `from` is the [address](#addresses) of the resource, or of one instance of it,
+  such as `file.site["shop"]`. A resource with `for_each` stands for all its
+  instances. It can also be a module, or one copy of it, such as
   `module.site["shop"]`, for everything in it.
 - `on_remove` is `"delete"` or `"forget"`, as in
   [`lifecycle`](/docs/reference/meta-arguments/#on_remove), and takes precedence
@@ -194,9 +195,9 @@ When several blocks cover a resource, the one that names it decides, and after
 that the one for the innermost module.
 
 It is an error while the resource or the module is still in the config, and does
-nothing on a host that has no record of it. A module whose `when` is false counts
-as gone. With `for_each`, that holds for a copy named by its key, such as
-`module.site["shop"]`.
+nothing on a host that has no record of it. An instance or a copy counts as gone once
+its key has left the `for_each`. A module whose `when` is false counts as gone too, but a
+resource whose `when` is false does not: its own `lifecycle` decides.
 
 ### Resources
 
@@ -259,7 +260,8 @@ A map that is written with a key twice is an error, because only the last value 
 be kept. That goes for a `for_each`, an argument such as `env`, and a map in another
 one. Keys that are expressions count by their value: `{ (each.key) = 1, web = 2 }` is
 an error for the instance `web`. To replace values of a map, use
-[`merge`](/docs/reference/functions/#merge).
+[`merge`](/docs/reference/functions/#merge). JSON that you give a variable with `--var`
+or in the environment is not checked for this: there the last value counts.
 
 ## Paths
 

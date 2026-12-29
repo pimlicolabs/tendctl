@@ -141,7 +141,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8l-9-5-9 5 9 5 9-5z"></path><path d="M3 8v8l9 5 9-5V8M12 13v8"></path></svg>
 <h3 style="margin: 0; font-size: 19px; font-weight: 600">Configs with tests</h3>
-<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend test</code> applies a config in a throwaway Ubuntu container, then requires the second plan to be empty.</p>
+<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend test</code> applies a config in a throwaway Ubuntu container, then requires the second plan to be empty. A config with systemd services needs a real host.</p>
 </div>
 </div>
 </section>
@@ -180,7 +180,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <span class="k">systemd_service</span> <span class="s">"caddy"</span> {
   <span class="a">name</span>         = <span class="s">"caddy"</span>
   <span class="a">depends_on</span>   = apt_package.caddy
-  <span class="a">restarted_by</span> = file.caddyfile   <span class="c"># restart when the Caddyfile changes</span>
+  <span class="a">restarted_by</span> = file.caddyfile <span class="c"># restart when the Caddyfile changes</span>
 }</pre>
 </div>
 <div data-panel="dev" hidden>
@@ -207,18 +207,20 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 }</pre>
 </div>
 <div data-panel="data" hidden>
-<pre style="padding: 22px 24px; color: #E6E4DE"><span class="k">file</span> <span class="s">"env"</span> {
-  <span class="a">path</span>      = <span class="s">"/etc/app/env"</span>
-  <span class="a">content</span>   = <span class="s">"DATABASE_URL=${env("DATABASE_URL")}\n"</span>
-  <span class="a">mode</span>      = <span class="s">"0600"</span>
-  <span class="a">sensitive</span> = true   <span class="c"># plans show "(sensitive)", never the content</span>
+<pre style="padding: 22px 24px; color: #E6E4DE"><span class="k">variable</span> <span class="s">"database_url"</span> {
+  <span class="a">sensitive</span> = true <span class="c"># plans show "(sensitive)", never the value</span>
+}
+
+<span class="k">file</span> <span class="s">"env"</span> {
+  <span class="a">path</span>    = <span class="s">"/etc/app/env"</span>
+  <span class="a">content</span> = <span class="s">"DATABASE_URL=${var.database_url}\n"</span>
+  <span class="a">mode</span>    = <span class="s">"0600"</span>
 }
 
 <span class="k">directory</span> <span class="s">"data"</span> {
   <span class="a">path</span> = <span class="s">"/srv/data"</span>
   <span class="k">lifecycle</span> {
-    <span class="a">on_remove</span>       = <span class="s">"forget"</span>   <span class="c"># never delete data</span>
-    <span class="a">prevent_destroy</span> = true
+    <span class="a">on_remove</span> = <span class="s">"forget"</span> <span class="c"># never delete data</span>
   }
 }
 
@@ -254,7 +256,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div data-panel="service">
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">A service and its config, wired together</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference or <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">depends_on</code> orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">restarted_by</code> restarts Caddy only when its file actually changed. Templates use the same HCL syntax as the config.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference or <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">depends_on</code> orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">restarted_by</code> restarts Caddy only when its file actually changed, and <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">reloaded_by</code> would reload it. Templates use the same HCL syntax as the config.</p>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Delete the three blocks and apply: the package, the file and the unit are gone.</p>
 </div>
 </div>
@@ -268,14 +270,14 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div data-panel="data" hidden>
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">Safe around what matters</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Plans never show what is in a sensitive file, also when saved with <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">plan --json</code>. They do show the changes to every other file, so mark each one that holds a secret.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Mark a secret once, on its variable or with <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">sensitive()</code>. The mark follows the value: a plan hides the content of each file that holds it, also when saved with <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">plan --json</code>.</p>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">on_remove = "forget"</code> drops a resource from state and leaves it on disk. <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">when</code> includes a block only where it applies.</p>
 </div>
 </div>
 <div data-panel="fleet" hidden>
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">One file, every host</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A <a href="/docs/guides/fleets/">fleet file</a> says which config directories and which values each host gets. tend plans the hosts side by side, shows the plans together and asks once.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A <a href="/docs/guides/fleets/">fleet file</a> says which config directories and which values each host gets. tend plans the hosts side by side, shows the plans together and asks once. A <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">hosts</code> block makes hosts from data, such as a JSON file that Terraform writes.</p>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">--on web</code> picks a group. After a host fails, no other is started. Each host keeps its own state, so there is none to share.</p>
 </div>
 </div>
@@ -292,8 +294,8 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <ol style="list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0; border-top: 2px solid #15171A">
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
 <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #2E6B45">01 · controller</span>
-<h3 style="margin: 0; font-size: 18px; font-weight: 600">Read the facts</h3>
-<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #4A4E54">Your laptop or CI connects over SSH, a Docker container, or locally, and collects the host's facts.</p>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Copy over, read the facts</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #4A4E54">Your laptop or CI connects over SSH or to a Docker container and copies its own static binary there, which reads the host's facts.</p>
 </li>
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
 <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #2E6B45">02 · controller</span>
@@ -302,8 +304,8 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 </li>
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
 <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #2E6B45">03 · host</span>
-<h3 style="margin: 0; font-size: 18px; font-weight: 600">Copy itself over</h3>
-<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #4A4E54">The same static binary runs on the host as the agent, as root through <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">sudo</code>. No Python, no daemon.</p>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Start the agent</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #4A4E54">The binary on the host runs as the agent, as root through <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">sudo</code>. No Python, no daemon.</p>
 </li>
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
 <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #2E6B45">04 · host</span>
@@ -369,7 +371,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <div style="display: flex; flex-direction: column; gap: 14px; max-width: 720px">
 <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em; color: #2E6B45; text-transform: uppercase">Compare</p>
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">tend, Ansible and pyinfra</h2>
-<p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">All three push over SSH with no agent left behind. The difference is memory: Ansible and pyinfra run the steps you wrote today; tend also knows what it did last time.</p>
+<p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">All three push over SSH, and none needs an agent that keeps running on the host. The difference is memory: Ansible and pyinfra run the steps you wrote today; tend also knows what it did last time.</p>
 </div>
 <div style="overflow-x: auto; background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px">
 <table class="cmp" style="width: 100%; min-width: 820px; font-size: 15px; line-height: 1.5">
@@ -428,7 +430,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <th scope="row" style="font-weight: 600">Reviewed apply</th>
 <td style="background: #F3F8F4"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">apply --plan</code>: exactly the saved plan, or exit 4</td>
 <td>Re-run the playbook</td>
-<td>Re-run the deploy</td>
+<td>Shows the changes and asks, in one run; no saved plan</td>
 </tr>
 <tr>
 <th scope="row" style="font-weight: 600">Ecosystem</th>
@@ -452,7 +454,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
 <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em; color: #2E6B45; text-transform: uppercase">Automation</p>
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 40px; line-height: 1.1; letter-spacing: -0.03em">Plain output. Exit codes that mean something.</h2>
-<p style="margin: 0; font-size: 17px; line-height: 1.6; color: #4A4E54">No colour, no spinners — lines a log can keep. Scripts branch on the code, not on parsing text.</p>
+<p style="margin: 0; font-size: 17px; line-height: 1.6; color: #4A4E54">No spinners, and no colour in a log — lines it can keep. Scripts branch on the code, not on parsing text.</p>
 </div>
 <div style="flex: 1 1 480px; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px">
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 10px; padding: 18px 20px; display: flex; gap: 16px; align-items: baseline"><span style="font-family: 'JetBrains Mono', monospace; font-size: 22px; font-weight: 500; color: #2E6B45">0</span><span style="font-size: 15px">Success</span></div>
@@ -468,11 +470,11 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <div style="background: #15171A; color: #F5F3EE; border-radius: 18px; padding: 64px 56px; display: flex; flex-wrap: wrap; gap: 40px; align-items: center; justify-content: space-between">
 <div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.06; letter-spacing: -0.03em">Plan your first host in five minutes.</h2>
-<p style="margin: 0; font-size: 17px; line-height: 1.55; color: #B9BCC0">Static binaries for linux/amd64 and linux/arm64, with SHA256SUMS on every release.</p>
+<p style="margin: 0; font-size: 17px; line-height: 1.55; color: #B9BCC0">Static binaries for linux/amd64 and linux/arm64, with SHA256SUMS on every release. For a Mac, <a href="/docs/guides/macos/#get-tend-for-a-mac" style="color: #8FD3A6">build one</a>.</p>
 </div>
 <div style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
-<pre style="background: #0E1012; border: 1px solid #2A2E33; border-radius: 10px; padding: 18px 20px; color: #E6E4DE; font-size: 13px"><span class="p">$</span> chmod +x tend
-<span class="p">$</span> tend test -c examples/basic
+<pre style="background: #0E1012; border: 1px solid #2A2E33; border-radius: 10px; padding: 18px 20px; color: #E6E4DE; font-size: 13px"><span class="p">$</span> chmod +x tend &amp;&amp; sudo mv tend /usr/local/bin/
+<span class="p">$</span> tend test -c config/
 <span class="p">$</span> tend apply -c config/ --host you@server</pre>
 <div style="display: flex; flex-wrap: wrap; gap: 12px">
 <a href="https://github.com/pimlicolabs/tendctl/releases" style="background: #8FD3A6; color: #15171A; text-decoration: none; padding: 13px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Download</a>

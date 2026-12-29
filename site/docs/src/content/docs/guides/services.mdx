@@ -39,7 +39,10 @@ systemd_service "hello" {
 }
 ```
 
-By default a `systemd_service` starts at boot and is kept running.
+By default a `systemd_service` starts at boot and is kept running. A job that a timer
+starts and that ends by itself needs `enabled = false` and `running = false`; its
+`.timer` is a `systemd_service` of its own. The plan fails for a unit that is to start
+at boot but has no `[Install]` section that says when.
 
 ## Restart or reload on changes
 
@@ -49,7 +52,7 @@ plan shows the restart next to it:
 ```text
 Changes:
   ~ file.page (/srv/hello/index.html)
-      sha256: "8cd1838f…" → "51c93d0a…"
+      sha256: "8cd1838f…" → "f9bc5a91…"
         @@ -1 +1 @@
         -Hello from tend.
         +Hello again.
@@ -154,3 +157,6 @@ reaches the service.
 On Debian and Ubuntu, the package starts the service as soon as it is installed,
 before tend writes the Caddyfile. tend then reloads it in the same apply. It does
 not restart a service that it started itself, which has read the file already.
+
+To change a few settings of a package's unit, such as a limit, add a
+[drop-in](/docs/reference/resources/systemd_service/#drop-ins).

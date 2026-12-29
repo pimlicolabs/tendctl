@@ -20,7 +20,7 @@ import (
 
 // PipPackageSpec is a Python package in a virtual environment.
 type PipPackageSpec struct {
-	Venv      string   `hcl:"venv" json:"venv" doc:"Absolute path of the virtual environment, such as python_venv.app.path. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory. When root owns the environment, let only root change anything in it: tend runs its Python as root."`
+	Venv      string   `hcl:"venv" json:"venv" doc:"Absolute path of the virtual environment, such as python_venv.app.path. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory. When a python_venv in the config makes it, refer to that resource or list it in depends_on. When root owns the environment, let only root change anything in it: tend runs its Python as root."`
 	Name      string   `hcl:"name" json:"name" doc:"Package name, such as \"requests\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
 	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\"; as with ==, \"1.0\" is also 1.0.0. Omit it to accept any version, so upgrades are not drift."`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras to install with it, such as [\"socks\"]: their dependencies are kept installed. Checking them needs pip 22.2 or later in the venv, or uv."`

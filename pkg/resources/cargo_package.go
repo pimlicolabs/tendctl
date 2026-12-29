@@ -29,7 +29,7 @@ import (
 // or for one.
 type CargoPackageSpec struct {
 	Name            string   `hcl:"name" json:"name" doc:"Crate name, exactly as published, such as \"ripgrep\": case and \"-\" or \"_\" matter. With git or path, the package to build from that source."`
-	User            string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running cargo as them: into ~/.local, with its executables in ~/.local/bin. Their home directory must exist, with ~/.local and ~/.cargo in it: tend follows no link that leads out of the home. Omit it to install it for every user, as root: into /usr/local, with its executables in /usr/local/bin."`
+	User            string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running cargo as them: into ~/.local, with its executables in ~/.local/bin. Their home directory must exist. When ~/.local or ~/.cargo is a link, it must not lead out of the home: tend does not follow it there. Omit it to install it for every user, as root: into /usr/local, with its executables in /usr/local/bin."`
 	Version         string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"14.1.1\". Omit it to accept any version, so upgrades are not drift. With git or path, the version the source must hold. Build metadata, \"+...\", is ignored, as cargo ignores it."`
 	Git             string   `hcl:"git,optional" json:"git,omitempty" doc:"Build from this git repository instead of crates.io: an https://, ssh:// or file:// URL. Without tag or rev, the default branch as it is when tend installs; later commits are not drift."`
 	Tag             string   `hcl:"tag,optional" json:"tag,omitempty" doc:"With git: the tag to build, such as \"v1.2.0\"."`

@@ -14,7 +14,7 @@ A public key in a user's `~/.ssh/authorized_keys`: one line with the key, its op
 
 Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; `~/.ssh` (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With `absent = true`, every line with the key is deleted instead.
 
-Removing it deletes the lines with the key, and the file and `~/.ssh` if tend created them and they are left empty. With `absent = true`, removing it changes no line. The plan fails rather than take the last key that logs in root or the user tend connects as, whether that key leaves the config, is to be absent, gets a command in its options, or gets or loses cert-authority, with which only certificates that it signed log in. A new key beside it does not count until it is on the host, so swapping that last key takes two applies: one that adds the new key, one that takes the old one. To leave no key at all, replace the user's keys in the config with a file that has `absent = true` and the path of `authorized_keys`. The keys then stay until it is that file's turn, after what it depends on, and a `~/.ssh` that tend created stays.
+Removing it deletes the lines with the key, and the file and `~/.ssh` if tend created them and they are left empty. With `absent = true`, removing it changes no line. The plan fails rather than take the last key that logs in root or the user tend connects as, whether that key leaves the config, is to be absent, gets a command in its options, or gets or loses cert-authority, with which only certificates that it signed log in. A new key beside it does not count until it is on the host, so swapping that last key for another resource's takes two applies: one that adds the new key, one that takes the old one. A changed key in the same resource takes one: tend adds the new key, then deletes the old one, and does not know whether you can log in with the new one. To leave no key at all, replace the user's keys in the config with a file that has `absent = true` and the path of `authorized_keys`. The keys then stay until it is that file's turn, after what it depends on, and a `~/.ssh` that tend created stays.
 
 Works on Linux.
 
@@ -58,7 +58,7 @@ User whose `~/.ssh/authorized_keys` holds the key. The home directory comes from
 
 ### `key`
 
-The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(`"alice.pub"`). The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default.
+The public key as a .pub file holds it, which `file()` reads: type, base64 data and an optional comment. The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default.
 
 </Attribute>
 

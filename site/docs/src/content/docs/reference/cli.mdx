@@ -7,7 +7,12 @@ description: Every tend command and flag, its environment variables and exit cod
 
 Without `--host`, `--container` or a [fleet file](/docs/reference/fleet-file/), a
 command manages [the machine it runs on](/docs/quickstart/#manage-the-machine-you-are-on),
-and needs root for that. Output is plain lines, with no color or progress bars.
+and needs root for that. Output is plain lines without progress bars. Only errors in a
+config have color, on a terminal.
+
+`tend <command> --help` prints what this page says of a command, and `tend --version`
+the version. `tend completion` makes a completion script for bash, zsh, fish or
+PowerShell.
 
 ## `tend plan`
 

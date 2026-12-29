@@ -27,7 +27,7 @@ type UserSpec struct {
 	Groups []string `hcl:"groups,optional" json:"groups" doc:"All the user's supplementary groups: the user joins these and leaves the others. Omit it to leave an existing user's groups alone; [] leaves them all. Each must exist: refer to a group resource, as group.docker.name, so it is created first."`
 	// PasswordHash is observed as its digest. The stored spec keeps it, in
 	// the root-only state directory.
-	PasswordHash string `hcl:"password_hash,optional" json:"password_hash,omitempty" doc:"Password hash, as in /etc/shadow: yescrypt ($y$, not on EL8), SHA-512 ($6$), SHA-256 ($5$) or bcrypt ($2b$), as made by openssl passwd -6 or mkpasswd. A leading \"!\" locks it; \"!\" or \"*\" alone disables password login. Plans show only its SHA-256: pass it with env() or a variable. Omit it to leave the password alone; to set it only once, list it in ignore_changes."`
+	PasswordHash string `hcl:"password_hash,optional" json:"password_hash,omitempty" doc:"Password hash, as in /etc/shadow: yescrypt ($y$, not on EL8), SHA-512 ($6$), SHA-256 ($5$) or bcrypt ($2b$), as made by openssl passwd -6 or mkpasswd. A leading \"!\" locks it; \"!\" or \"*\" alone disables password login. Plans show only its SHA-256. Pass it through a variable with sensitive = true, and they show a digest that says nothing about it. Omit it to leave the password alone; to set it only once, list it in ignore_changes."`
 }
 
 // maxID is the highest uid or gid an account can have: 4294967295 is -1,

@@ -60,6 +60,12 @@ beside the old one, log in with it, then remove the old one. The same goes for
 `command`, with which it gives no shell, and `cert-authority`, with which only
 certificates that it signed log in.
 
+A new `key` in the same resource, as when you change ada's in `team`, takes one
+apply: tend adds the new key, then deletes the old one, and does not know whether
+you can log in with the new one. For your own key, take two applies here too: add
+the new one as an `authorized_key` of its own, log in with it, then put it in `team`
+and drop that resource.
+
 To leave root no key at all, replace root's keys in the config with a `file` that
 keeps the whole file off the host:
 
@@ -79,8 +85,9 @@ the user must refer to it (`name = group.app.name`) or list it in `depends_on`.
 
 ## Firewall
 
-`firewall` refuses every incoming connection that no `firewall_port` allows. It
-needs ufw or firewalld installed; [Packages and
+`firewall` refuses every incoming connection that no rule allows. `firewall_port`
+adds a rule, and those that are there already stay: on AlmaLinux, firewalld comes
+with rules for SSH and Cockpit. ufw or firewalld must be installed: [Packages and
 distributions](/docs/guides/packages/#one-config-two-families) shows how to
 install the right one.
 

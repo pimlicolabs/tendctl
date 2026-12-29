@@ -12,7 +12,7 @@ types take [`triggered_by`](#triggered_by) or arguments in its place. The call o
 file "site" {
   for_each   = { blog = "example.org", shop = "example.com" }
   when       = host.os.id == "ubuntu"
-  path       = "/etc/caddy/sites/${each.key}"
+  path       = "/etc/caddy/${each.key}.caddy"
   content    = "${each.value} {\n}\n"
   depends_on = [apt_package.caddy]
 
@@ -164,8 +164,9 @@ none: set it in the module's resources.
 
 If true, a plan that would delete the resource fails, also when it is replaced.
 Forgetting it, or leaving a setting's value, is not a delete; deleting a line that a
-`file_line` added is one. A resource with `absent` deletes what it finds, so the plan
-fails when it has both. Default false.
+`file_line` added is one. A `file`, `directory`, `symlink` or `swap_file` with `absent`
+deletes what it finds, so the plan fails when it has both. On the other types it does not
+stop `absent`: an `apt_package` with both is uninstalled. Default false.
 
 ### `on_remove`
 
@@ -181,7 +182,8 @@ decide afterwards in a
 Removing a [setting](/docs/how-it-works/#ownership) leaves its value, unless tend
 made it: a line that a `file_line` added is deleted, and so is a service whose
 `unit_file` you took out earlier. The plan says which it is. Removing a resource
-with `absent` changes nothing.
+with `absent` changes nothing, except for a `kernel_module`: the file that blocks the
+module is deleted, so it can load again.
 
 ### `ignore_changes`
 

@@ -10,7 +10,8 @@ one of them has a bug: fix it.
 
 A new type is a file in `pkg/resources`, a line in its `resources.go`, a place in
 `internal/docs/groups.go`, an example in `internal/docs/examples`, and the page that `go
-generate ./internal/docs` writes from them.
+generate ./internal/docs` writes from them. What needs a section of its own on that
+page goes in `internal/docs/notes/<type>.mdx`.
 
 ## Types of a provider
 
@@ -64,9 +65,10 @@ one of three kinds, which can depend on the spec:
   `prevent_destroy` refuses it.
 - `Delete` works from state alone, also for what tend adopted, and can run again after a
   failure: what is gone already is no error.
-- `Delete` refuses what would lock out root or the user tend connects as. It leaves what
-  another resource manages (`Ctx.Managed`, `Ctx.Declared`), and what someone put in the
-  thing's place since.
+- `Delete` refuses what would lock out root or the user tend connects as. So does the plan
+  of a change that comes to the same, such as `absent` for the last key.
+- `Delete` leaves what another resource manages (`Ctx.Managed`, `Ctx.Declared`), and what
+  someone put in the thing's place since.
 - A file tend created, for whichever resource, is deleted when a removal leaves it empty,
   unless another resource keeps it. One that was there before stays, empty.
 - When deleting would lose data that the thing holds (`docker_volume`, `postgres_database`),
@@ -159,6 +161,8 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   stays down. Go through the daemon where others listen to it (`hostname`), or where it
   would overwrite the files (a running firewalld).
 - What takes effect later, such as at the next boot, is logged and is not drift.
+- A type that needs a running systemd for all it does says so (`NeedsSystemd`): `tend test`
+  then refuses it with a reason, since its containers have none.
 - `Read` of a type of one family of Linux starts with `requireFamily`, of an SELinux type with
   `selinuxEnabled`: the error says which `when` to write.
 - A package of a language tool observes `problems`, sentences on what keeps it from
@@ -194,6 +198,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - A missing parent of a path in the config is an error; only `directory` and `mount` make
   theirs. A missing system directory for tend's files (`/etc/sysctl.d`) is made and stays,
   as `~/.local/bin` does. A `~/.ssh` or mount point tend made goes when empty.
+- The plan shows the text that a change writes, as a diff (`Previewer`). A type that edits
+  part of a file passes it through `edits`: without that, the plan of a create leaves out
+  the lines that it adds to a file which is there.
 - Plans, logs, errors and observations hold no secret, but `"sha256:"` and all 64 hex
   digits of its digest. (An attribute named `sha256` or `*_sha256` is bare hex.) State
   keeps the spec, and only root can read it. A doc says "Plans show only its SHA-256", or

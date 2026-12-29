@@ -5,15 +5,16 @@ description: State, ownership and drift, and what happens when tend runs.
 
 ## A run, step by step
 
-1. **Read the facts.** tend connects to the host over SSH, enters a Docker
-   container, or stays on the local machine, and reads the [host's
-   facts](/docs/reference/facts/).
+1. **Copy itself over and read the facts.** tend connects to the host over SSH, or
+   enters a Docker container, and copies its binary there, unless an earlier run
+   did. The binary reads the [host's facts](/docs/reference/facts/). On the local
+   machine there is nothing to copy.
 2. **Evaluate the config.** The HCL becomes a graph of resources. This happens
    on your machine, so variables, templates and environment variables are read
    there.
-3. **Copy itself over.** The same binary runs on the host as an agent, as root.
-   It exits when the run ends: there is no daemon. On the local machine there is
-   nothing to copy, and you run tend as root yourself.
+3. **Start the agent.** The binary on the host runs as an agent, as root. It exits
+   when the run ends: there is no daemon. On the local machine you run tend as
+   root yourself.
 4. **Lock, plan, apply.** The agent locks the host, reads every resource, plans
    and applies, saving state after every resource. A run that fails partway
    leaves an accurate record, and the next one continues from there.
@@ -81,8 +82,11 @@ in `/var/lib/tend`, readable only by root. There is no state to store or share
 elsewhere, and anyone who can apply to the host sees the same record. A fleet has no
 state of its own.
 
-Everyone who applies to a host needs a tend that has all resource types in its state. An
-older one that lacks a type fails before it changes anything, and names the resource.
+Everyone who applies to a host needs a tend that is at least as new as the one that applied
+there last. An older one that lacks a resource type in the state fails before it changes
+anything, and names the resource. One that has all the types can still do harm: v0.3.0
+takes each [`exec`](/docs/reference/resources/exec/) that a newer tend applied for a new
+one, and runs its `undo`.
 
 ## Ownership
 
@@ -127,16 +131,18 @@ Each [resource type](/docs/reference/resources/) says what removing it does.
 
 Resources removed together go in reverse order: each before those it depends on,
 and a path before the directory that holds it. They go before anything is
-created, except what still needs something first: when someone deleted or
+created, with two exceptions. What others can still use goes at the end of the apply: a
+Docker image, network, volume or plugin, a PostgreSQL database or role, a Flatpak remote and
+a Homebrew tap. And what needs something first waits for it: when someone deleted or
 broke `uv` by hand, a Python that uv installed is removed once the apply has put uv back.
 
 When a resource is replaced, such as a `file` that gets another `path`, the new one is
 mostly made first. The old one is then deleted before the [trigger](#triggers) actions of
 the resources that list it, so a service does not load both files, and otherwise at the end
 of the apply. If something that depends on it is replaced too, that also gets its new one
-before either old one goes. Some can be in use until a service or container has restarted:
-a user, a mounted filesystem, a Docker image, or the whole directory of a `directory`, an
-`archive` or a `git_repo`. The old one of these goes at the end. An old `file` in that
+before either old one goes. Some can be in use until a service or container has restarted,
+such as a user, a mounted filesystem, a Docker image, or the whole directory of a `directory`,
+an `archive` or a `git_repo`. The old one of these goes at the end. An old `file` in that
 directory still goes before the actions of the resources that list it.
 
 The plan also says what else a removal, or `absent`, takes along, under "takes along". One that

@@ -19,7 +19,7 @@ type DebconfSpec struct {
 	Type     string `hcl:"type" json:"type" doc:"Question type: \"string\", \"password\", \"boolean\", \"select\" or \"multiselect\". Once the package is installed, it must be the type in the package's template."`
 	// Value has no omitempty: "" is an answer. The stored spec keeps a
 	// password, in the root-only state directory; plans show its digest.
-	Value string `hcl:"value" json:"value" doc:"The answer: \"true\" or \"false\" for a boolean; for a multiselect, the choices separated by \", \", in any order. For a password, plans show only its SHA-256: pass it through a variable or env(), and use a strong one, since a weak one can be guessed from its SHA-256. Packages such as mysql-server, slapd and ddclient clear a password once they have used it: list value in ignore_changes, or tend writes it back."`
+	Value string `hcl:"value" json:"value" doc:"The answer: \"true\" or \"false\" for a boolean; for a multiselect, the choices separated by \", \", in any order. For a password, plans show only its SHA-256, from which a weak one can be guessed: pass it through a variable with sensitive = true, and they show a digest that says nothing about it. Packages such as mysql-server, slapd and ddclient clear a password once they have used it: list value in ignore_changes, or tend writes it back."`
 }
 
 // debconfPackage is a package name, with an architecture as in

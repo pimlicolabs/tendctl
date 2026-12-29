@@ -49,7 +49,7 @@ Crate name, exactly as published, such as `"ripgrep"`: case and `"-"` or `"_"` m
 
 ### `user`
 
-Install it for this user, running cargo as them: into `~/.local`, with its executables in `~/.local/bin`. Their home directory must exist, with `~/.local` and `~/.cargo` in it: tend follows no link that leads out of the home. Omit it to install it for every user, as root: into `/usr/local`, with its executables in `/usr/local/bin`.
+Install it for this user, running cargo as them: into `~/.local`, with its executables in `~/.local/bin`. Their home directory must exist. When `~/.local` or `~/.cargo` is a link, it must not lead out of the home: tend does not follow it there. Omit it to install it for every user, as root: into `/usr/local`, with its executables in `/usr/local/bin`.
 
 </Attribute>
 
