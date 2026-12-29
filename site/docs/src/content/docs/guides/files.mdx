@@ -50,6 +50,7 @@ types writes:
 | Type | Writes |
 | --- | --- |
 | [`systemd_service`](/docs/reference/resources/systemd_service/) with `unit_file` | the unit's file |
+| [`launchd_service`](/docs/reference/resources/launchd_service/) with `plist` | the job's file |
 | [`supervisor_program`](/docs/reference/resources/supervisor_program/) | the program's file |
 | [`apt_repository`](/docs/reference/resources/apt_repository/), [`dnf_repository`](/docs/reference/resources/dnf_repository/) | the repository's file and its key |
 | [`go_package`](/docs/reference/resources/go_package/) | the program |
@@ -57,6 +58,7 @@ types writes:
 | [`timezone`](/docs/reference/resources/timezone/) | `/etc/localtime` |
 | [`sysctl`](/docs/reference/resources/sysctl/) | `/etc/sysctl.d/tend-<key>.conf`, or `tend-00-<key>.conf` for a key that changes others, such as `net.ipv4.ip_forward` |
 | [`kernel_module`](/docs/reference/resources/kernel_module/) | `/etc/modules-load.d/tend-<name>.conf`, `/etc/modprobe.d/tend-<name>.conf` |
+| [`swap_file`](/docs/reference/resources/swap_file/) | the swap file |
 
 Several resources can edit one file. A `file` on the path of such an edit, as of
 a `file_line`, or of `/etc/fstab`, which [`mount`](/docs/reference/resources/mount/)
@@ -167,10 +169,11 @@ Other rules for a place where someone besides root can write:
 - Root runs a Python only when nobody else can change what it runs: anything in
   the environment, and the way to its interpreter. Anyone who can, as the owner,
   by the mode or by an ACL, could run code as root. A group counts when a user
-  besides root is in it. It always counts on a Mac, and on a host that takes users
-  or groups from a server, such as with sssd or LDAP: who is in it does not show
-  there. tend rebuilds such an environment of a `python_venv` for root, empty: what no
-  other resource manages in it is deleted, also data. For a `pip_package`, and a
+  besides root is in it, as in `root` on the RHEL family. It always counts on a Mac,
+  and on a host that takes users or groups from a server, such as with sssd or LDAP:
+  who is in it does not show there. tend rebuilds such an environment of a
+  `python_venv` for root, empty: what no other resource manages in it is deleted,
+  also data. For a `pip_package`, and a
   [`pipx_package`](/docs/reference/resources/pipx_package/) or
   [`uv_tool`](/docs/reference/resources/uv_tool/) for root or for every user, it is
   an error: build the environment anew, because a new mode or owner keeps what

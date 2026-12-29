@@ -11,11 +11,13 @@ for Intel Macs too, but is not tested there.
 
 Releases have no macOS binary yet, so build one from
 [tend's source](https://github.com/pimlicolabs/tendctl). You need Go, and can do
-it on the Mac or on another machine:
+it on the Mac or on another machine. Take the latest release, and use the same one on
+your other machines:
 
 ```sh
 git clone https://github.com/pimlicolabs/tendctl.git
 cd tendctl
+git checkout "$(git describe --tags --abbrev=0)" # the latest release
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
 ```
 
@@ -161,7 +163,7 @@ Changes:
   + macos_default.dock["autohide"] (com.apple.dock: autohide (user ada))
   + macos_default.dock["show-recents"] (com.apple.dock: show-recents (user ada))
   + macos_default.dock["tilesize"] (com.apple.dock: tilesize (user ada))
-  + exec.restart_dock (unless true), also triggered by macos_default.dock["autohide"], macos_default.dock["show-recents"], macos_default.dock["tilesize"]
+  + exec.restart_dock, also triggered by macos_default.dock["autohide"], macos_default.dock["show-recents"], macos_default.dock["tilesize"]
 
 Plan: 10 to create.
 ```

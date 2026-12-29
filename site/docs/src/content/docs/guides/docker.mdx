@@ -134,7 +134,8 @@ docker_volume.pgdata: The volume pgdata holds data, which deleting it loses for 
   }
 ```
 
-With `"delete"`, the plan lists the files and directories at the top of the volume:
+With `"delete"`, the plan lists the files and directories at the top of the volume, up to
+20 of them:
 
 ```text
 Changes:

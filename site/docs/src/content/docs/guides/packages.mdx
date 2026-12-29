@@ -150,7 +150,11 @@ npm_package "typescript" {
 They need their tool (uv, npm and so on) on the host first. Their commands go in
 `/usr/local/bin`, or in the user's `~/.local/bin`. Don't set `purge_unmanaged` on
 those directories: each apply would delete the commands, and the next would put
-them back.
+them back. [`pnpm_package`](/docs/reference/resources/pnpm_package/) is always for one
+user, and its commands go in pnpm's own directory.
+
+npm 12 and later run no install scripts unasked. A package that needs its own, such
+as `esbuild`, takes `build_scripts = true`.
 
 On AlmaLinux 8 and Rocky Linux 8, `nodejs` brings npm 6, and `npm_package` needs npm 7
 or later. Enable a newer module stream first. It has `npm` in a package of its own:
