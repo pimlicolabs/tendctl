@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"go/doc/comment"
 	"io/fs"
 	"maps"
 	"os"
@@ -34,13 +35,15 @@ func TestPagesAreUpToDate(t *testing.T) {
 			t.Errorf("%s is out of date; run go generate ./internal/docs", path)
 		}
 	}
-	files, err := os.ReadDir(filepath.Join(content, typesDir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range files {
-		if _, ok := pages[typesDir+"/"+f.Name()]; !ok {
-			t.Errorf("%s/%s has no resource type; run go generate ./internal/docs", typesDir, f.Name())
+	for _, dir := range generatedDirs {
+		files, err := os.ReadDir(filepath.Join(content, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if _, ok := pages[dir+"/"+f.Name()]; !ok {
+				t.Errorf("%s/%s is of nothing that tend has; run go generate ./internal/docs", dir, f.Name())
+			}
 		}
 	}
 }
@@ -73,6 +76,13 @@ func TestEverythingIsDescribed(t *testing.T) {
 		for _, f := range c.Flags {
 			check(c.Name+" "+f.Name, f.Doc)
 		}
+	}
+	goPkgs, err := readGoPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range slices.Concat(goPkgs.First, goPkgs.Others) {
+		check("package "+p.Name, p.Summary)
 	}
 	page, err := os.ReadFile(filepath.Join(content, "reference/meta-arguments.mdx"))
 	if err != nil {
@@ -199,6 +209,32 @@ func TestConfigsInPages(t *testing.T) {
 		if fleets[b.page] && b.file != "" && b.file != fleetFile && !used[filepath.Join(b.page, b.file)] {
 			t.Errorf("%s: no host gets %s", b.page, b.file)
 		}
+	}
+}
+
+// TestGoDocs formats a doc comment with everything that the pages have to
+// escape, mark as code or link.
+func TestGoDocs(t *testing.T) {
+	engine := &goPackage{Name: "engine", anchors: map[string]string{"Plan": "plan", "Plan.Err": "planerr"}}
+	target := &goPackage{Name: "target", anchors: map[string]string{"SelfBinary": "selfbinary", "Local": "local"}, parser: &comment.Parser{}}
+	f := goFormatter{target, map[string]*goPackage{"engine": engine, "target": target}}
+	got := f.doc(`SelfBinary takes a {map} of a<b, a *S and "text". See engine.Plan.Err,
+engine.Plan.Other and (Local), not (Remote) or GitHub; var.<name> is code, and so
+is `+"`tend\nplan <dir>`"+`:
+
+  - one
+  - context.Cause(ctx)
+
+It goes on:
+
+	if a < b {}
+`, []string{"SelfBinary"})
+	want := "`SelfBinary` takes a &#123;map&#125; of a&lt;b, a \\*S and `\"text\"`. " +
+		"See [`engine.Plan.Err`](/docs/reference/go/engine/#planerr), [`engine.Plan.Other`](/docs/reference/go/engine/#plan) " +
+		"and ([`Local`](/docs/reference/go/target/#local)), not (Remote) or GitHub; `var.<name>` is code, and so is `tend plan <dir>`:\n\n" +
+		"- one\n- `context.Cause(ctx)`\n\nIt goes on:\n\n```\nif a < b {}\n```"
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
