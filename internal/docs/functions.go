@@ -42,6 +42,7 @@ var functionExamples = map[string]string{
 	"lower":          `lower("Web-1")`,
 	"merge":          `merge({ web = 8080, api = 9090 }, { api = 9091 })`,
 	"plistencode":    `plistencode({ Label = "com.example.backup", RunAtLoad = true })`,
+	"range":          `[for n in range(1, 4) : format("web-%d", n)]`,
 	"replace":        `replace("web.example.com", ".", "-")`,
 	"sort":           `sort(["jq", "curl", "git"])`,
 	"split":          `split(",", "curl,git,jq")`,
