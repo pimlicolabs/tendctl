@@ -834,8 +834,8 @@ file "x" {
 	})
 }
 
-// TestModuleWithAProvider: a module declares the provider of its types itself,
-// and what it manages with that moves in and out of the module.
+// TestModuleWithAProvider: a module names the provider of its types, as the config
+// that calls it does, and what it manages with that moves in and out of the module.
 func TestModuleWithAProvider(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		install := postgresInstall(h)
@@ -846,7 +846,7 @@ func TestModuleWithAProvider(t *testing.T) {
 		roles := func() string {
 			return h.sql("postgres", "select string_agg(rolname || ' ' || rolcreatedb, ', ') from pg_roles where rolname like 'tend%'")
 		}
-		call := h.graph(install+`
+		call := h.graph(provider+install+`
 module "db" {
   source     = "./modules/db"
   name       = "tend_app"
