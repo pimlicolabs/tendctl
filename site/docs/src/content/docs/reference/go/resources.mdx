@@ -632,7 +632,7 @@ type AptRepositorySpec struct {
 
 #### `AptRepositorySpec.Name`
 
-Names the files: `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`. Renaming a repository fails with `on_remove = "forget"`: apt refuses the old and the new source side by side.
+Names the files: `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`. Renaming a repository fails with `lifecycle { on_remove = "forget" }`: apt refuses the old and the new source side by side.
 
 </Attribute>
 
@@ -717,7 +717,7 @@ SHA-256 of the archive, in hex, such as `download.<name>.sha256`. It is checked 
 
 #### `ArchiveSpec.StripComponents`
 
-Leading components to remove from each entry's name, as tar's `--strip-components`: 1 extracts node-v22.12.0-linux-x64`/bin/node` as bin/node. Entries left without a name are skipped. Default 0.
+Leading components to remove from each entry's name, as tar's `--strip-components`: 1 extracts `"node-v22.12.0-linux-x64/bin/node"` as `"bin/node"`. Entries left without a name are skipped. Default 0.
 
 </Attribute>
 
@@ -775,7 +775,7 @@ User whose `~/.ssh/authorized_keys` holds the key. The home directory comes from
 
 #### `AuthorizedKeySpec.Key`
 
-The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(`"alice.pub"`). The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default.
+The public key as a .pub file holds it, which `file()` reads: type, base64 data and an optional comment. The comment is written with the key. On EL9, EL10 and Fedora, sshd refuses RSA keys under 2048 bits by default.
 
 </Attribute>
 
@@ -949,7 +949,7 @@ Crate name, exactly as published, such as `"ripgrep"`: case and `"-"` or `"_"` m
 
 #### `CargoPackageSpec.User`
 
-Install it for this user, running cargo as them: into `~/.local`, with its executables in `~/.local/bin`. Their home directory must exist, with `~/.local` and `~/.cargo` in it: tend follows no link that leads out of the home. Omit it to install it for every user, as root: into `/usr/local`, with its executables in `/usr/local/bin`.
+Install it for this user, running cargo as them: into `~/.local`, with its executables in `~/.local/bin`. Their home directory must exist. When `~/.local` or `~/.cargo` is a link, it must not lead out of the home: tend does not follow it there. Omit it to install it for every user, as root: into `/usr/local`, with its executables in `/usr/local/bin`.
 
 </Attribute>
 
@@ -1357,7 +1357,7 @@ The ASCII-armored signing key, or several. Keep it in the config, with `file()`,
 
 #### `DnfRepositorySpec.Enabled`
 
-Use the repository in every dnf command; false keeps it for dnf `--enablerepo=<name>.` Default true.
+Use the repository in every dnf command. With false, dnf uses it only when `--enablerepo=<name>` asks for it. Default true.
 
 </Attribute>
 
@@ -1614,7 +1614,7 @@ Shell command that must accept the new content before it replaces the file, also
 
 #### `FileBlockSpec.Sensitive`
 
-Hide the file's content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the block's SHA-256. Set it on blocks that hold secrets, and pass strong secrets through a variable or `env()`: a weak one can be guessed from its SHA-256.
+Hide the file's content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the block's SHA-256. Set it for a secret that has no mark. A value marked as sensitive, such as a variable with `sensitive = true`, hides the file by itself. Mark a weak secret: it can be guessed from its SHA-256, but not from the digest that a mark shows instead.
 
 </Attribute>
 
@@ -1703,7 +1703,7 @@ Create the file when it is missing, with mode 0644 and its directory's owner and
 
 #### `FileLineSpec.Sensitive`
 
-Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff; other lines that another `file_line` finds in the file show as their SHA-256 too. Set it on lines that hold secrets, and pass strong secrets through a variable or `env()`: a weak one can be guessed from its SHA-256.
+Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff; other lines that another `file_line` finds in the file show as their SHA-256 too. Set it for a secret, in the line or elsewhere in the file, that has no mark. A value marked as sensitive, such as a variable with `sensitive = true`, hides the file by itself. Mark a weak secret: it can be guessed from its SHA-256, but not from the digest that a mark shows instead.
 
 </Attribute>
 
@@ -1772,7 +1772,7 @@ Validate and sensitive are not observed: they guard and hide writes.
 
 #### `FileReplaceSpec.Sensitive`
 
-Hide the change in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off, and the ID shows only the replacement's SHA-256. Set it when the replacement or the lines around it hold secrets, and pass strong secrets through a variable or `env()`: a weak one can be guessed from its SHA-256.
+Hide the change in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off, and the ID shows only the replacement's SHA-256. Set it for a secret, in the replacement or the lines around it, that has no mark. A value marked as sensitive, such as a variable with `sensitive = true`, hides the file by itself. Mark a weak secret: it can be guessed from its SHA-256, but not from the digest that a mark shows instead.
 
 </Attribute>
 
@@ -2080,7 +2080,7 @@ Exact version, as gem list shows it, such as `"13.2.1"` or `"2.0.0.rc1"`. Other 
 
 #### `GemPackageSpec.User`
 
-Install it for this user, running gem as them: in RubyGems' user directory (`~/.local/share/gem/ruby`/..., or `~/.gem/ruby`/... when `~/.gem` exists), with its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user, as root, with its commands in `/usr/local/bin`, which on a Mac only root may be able to change: on an Intel Mac with Homebrew, set user.
+Install it for this user, running gem as them: in RubyGems' user directory (`~/.local/share/gem/ruby/<ruby-version>`, or `~/.gem/ruby/<ruby-version>` when `~/.gem` exists), with its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user, as root, with its commands in `/usr/local/bin`, which on a Mac only root may be able to change: on an Intel Mac with Homebrew, set user.
 
 </Attribute>
 
@@ -2847,7 +2847,7 @@ type PipPackageSpec struct {
 
 #### `PipPackageSpec.Venv`
 
-Absolute path of the virtual environment, such as `python_venv.app.path`. It must be a venv, with a `pyvenv.cfg`: tend never installs into a system Python. The installer runs as the owner of its directory. When root owns the environment, let only root change anything in it: tend runs its Python as root.
+Absolute path of the virtual environment, such as `python_venv.app.path`. It must be a venv, with a `pyvenv.cfg`: tend never installs into a system Python. The installer runs as the owner of its directory. When a `python_venv` in the config makes it, refer to that resource or list it in `depends_on`. When root owns the environment, let only root change anything in it: tend runs its Python as root.
 
 </Attribute>
 
@@ -2925,7 +2925,7 @@ Package name on the index, which pipx names the application by, such as `"black"
 
 #### `PipxPackageSpec.User`
 
-Install it for this user: in pipx's home, under `~/.local` or on a Mac `~/Library/Application` Support/pipx, with its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user: in `/opt/pipx`, with its commands in `/usr/local/bin`. When root owns the environment, let only root change anything in it: tend runs its Python as root.
+Install it for this user: in pipx's home, under `~/.local` or on a Mac `"~/Library/Application Support/pipx"`, with its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user: in `/opt/pipx`, with its commands in `/usr/local/bin`. When root owns the environment, let only root change anything in it: tend runs its Python as root.
 
 </Attribute>
 
@@ -3530,7 +3530,7 @@ Start at boot. Default true. A unit without an [Install] section, such as one th
 
 #### `SystemdServiceSpec.Running`
 
-Keep it running. Default true.
+Keep it running. Default true. A job that ends by itself, such as one that a timer starts, needs false: otherwise every apply starts it again.
 
 </Attribute>
 
@@ -3538,7 +3538,7 @@ Keep it running. Default true.
 
 #### `SystemdServiceSpec.User`
 
-Manage the unit in this user's service manager (systemctl `--user`) instead of the system's. The user needs lingering enabled. Cannot be combined with `unit_file`.
+Manage the unit in this user's service manager (systemctl `--user`) instead of the system's. The user needs lingering enabled (loginctl enable-linger). Cannot be combined with `unit_file`.
 
 </Attribute>
 
