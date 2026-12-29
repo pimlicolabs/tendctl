@@ -39,7 +39,7 @@ var providers = sync.OnceValues(func() (map[string]resource.Registry, error) {
 	return out, nil
 })
 
-// providerTypes reads a provider's types as tend does, from its schema.json.
+// providerTypes reads a provider's types as tend does, from its schema.
 func providerTypes(name string) (resource.Registry, error) {
 	cmd := exec.Command("go", "run", "./"+name, "schema")
 	cmd.Dir, cmd.Stderr = providersDir, os.Stderr
@@ -52,7 +52,7 @@ func providerTypes(name string) (resource.Registry, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, "schema.json"), schema, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tend-"+name+"-schema.json"), schema, 0o644); err != nil {
 		return nil, err
 	}
 	release, err := provider.OpenRelease(name, dir)

@@ -96,7 +96,7 @@ String implements Transport: `"container <name>"`.
 ```go wrap
 type Local struct {
 	StateDir  string
-	Providers Providers
+	Providers *provider.Releases
 	Reveal    bool
 }
 ```
@@ -113,11 +113,11 @@ Plan, Apply and Import give this process the environment of a run ([`hostenv.Set
 
 </Attribute>
 
-<Attribute type="Providers">
+<Attribute type="*provider.Releases">
 
 #### `Local.Providers`
 
-Providers finds the providers that graphs name.
+Providers finds the providers that graphs declare.
 
 </Attribute>
 
@@ -169,22 +169,6 @@ func (l *Local) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error)
 
 Plan implements Target.
 
-### `Providers`
-
-```go wrap
-type Providers map[string]*provider.Release
-```
-
-Providers are the releases of providers, by name.
-
-#### `Providers.Types`
-
-```go wrap
-func (p Providers) Types(name string) (resource.Registry, error)
-```
-
-Types gives the types of the provider called name. It is what [`config.Options.Providers`](/docs/reference/go/config/#optionsproviders) takes.
-
 ### `Remote`
 
 ```go wrap
@@ -192,7 +176,7 @@ type Remote struct {
 	Transport    Transport
 	Binary       AgentBinary
 	SudoPassword string
-	Providers    Providers
+	Providers    *provider.Releases
 	Reveal       bool
 	HideClient   bool
 	// contains filtered or unexported fields
@@ -227,11 +211,11 @@ Binary finds the agent for the host. The agent must be built from the same versi
 
 </Attribute>
 
-<Attribute type="Providers">
+<Attribute type="*provider.Releases">
 
 #### `Remote.Providers`
 
-Providers finds the providers that graphs name.
+Providers finds the providers that graphs declare.
 
 </Attribute>
 

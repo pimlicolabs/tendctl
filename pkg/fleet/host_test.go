@@ -1,13 +1,13 @@
 package fleet
 
 import (
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
@@ -44,13 +44,13 @@ func TestTarget(t *testing.T) {
 	} {
 		f := loaded(t, "host \"web-1\" {\n config = [\"./base\"]\n "+attrs+"\n}\nhost \"web-2\" {\n config = [\"./base\"]\n}")
 		binary := func(goos, goarch string) (string, error) { return goos + "-" + goarch, nil }
-		o := Options{Binary: binary, Providers: target.Providers{"acme": nil}, SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
+		o := Options{Binary: binary, Providers: &provider.Releases{}, SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
 		got := ""
 		if at, err := f.Hosts[0].Target(o); err != nil {
 			got = err.Error()
 		} else {
 			r := at.(*target.Remote)
-			if !maps.Equal(r.Providers, o.Providers) {
+			if r.Providers != o.Providers {
 				t.Errorf("%s: providers %v", attrs, r.Providers)
 			}
 			if r.Binary == nil {

@@ -1,4 +1,6 @@
-provider "redis" {}
+provider "redis" {
+  source = "../dist"
+}
 
 apt_package "redis" {
   name = "redis-server"

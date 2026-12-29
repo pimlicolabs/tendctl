@@ -3,7 +3,7 @@
 // A provider is a binary that calls Main with types made by resource.Define.
 // tend copies it to the host, where the agent starts it and calls its types
 // through JSON lines on its standard input and output. Only the agent runs
-// providers: the controller reads their types from schema.json.
+// providers: the controller reads their types from a file, their schema.
 //
 // A provider is for software with an API or server of its own. Its types find
 // what they manage by a stable ID, and know of the host's files only what a
@@ -30,11 +30,22 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-// Protocol is the version of the protocol, the schema included. tend and a
-// provider work together only when theirs are the same.
-const Protocol = 6
+// Protocol is the version of the protocol, the schema included, that this
+// package speaks. tend works with the providers of this one and of the earlier
+// ones since OldestProtocol: providers have releases of their own, and a new tend
+// must not ask for a new release of each.
+//
+// A change to the messages or the schema raises Protocol. It also raises
+// OldestProtocol when a provider that does not know the change would do harm:
+// show what is to be hidden, or lead tend to a wrong plan. Otherwise the change
+// only adds fields, which a provider that does not know them ignores, and tend
+// takes their absence for what was so before.
+const (
+	Protocol       = 6
+	OldestProtocol = 6
+)
 
-// Schema describes a provider: what schema.json holds.
+// Schema describes a provider: what its program prints for "schema".
 type Schema struct {
 	Protocol int    `json:"protocol"`
 	Name     string `json:"name"`
@@ -88,12 +99,10 @@ func describe(name string, types []*resource.Type) (Schema, error) {
 
 // check reports what is wrong with the schema of a provider.
 func (s Schema) check() error {
-	switch {
-	case s.Protocol > Protocol:
-		return fmt.Errorf("it needs a newer tend: it speaks protocol %d, and this tend %d", s.Protocol, Protocol)
-	case s.Protocol < Protocol:
-		return fmt.Errorf("it is too old for this tend: it speaks protocol %d, and this tend %d", s.Protocol, Protocol)
-	case s.Name == "":
+	if err := speaks(s.Protocol, OldestProtocol, Protocol); err != nil {
+		return err
+	}
+	if s.Name == "" {
 		return errors.New("it has no name")
 	}
 	seen := map[string]bool{}
@@ -112,6 +121,22 @@ func (s Schema) check() error {
 		if err := resource.CheckTriggerActions(spec, t.TriggerActions); err != nil {
 			return fmt.Errorf("%s: %w", t.Name, err)
 		}
+	}
+	return nil
+}
+
+// speaks reports whether a tend that works with the protocols from oldest to
+// newest can use a provider of this one.
+func speaks(protocol, oldest, newest int) error {
+	mine := fmt.Sprint(newest)
+	if oldest != newest {
+		mine = fmt.Sprintf("%d to %d", oldest, newest)
+	}
+	switch {
+	case protocol > newest:
+		return fmt.Errorf("it needs a newer tend: it speaks protocol %d, and this tend %s", protocol, mine)
+	case protocol < oldest:
+		return fmt.Errorf("it is too old for this tend, which needs a newer release of it: it speaks protocol %d, and this tend %s", protocol, mine)
 	}
 	return nil
 }

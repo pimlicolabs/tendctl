@@ -2,13 +2,16 @@
 # build-provider <name> <directory>
 #
 # Builds the provider in providers/<name> into a directory with the layout of a
-# release, for `tend --provider <name>=<directory>`.
+# release, for `tend --provider <name>=<directory>`. The directory can hold several
+# providers.
 set -eu
 cd "$(dirname "$0")/.."
 name=$1
 mkdir -p "$2"
 dir=$(cd "$2" && pwd)
-go run "./providers/$name" schema > "$dir/schema.json"
+go run "./providers/$name" schema > "$dir/tend-$name-schema.json"
 for arch in ${ARCHS:-amd64 arm64}; do
-  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/tend-$name-linux-$arch" "./providers/$name"
+  # Without the commit in it, a provider that did not change is the same file in the
+  # next release, and hosts keep the one that they have.
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -buildvcs=false -ldflags "-s -w" -o "$dir/tend-$name-linux-$arch" "./providers/$name"
 done

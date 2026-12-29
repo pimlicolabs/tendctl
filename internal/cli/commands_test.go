@@ -3,12 +3,15 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 )
 
 // TestTestCancelled: a Ctrl-C while the container starts is reported as one,
@@ -176,5 +179,38 @@ func TestFmtDirectories(t *testing.T) {
 	is("web[1]/main.hcl", pretty)
 	if out, _, err := runTend(t, "fmt", "--check", "-c", "config", "-c", "empty"); err != nil || out != "" {
 		t.Errorf("formatted: %v: %s", err, out)
+	}
+}
+
+// TestValidateProviders: a config needs no flag for a provider whose source is a
+// directory. --provider takes the place of what a config declares.
+func TestValidateProviders(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("acme/tend-acme-schema.json", fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "attributes": [{"name": "name", "type": "string", "required": true}]}]}`, provider.Protocol))
+	const thing = "acme_thing \"x\" { name = \"x\" }\n"
+	write("local/main.hcl", "provider \"acme\" { source = \"../acme\" }\n"+thing)
+	write("remote/main.hcl", "provider \"acme\" { source = \"github.com/acme/tend-acme\" }\n"+thing)
+	write("fleet.hcl", "host \"a\" {\n  ssh = \"a\"\n  config = [\"./local\"]\n}\n")
+	for _, args := range [][]string{
+		{"-c", dir + "/local"},
+		{"-c", dir + "/remote", "--provider", "acme=" + dir + "/acme"},
+		{"-f", dir + "/fleet.hcl"},
+	} {
+		if _, stderr, err := runTend(t, append([]string{"validate"}, args...)...); err != nil {
+			t.Errorf("%v: %v\n%s", args, err, stderr)
+		}
+	}
+	if _, stderr, err := runTend(t, "validate", "-c", dir+"/remote"); err == nil || !strings.Contains(stderr, "provider acme: it has no version") {
+		t.Errorf("got %v\n%s", err, stderr)
 	}
 }

@@ -150,7 +150,7 @@ String returns the address as configs and plans write it, such as `module.site["
 ```go wrap
 type Graph struct {
 	Resources []Resource `json:"resources"`
-	Providers []string   `json:"providers,omitempty"`
+	Providers []Provider `json:"providers,omitempty"`
 	Imports   []Import   `json:"imports,omitempty"`
 	Removed   []Removed  `json:"removed,omitempty"`
 }
@@ -158,11 +158,11 @@ type Graph struct {
 
 Graph is the full desired state of one host.
 
-<Attribute type="[]string">
+<Attribute type="[]Provider">
 
 #### `Graph.Providers`
 
-Providers names the providers that the types of Resources come from.
+Providers are the providers that the config declares, also one that no resource needs: the host can have records of its types.
 
 </Attribute>
 
@@ -276,6 +276,44 @@ func (l Lifecycle) Ignores(attr string) bool
 ```
 
 Ignores reports whether manual changes to attr are ignored.
+
+### `Provider`
+
+```go wrap
+type Provider struct {
+	Name    string `json:"name"`
+	Source  string `json:"source"`
+	Version string `json:"version,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+	Dir     string `json:"dir,omitempty"`
+}
+```
+
+Provider is a provider as a config declares it: which release of it to use.
+
+<Attribute type="string">
+
+#### `Provider.Source`
+
+Source says where its releases are, as the config writes it: see [`provider.Releases`](/docs/reference/go/provider/#releases).
+
+</Attribute>
+
+<Attribute type="string">
+
+#### `Provider.Version`
+
+Version is that of the release, and SHA256 the hash of its SHA256SUMS.
+
+</Attribute>
+
+<Attribute type="string">
+
+#### `Provider.Dir`
+
+Dir is the directory of a Source that is one, on the machine that reads the config. It has no Version and SHA256.
+
+</Attribute>
 
 ### `RemovalRules`
 

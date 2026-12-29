@@ -44,7 +44,7 @@ type Event struct {
 type Engine struct {
 	Registry resource.Registry
 	Store    state.Store
-	// Providers are the binaries of the providers that the graph names
+	// Providers are the binaries of the providers that the graph declares
 	// (graph.Graph.Providers).
 	Providers []provider.Binary
 	// OnEvent receives progress; it may be nil.
@@ -353,6 +353,13 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		rec.TriggeredBy, rec.TriggerActions = it.res.TriggeredBy, it.res.TriggerActions
 	}
 	st.Forgotten, st.Listed = nil, nil
+	st.Providers = nil
+	for _, p := range g.Providers {
+		if st.Providers == nil {
+			st.Providers = map[string]string{}
+		}
+		st.Providers[p.Name] = p.Source
+	}
 	settleLeft(st)
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err

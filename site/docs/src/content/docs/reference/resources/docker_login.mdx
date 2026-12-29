@@ -24,7 +24,10 @@ config has to declare.
 ## Example
 
 ```hcl
-provider "docker" {}
+provider "docker" {
+  source  = "github.com/pimlicolabs/tend-providers/docker"
+  version = "0.1.0"
+}
 
 docker_login "ghcr" {
   registry = "ghcr.io"

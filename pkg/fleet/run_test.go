@@ -322,8 +322,8 @@ func TestFacts(t *testing.T) {
 func TestHostsShareNothing(t *testing.T) {
 	const n = 8
 	write(t, map[string]string{
-		"schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "doc": "", "attributes": [{"name": "name", "type": "string", "required": true, "doc": ""}]}]}`, provider.Protocol),
-		"base/main.hcl": `provider "acme" {}
+		"tend-acme-schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{"name": "acme_thing", "doc": "", "attributes": [{"name": "name", "type": "string", "required": true, "doc": ""}]}]}`, provider.Protocol),
+		"base/main.hcl": `provider "acme" { source = "github.com/acme/tend-acme" }
 variable "names" { type = list(string) }
 module "m" {
   source   = "../m"
@@ -334,7 +334,7 @@ file "all" {
   path    = "/all"
   content = join(" ", concat(module.m[*].name, keys(fleet.hosts)))
 }`,
-		"m/main.hcl": `provider "acme" {}
+		"m/main.hcl": `provider "acme" { source = "github.com/acme/tend-acme" }
 variable "name" {}
 acme_thing "x" { name = var.name }
 output "name" { value = acme_thing.x.name }`,
@@ -348,7 +348,7 @@ output "name" { value = acme_thing.x.name }`,
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := Open(loaded(t, src.String()).Hosts, Options{Parallel: n, Providers: target.Providers{"acme": release}})
+	r := Open(loaded(t, src.String()).Hosts, Options{Parallel: n, Providers: &provider.Releases{Overrides: map[string]*provider.Release{"acme": release}}})
 	r.open = func(h *Host) (target.Target, error) { return &host{name: h.Name}, nil }
 	for _, res := range r.Plan(t.Context()) {
 		if res.Err != nil {

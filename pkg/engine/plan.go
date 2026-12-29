@@ -139,7 +139,8 @@ type Problem struct {
 }
 
 // Note is what a resource tells about the host that no apply changes, such as
-// packages that nothing in the config declares.
+// packages that nothing in the config declares, or that a provider, at
+// "provider.<name>", comes from elsewhere than at the last apply.
 type Note struct {
 	Address string `json:"address"`
 	Message string `json:"message"`
@@ -1235,6 +1236,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	for _, rec := range earlier {
 		p.Forgotten = append(p.Forgotten, rec.Address)
+	}
+	for _, now := range g.Providers {
+		if was := st.Providers[now.Name]; was != "" && was != now.Source {
+			addr := "provider." + now.Name
+			p.Notes = append(p.Notes, Note{addr, fmt.Sprintf("it comes from %s now, and came from %s at the last apply. It goes on with what that one made", now.Source, was)})
+			p.Unrecorded = append(p.Unrecorded, addr)
+		}
 	}
 
 	pl := &planned{plan: p, items: items, toRun: items, madeAt: madeAt, left: left, leaving: leaving, dueToNone: dueToNone, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}

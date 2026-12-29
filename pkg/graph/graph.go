@@ -25,13 +25,28 @@ func ValidOnRemove(v string) bool { return v == OnRemoveDelete || v == OnRemoveF
 // Graph is the full desired state of one host.
 type Graph struct {
 	Resources []Resource `json:"resources"`
-	// Providers names the providers that the types of Resources come from.
-	Providers []string `json:"providers,omitempty"`
+	// Providers are the providers that the config declares, also one that no
+	// resource needs: the host can have records of its types.
+	Providers []Provider `json:"providers,omitempty"`
 	// Imports lists the resources that are tend's own though they are on
 	// the host already.
 	Imports []Import `json:"imports,omitempty"`
 	// Removed says what happens to resources that left the config.
 	Removed []Removed `json:"removed,omitempty"`
+}
+
+// Provider is a provider as a config declares it: which release of it to use.
+type Provider struct {
+	Name string `json:"name"`
+	// Source says where its releases are, as the config writes it: see
+	// provider.Releases.
+	Source string `json:"source"`
+	// Version is that of the release, and SHA256 the hash of its SHA256SUMS.
+	Version string `json:"version,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+	// Dir is the directory of a Source that is one, on the machine that reads
+	// the config. It has no Version and SHA256.
+	Dir string `json:"dir,omitempty"`
 }
 
 // Import makes the resource at To tend's own if it is on the host already,

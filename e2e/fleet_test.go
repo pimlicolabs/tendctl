@@ -1159,10 +1159,10 @@ host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
 func TestFleetProvider(t *testing.T) {
 	onFleet(t, 1, func(t *testing.T, h []*host) {
 		fleet := filepath.Join(writeTree(t, map[string]string{
-			"base/main.hcl": "provider \"postgres\" {}\npostgres_role \"app\" { name = \"app\" }\n",
+			"base/main.hcl": provided("postgres") + "postgres_role \"app\" { name = \"app\" }\n",
 			"fleet.hcl":     inContainer("a", h[0], `config = ["./base"]`),
 		}), "fleet.hcl")
-		provider := "postgres=" + providers["postgres"].Dir
+		provider := "postgres=" + providers.Overrides["postgres"].Dir
 		if out, stderr, code := tend(t, nil, "hosts", "-f", fleet, "--on", "a", "--provider", provider); code != 0 {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}

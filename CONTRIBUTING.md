@@ -26,8 +26,12 @@ its contract. The rules of this file hold for its types too, with these differen
 - A secret is a `provider.Secret`: plans and state hold a digest made with the host's key,
   `"hmac:"`, not the SHA-256. An attribute that names a file on the host is a
   `provider.HostFile`.
-- A change to the messages or the schema raises `provider.Protocol`, since tend and a
-  provider work together only when theirs are the same.
+- A change to the messages or the schema raises `provider.Protocol`. tend works with
+  older providers down to `provider.OldestProtocol`, whose comment says when to raise that
+  too. This is the one place where tend stays compatible with what is older than itself.
+- `release-providers.yml` releases all of tend's own providers together, in the repository
+  `pimlicolabs/tend-providers`. When their protocol is newer than that of tend's last
+  release, release tend first.
 
 ## Systems
 

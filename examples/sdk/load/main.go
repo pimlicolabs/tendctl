@@ -30,23 +30,24 @@ func main() {
 		vars[name] = value
 		return nil
 	})
-	providers := target.Providers{}
-	flag.Func("provider", "a provider's directory, as name=directory", func(s string) error {
+	providers := &provider.Releases{Overrides: map[string]*provider.Release{}}
+	flag.Func("provider", "use a provider from a directory, as name=directory", func(s string) error {
 		name, path, _ := strings.Cut(s, "=")
 		release, err := provider.OpenRelease(name, path)
 		if err != nil {
 			return err
 		}
-		providers[name] = release
+		providers.Overrides[name] = release
 		return nil
 	})
 	flag.Parse()
 
 	var err error
+	ctx := context.Background()
 	if *container == "" {
-		err = check(*dir, vars, providers)
+		err = check(ctx, *dir, vars, providers)
 	} else {
-		err = apply(context.Background(), *container, *dir, vars, providers)
+		err = apply(ctx, *container, *dir, vars, providers)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -54,14 +55,15 @@ func main() {
 }
 
 // load evaluates the config in dir. Without the facts of a host, the config is
-// only checked, and its graph is not complete.
-func load(dir string, vars map[string]string, providers target.Providers, host *facts.Facts) (*config.Result, error) {
+// only checked, and its graph is not complete. A provider that it declares is
+// downloaded when it is not in the cache.
+func load(ctx context.Context, dir string, vars map[string]string, providers *provider.Releases, host *facts.Facts) (*config.Result, error) {
 	result, diags := config.Load(config.Options{
 		Dirs:      []string{dir},
 		Vars:      vars,
 		Facts:     host,
 		Registry:  resources.Registry(),
-		Providers: providers.Types,
+		Providers: providers.Types(ctx),
 	})
 	hcl.NewDiagnosticTextWriter(os.Stderr, result.Files, 80, false).WriteDiagnostics(diags)
 	if diags.HasErrors() {
@@ -72,8 +74,8 @@ func load(dir string, vars map[string]string, providers target.Providers, host *
 
 // check looks for mistakes without a host, and lists the variables that have no
 // value yet.
-func check(dir string, vars map[string]string, providers target.Providers) error {
-	result, err := load(dir, vars, providers, nil)
+func check(ctx context.Context, dir string, vars map[string]string, providers *provider.Releases) error {
+	result, err := load(ctx, dir, vars, providers, nil)
 	if err != nil {
 		return err
 	}
@@ -86,7 +88,7 @@ func check(dir string, vars map[string]string, providers target.Providers) error
 	return nil
 }
 
-func apply(ctx context.Context, container, dir string, vars map[string]string, providers target.Providers) error {
+func apply(ctx context.Context, container, dir string, vars map[string]string, providers *provider.Releases) error {
 	t := &target.Remote{
 		Transport: &target.Docker{Container: container},
 		Binary:    agentBinary,
@@ -99,7 +101,7 @@ func apply(ctx context.Context, container, dir string, vars map[string]string, p
 	if err != nil {
 		return err
 	}
-	result, err := load(dir, vars, providers, &host)
+	result, err := load(ctx, dir, vars, providers, &host)
 	if err != nil {
 		return err
 	}

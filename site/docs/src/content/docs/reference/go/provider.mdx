@@ -16,7 +16,7 @@ import "github.com/pimlicolabs/tendctl/pkg/provider"
 
 Package provider adds resource types to tend from programs of their own.
 
-A provider is a binary that calls Main with types made by [`resource.Define`](/docs/reference/go/resource/#define). tend copies it to the host, where the agent starts it and calls its types through JSON lines on its standard input and output. Only the agent runs providers: the controller reads their types from `schema.json`.
+A provider is a binary that calls Main with types made by [`resource.Define`](/docs/reference/go/resource/#define). tend copies it to the host, where the agent starts it and calls its types through JSON lines on its standard input and output. Only the agent runs providers: the controller reads their types from a file, their schema.
 
 A provider is for software with an API or server of its own. Its types find what they manage by a stable ID, and know of the host's files only what a [`HostFile`](/docs/reference/go/provider/#hostfile) attribute names: of [`resource.Ctx`](/docs/reference/go/resource/#ctx) they have `DataDir`, Ignored, Logf, Once, Keep, RunValue, the commands, what tells tend how a Read, a Create or an Update went (Unseen, Unmet, Started), and what keeps the output of programs out of messages (HidesOutput, Shown, Misread, Conceal). They have no interface that [`resource.Type.CoreOnly`](/docs/reference/go/resource/#typecoreonly) names.
 
@@ -24,13 +24,28 @@ For a resource that holds a sensitive value, tend shows nothing that a program p
 
 ## Constants
 
-### `Protocol`
+### `Protocol`, `OldestProtocol`
 
 ```go wrap
-const Protocol = 6
+const (
+	Protocol       = 6
+	OldestProtocol = 6
+)
 ```
 
-Protocol is the version of the protocol, the schema included. tend and a provider work together only when theirs are the same.
+Protocol is the version of the protocol, the schema included, that this package speaks. tend works with the providers of this one and of the earlier ones since `OldestProtocol`: providers have releases of their own, and a new tend must not ask for a new release of each.
+
+A change to the messages or the schema raises Protocol. It also raises `OldestProtocol` when a provider that does not know the change would do harm: show what is to be hidden, or lead tend to a wrong plan. Otherwise the change only adds fields, which a provider that does not know them ignores, and tend takes their absence for what was so before.
+
+## Variables
+
+### `ErrNoBinary`
+
+```go wrap
+var ErrNoBinary = errors.New("no binary for this platform")
+```
+
+`ErrNoBinary` means that a release has nothing for the host's platform.
 
 ## Functions
 
@@ -42,13 +57,21 @@ func Digest(c *resource.Ctx, value string) (string, error)
 
 Digest stands for a secret value in what a type observes. It is the same for the same value on one host, and useless elsewhere for guessing the value: it is made with a random key that only root can read there.
 
+### `IsDir`
+
+```go wrap
+func IsDir(source string) bool
+```
+
+`IsDir` reports whether a source is a directory on this machine.
+
 ### `Main`
 
 ```go wrap
 func Main(name string, types ...*resource.Type)
 ```
 
-Main is the main function of a provider: `schema` prints its `schema.json`, and `serve` is how the agent starts it. The name of each type starts with the provider's name and `"_"`.
+Main is the main function of a provider: `schema` prints its schema, and `serve` is how the agent starts it. The name of each type starts with the provider's name and `"_"`.
 
 ### `OpenRelease`
 
@@ -56,7 +79,7 @@ Main is the main function of a provider: `schema` prints its `schema.json`, and 
 func OpenRelease(name, dir string) (*Release, error)
 ```
 
-`OpenRelease` reads the release of the provider called name in dir.
+`OpenRelease` reads the release of the provider called name in dir. It has all its files, and needs no SHA256SUMS.
 
 ### `Sum`
 
@@ -219,18 +242,19 @@ Types are the provider's types, which run in p.
 type Release struct {
 	Dir    string
 	Schema Schema
+	// contains filtered or unexported fields
 }
 ```
 
-Release is the directory of a provider's release: `schema.json`, and a binary tend-&lt;name>-&lt;os>-&lt;arch> for each platform.
+Release is a provider in a release: a directory with tend-&lt;name>`-schema.json` and a binary tend-&lt;name>-&lt;os>-&lt;arch> for each platform. Other providers can be in the same directory.
 
 #### `Release.Binary`
 
 ```go wrap
-func (r *Release) Binary(goos, goarch string) (string, error)
+func (r *Release) Binary(ctx context.Context, goos, goarch string) (string, error)
 ```
 
-Binary returns the path of the provider's binary for a host.
+Binary returns the path of the provider's binary for a host, or [`ErrNoBinary`](/docs/reference/go/provider/#errnobinary).
 
 #### `Release.Types`
 
@@ -239,6 +263,76 @@ func (r *Release) Types() (resource.Registry, error)
 ```
 
 Types are the provider's types, for evaluating a config: nothing runs.
+
+### `Releases`
+
+```go wrap
+type Releases struct {
+	Overrides   map[string]*Release
+	Cache       string
+	GitHubToken string
+	Log         func(string)
+	// contains filtered or unexported fields
+}
+```
+
+Releases finds the releases of the providers that configs declare, and downloads what it does not have. The source of a provider is one of
+
+- `github.com`/&lt;owner>/&lt;repo>: the release of that repository with the tag v&lt;version>. A release can hold several providers. `github.com`/&lt;owner>/&lt;repo>/&lt;name> says which one is meant, and has to agree with the provider's name.
+- `https://<host>/<path>`: the directory at that URL with the files of the release, where &#123;version&#125; stands for the version.
+- ./&lt;path> or ../&lt;path>: a directory on this machine, [`graph.Provider.Dir`](/docs/reference/go/graph/#providerdir).
+
+A download is used only when its SHA256SUMS has the hash that the config says. Nothing here runs a provider.
+
+The zero value is ready to use, by several goroutines too. With nil, no config can use a provider.
+
+<Attribute type="map[string]*Release">
+
+#### `Releases.Overrides`
+
+Overrides are used in place of what a config declares, by the provider's name. The declaration then needs no version.
+
+</Attribute>
+
+<Attribute type="string">
+
+#### `Releases.Cache`
+
+Cache is the directory that keeps downloads. The default is tend/providers in the user's cache directory.
+
+</Attribute>
+
+<Attribute type="string">
+
+#### `Releases.GitHubToken`
+
+`GitHubToken` is for the releases of private repositories at `github.com`.
+
+</Attribute>
+
+<Attribute type="func(string)">
+
+#### `Releases.Log`
+
+Log, if it is set, gets a line before each release is downloaded.
+
+</Attribute>
+
+#### `Releases.Open`
+
+```go wrap
+func (r *Releases) Open(ctx context.Context, p graph.Provider) (*Release, error)
+```
+
+Open returns the release that p declares. Its error does not name p.
+
+#### `Releases.Types`
+
+```go wrap
+func (r *Releases) Types(ctx context.Context) func(graph.Provider) (resource.Registry, error)
+```
+
+Types returns what [`config.Options.Providers`](/docs/reference/go/config/#optionsproviders) takes. ctx ends its downloads.
 
 ### `Schema`
 
@@ -250,7 +344,7 @@ type Schema struct {
 }
 ```
 
-Schema describes a provider: what `schema.json` holds.
+Schema describes a provider: what its program prints for `"schema"`.
 
 ### `Secret`
 

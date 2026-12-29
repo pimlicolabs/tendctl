@@ -224,8 +224,8 @@ func (l *loader) checkModule(m *module, f *source) *hcl.BodySchema {
 			l.fail(errDiag(fmt.Sprintf("a module cannot have the variable %q: in a call this name means something else", b.Labels[0]), b.DefRange().Ptr()))
 		case slices.ContainsFunc(schema.Blocks, func(s hcl.BlockHeaderSchema) bool { return s.Type == b.Type }):
 		default:
-			if p := l.undeclaredProvider(b.Type); p != "" {
-				l.fail(errDiag(fmt.Sprintf("%s is a type of the provider %s, which this module must declare to use it: add provider %q {}", b.Type, p, p), b.DefRange().Ptr()))
+			if p := l.providers[l.providerOf[b.Type]]; p != nil {
+				l.fail(errDiag(fmt.Sprintf("%s is a type of the provider %s, which this module must declare to use it: add\nprovider %q {\n  source = %q\n}", b.Type, p.Name, p.Name, p.Source), b.DefRange().Ptr()))
 				schema.Blocks = append(slices.Clone(schema.Blocks), hcl.BlockHeaderSchema{Type: b.Type, LabelNames: []string{"name"}})
 			}
 		}

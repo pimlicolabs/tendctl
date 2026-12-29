@@ -50,7 +50,7 @@ func (h *host) sql(database, statements string) string {
 
 func TestPostgresRole(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const provider = "provider \"postgres\" {}\n"
+		provider := provided("postgres")
 		install := postgresInstall(h)
 		role := func(attrs string) string {
 			return "\npostgres_role \"app\" {\n  depends_on = [exec.postgresql]\n" + attrs + "\n}\n"
@@ -151,7 +151,7 @@ postgres_role "odd" {
 }
 `))
 		h.sql("postgres", `create database odddb owner "odd ""hunter2"""`)
-		out, err := h.tend(h.config(provider+install+role(app)), "plan", "--provider", "postgres="+providers["postgres"].Dir)
+		out, err := h.tend(h.config(provider+install+role(app)), "plan", "--provider", "postgres="+providers.Overrides["postgres"].Dir)
 		if err == nil || !strings.Contains(out, `REASSIGN OWNED BY "(sensitive)"`) || strings.Contains(out, "hunter2") {
 			t.Errorf("a role with a sensitive name: %v: %s", err, out)
 		}
@@ -187,7 +187,7 @@ postgres_role "odd" {
 
 // databaseConfig is a config with PostgreSQL, the role app, and the databases.
 func databaseConfig(install, databases string) string {
-	return "provider \"postgres\" {}\n" + install + `
+	return provided("postgres") + install + `
 postgres_role "app" {
   name       = "app"
   depends_on = [exec.postgresql]
@@ -284,7 +284,7 @@ func TestPostgresDatabase(t *testing.T) {
 		h.sql("postgres", "create database legacy template template0 encoding 'LATIN1' lc_collate 'C' lc_ctype 'C'")
 
 		// An import makes it tend's own.
-		provider := "postgres=" + providers["postgres"].Dir
+		provider := "postgres=" + providers.Overrides["postgres"].Dir
 		if out, err := h.tend(h.config(legacy("")), "import", "postgres_database.legacy", "--provider", provider); err != nil || out != "postgres_database.legacy: the next apply takes it over\n" {
 			t.Fatalf("import: %v: %s", err, out)
 		}
@@ -324,11 +324,11 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 			}
 		}
 		// A database that stays keeps its owner.
-		forget := h.undecided(h.graph("provider \"postgres\" {}\n"+install+removed("postgres_database.app", "forget")), "postgres_role.app")
+		forget := h.undecided(h.graph(provided("postgres")+install+removed("postgres_database.app", "forget")), "postgres_role.app")
 		if got := forget.Problems[0].Message; !strings.Contains(got, "table s.users in the database tend1") {
 			t.Errorf("got %s", got)
 		}
-		h.apply(h.graph("provider \"postgres\" {}\n" + install + removed("postgres_database.app", "delete")))
+		h.apply(h.graph(provided("postgres") + install + removed("postgres_database.app", "delete")))
 		want(t, "what is left", there()+h.sql("postgres", "select rolname from pg_roles where rolname = 'app'"), "")
 
 		// Another name is another database, and the old one needs the decision.
@@ -415,7 +415,7 @@ func TestPostgresPort(t *testing.T) {
 		h.fixture("install -d -o postgres /var/lib/tendpg && "+as+"initdb -D /var/lib/tendpg/data >/dev/null && "+
 			as+"pg_ctl -D /var/lib/tendpg/data -l /var/lib/tendpg/log -o '-p 5433' -w start >/dev/null",
 			as+"pg_ctl -D /var/lib/tendpg/data -m immediate stop; rm -rf /var/lib/tendpg")
-		p := h.apply(h.graph("provider \"postgres\" {}\n" + install + `
+		p := h.apply(h.graph(provided("postgres") + install + `
 postgres_role "app" {
   name = "app"
   port = 5433
@@ -444,14 +444,14 @@ func TestPostgresStopped(t *testing.T) {
 		h.absent("postgresql*")
 		install := postgresInstall(h)
 		cfg := func(role string) *graph.Graph {
-			return h.graph("provider \"postgres\" {}\n" + role)
+			return h.graph(provided("postgres") + role)
 		}
 		const role = "postgres_role \"app\" {\n  name = \"app\"\n}\n"
 		const database = "postgres_database \"app\" {\n  name = \"tendapp\"\n}\n"
 		h.fails(cfg(role), "no PostgreSQL server answers")
 		h.fails(cfg(database), "no PostgreSQL server answers")
 		h.apply(h.graph(install))
-		both := h.graph("provider \"postgres\" {}\n" + install + role + database)
+		both := h.graph(provided("postgres") + install + role + database)
 		h.apply(both)
 		h.sh("pg_ctlcluster $(pg_lsclusters -h | awk '{print $1, $2}') stop")
 		p := h.undecided(h.graph(install), "postgres_database.app", "postgres_role.app")
@@ -500,7 +500,7 @@ func TestPostgresFoundOnceItRuns(t *testing.T) {
 		roles := func() string {
 			return h.sql("postgres", "select string_agg(rolname, ' ' order by rolname) from pg_roles where rolname in ('ours', 'theirs')")
 		}
-		g := h.graph("provider \"postgres\" {}\n" + install + `
+		g := h.graph(provided("postgres") + install + `
 postgres_role "theirs" {
   name       = "theirs"
   depends_on = [exec.postgresql]
@@ -532,7 +532,7 @@ postgres_role "ours" {
 			h.undecided(h.graph(install), "postgres_role.theirs")
 			want(t, "the roles", roles(), "ours theirs")
 		}
-		h.apply(h.graph("provider \"postgres\" {}\n" + install + removed("postgres_role.theirs", "forget")))
+		h.apply(h.graph(provided("postgres") + install + removed("postgres_role.theirs", "forget")))
 		want(t, "the roles after the removal", roles(), "theirs")
 	})
 }

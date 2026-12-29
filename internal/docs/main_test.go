@@ -459,11 +459,11 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 		EnvVars:  map[string]string{"domain": "example.com", "email": "ops@example.com", "upstream": "localhost:3000", "sites_dir": "/etc/caddy/sites", "db_password": "secret"},
 		Registry: resources.Registry(),
 		Facts:    &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04", Codename: "noble", Family: "debian"}, Arch: "amd64", User: "dev", Home: "/home/dev", SELinux: "enforcing"},
-		Providers: func(name string) (resource.Registry, error) {
-			if reg, ok := byProvider[name]; ok {
+		Providers: func(p graph.Provider) (resource.Registry, error) {
+			if reg, ok := byProvider[p.Name]; ok {
 				return reg, nil
 			}
-			return nil, fmt.Errorf("tend has no provider %s", name)
+			return nil, fmt.Errorf("tend has no provider %s", p.Name)
 		},
 	})
 	if diags.HasErrors() {

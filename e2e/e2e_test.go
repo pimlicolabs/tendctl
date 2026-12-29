@@ -41,8 +41,13 @@ var (
 )
 
 // providers are the providers a test's config can declare, built from this
-// repository.
-var providers = target.Providers{}
+// repository in place of the releases that the config names.
+var providers = &provider.Releases{Overrides: map[string]*provider.Release{}}
+
+// provided declares one of them.
+func provided(name string) string {
+	return fmt.Sprintf("provider %q {\n  source = \"github.com/pimlicolabs/tend-providers/%s\"\n}\n", name, name)
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv("TEND_E2E") != "1" {
@@ -75,7 +80,7 @@ func TestMain(m *testing.M) {
 				panic(string(out))
 			}
 		}
-		if providers[name], err = provider.OpenRelease(name, release); err != nil {
+		if providers.Overrides[name], err = provider.OpenRelease(name, release); err != nil {
 			panic(err)
 		}
 	}
@@ -737,7 +742,7 @@ func (h *host) graph(src string, extra ...string) *graph.Graph {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry(), Providers: providers.Types})
+	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry(), Providers: providers.Types(context.Background())})
 	if diags.HasErrors() {
 		h.t.Fatal(diags.Error())
 	}

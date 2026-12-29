@@ -13,7 +13,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
-// Main is the main function of a provider: `schema` prints its schema.json,
+// Main is the main function of a provider: `schema` prints its schema,
 // and `serve` is how the agent starts it. The name of each type starts with
 // the provider's name and "_".
 func Main(name string, types ...*resource.Type) {

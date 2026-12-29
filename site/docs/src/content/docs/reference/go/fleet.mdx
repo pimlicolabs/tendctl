@@ -201,10 +201,10 @@ Values sets variables of its config, by name. Its own win over those of its grou
 #### `Host.Config`
 
 ```go wrap
-func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Result, hcl.Diagnostics)
+func (h *Host) Config(fs *facts.Facts, providers func(graph.Provider) (resource.Registry, error)) (*config.Result, hcl.Diagnostics)
 ```
 
-Config evaluates the host's config with its values. Without facts the config is only checked: a value that needs an environment variable that is not set is then unknown, and otherwise an error. The result is never nil.
+Config evaluates the host's config with its values. Without facts the config is only checked: a value that needs an environment variable that is not set is then unknown, and otherwise an error. providers is [`config.Options.Providers`](/docs/reference/go/config/#optionsproviders). The result is never nil.
 
 #### `Host.Hide`
 
@@ -235,7 +235,7 @@ Target returns the target that reaches the host. It connects to nothing yet. Its
 ```go wrap
 type Options struct {
 	Binary       target.AgentBinary
-	Providers    target.Providers
+	Providers    *provider.Releases
 	SSHOptions   []string
 	SudoPassword string
 	Parallel     int
@@ -245,6 +245,14 @@ type Options struct {
 ```
 
 Options says how the hosts of a run are reached, and how many at a time.
+
+<Attribute type="*provider.Releases">
+
+#### `Options.Providers`
+
+Providers finds the providers that the configs declare.
+
+</Attribute>
 
 <Attribute type="[]string">
 

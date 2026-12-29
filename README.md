@@ -104,10 +104,11 @@ directory "data" {
 - Resource types cover files, packages, Homebrew, language packages, users and
   access, git, services (systemd's and macOS's launchd), system settings, macOS
   settings, the firewall and SELinux.
-- A `provider "docker" {}` block adds the types of a provider, a separate
-  program. tend has two, for Docker and PostgreSQL. Releases do not include them
-  yet: `scripts/build-provider docker ./tend-docker` builds one, and
-  `--provider docker=./tend-docker` says where it is.
+- A `provider` block adds the types of a provider, a separate program that tend
+  downloads from the `source` in the block: a GitHub repository, any other server, or
+  a directory. tend has two of its own, for Docker and PostgreSQL, released together
+  in `pimlicolabs/tend-providers` and built from this repository. `scripts/build-provider docker ./tend-docker` builds
+  one, and `--provider docker=./tend-docker` tries it in place of the release.
 
 The [documentation](site/docs/src/content/docs), served at `/docs/` on the
 site, has guides and a reference of every resource type, meta-argument, host

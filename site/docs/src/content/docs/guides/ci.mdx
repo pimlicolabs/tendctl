@@ -20,7 +20,9 @@ It refuses a config with resources that need systemd, such as a `systemd_service
 Both commands cover the [modules](/docs/guides/modules/) that the config calls. `tend fmt`
 checks only the directories that `-c` names, so repeat it for each module.
 When the config declares a [provider](/docs/guides/providers/), every command but
-`tend fmt` needs its `--provider` flag.
+`tend fmt` downloads it when it is not in `~/.cache/tend/providers`. For one in a private
+repository, set `GH_TOKEN`: the token that GitHub Actions gives a workflow reads only the
+workflow's own repository.
 
 With a [fleet file](/docs/guides/fleets/), `-f` checks that file and the config of
 each host in it, with the values that the host gets:

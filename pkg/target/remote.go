@@ -66,8 +66,8 @@ type Remote struct {
 	// SudoPassword is used when the login user is not root. Empty means
 	// sudo must not ask for a password.
 	SudoPassword string
-	// Providers finds the providers that graphs name.
-	Providers Providers
+	// Providers finds the providers that graphs declare.
+	Providers *provider.Releases
 	// Reveal is engine.Engine.Reveal.
 	Reveal bool
 	// HideClient keeps what the transport's client writes out of errors: ssh
@@ -260,7 +260,7 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	if err := r.prepare(ctx); err != nil {
 		return nil, err
 	}
-	if in.Providers, err = r.Providers.binaries(in.Graph, r.goos, r.goarch); err != nil {
+	if in.Providers, err = binaries(ctx, r.Providers, in.Graph, r.goos, r.goarch); err != nil {
 		return nil, err
 	}
 	for _, b := range in.Providers {

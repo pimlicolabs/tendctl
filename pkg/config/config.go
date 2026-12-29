@@ -67,9 +67,10 @@ type Options struct {
 	// set: resources.Registry() is all of tend's own. A block of a type that
 	// it does not have is an error.
 	Registry resource.Registry
-	// Providers gives the types of a provider that the config declares. Nil
-	// means there are none to declare.
-	Providers func(name string) (resource.Registry, error)
+	// Providers gives the types of a provider that the config declares:
+	// provider.Releases.Types finds and downloads it. Nil means there are none to
+	// declare.
+	Providers func(graph.Provider) (resource.Registry, error)
 	// Facts are the target host's facts. Nil means they are unknown: the
 	// config is only checked, missing variables and environment variables
 	// are allowed, and the returned graph is not complete.
@@ -136,7 +137,9 @@ type loader struct {
 	// modules are the directories that calls name, by where they really are,
 	// so that each is read once.
 	modules map[string]*module
-	// providerOf is the provider of each type that is not tend's own.
+	// providers are those that the config that is run declares, by name: nil
+	// until it is read. providerOf is the provider of each of their types.
+	providers  map[string]*declaredProvider
 	providerOf map[string]string
 	root       *scope
 	// scopes are the root and those of all calls, a caller before what it

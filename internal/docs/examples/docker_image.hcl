@@ -1,4 +1,7 @@
-provider "docker" {}
+provider "docker" {
+  source  = "github.com/pimlicolabs/tend-providers/docker"
+  version = "0.1.0"
+}
 
 docker_image "nginx" {
   name = "nginx:1.29"

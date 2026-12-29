@@ -11,13 +11,15 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // Options says how the hosts of a run are reached, and how many at a time.
 type Options struct {
-	Binary    target.AgentBinary
-	Providers target.Providers
+	Binary target.AgentBinary
+	// Providers finds the providers that the configs declare.
+	Providers *provider.Releases
 	// SSHOptions are extra ssh options for every host that ssh reaches. They
 	// come after those of the fleet file, and paths in them start there too.
 	SSHOptions []string
@@ -164,7 +166,7 @@ func (r *Run) config(ctx context.Context, res *Result) error {
 	if err := r.facts(ctx, res); err != nil {
 		return err
 	}
-	c, diags := res.Host.Config(&res.Facts, r.options.Providers)
+	c, diags := res.Host.Config(&res.Facts, r.options.Providers.Types(ctx))
 	res.Diags, res.Files, res.graph = diags, c.Files, c.Graph
 	if diags.HasErrors() {
 		return ErrConfig
