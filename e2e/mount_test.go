@@ -1228,8 +1228,10 @@ func TestSwapFileOpenWithoutMemory(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		// Swap of the host's own, as Fedora's in zram, has room for what is in
-		// the file. Turning it off does not last: systemd starts it again with
-		// the next service. So it stays on, and a process is promised as much
+		// the file. It cannot be turned off for the test: on Fedora 44 systemd
+		// starts it again with the next service, and on both 44 and 45 its
+		// device is at times still busy when it stops, and then it cannot be
+		// started again. So it stays on, and a process is promised as much
 		// memory as it holds, which waits for input and touches none of it.
 		const promised = `$(awk '$1 == "Committed_AS:" { print $2 }' /proc/meminfo)`
 		other, err := strconv.Atoi(strings.TrimSpace(h.sh("awk 'NR > 1 { kb += $3 } END { print kb + 0 }' /proc/swaps")))
