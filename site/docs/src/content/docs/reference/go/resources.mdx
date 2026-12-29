@@ -2581,7 +2581,7 @@ The job's label, such as `"dev.example.sync"`.
 
 #### `LaunchdServiceSpec.Plist`
 
-Content of the job's property list, as XML: `/Library/LaunchDaemons/<name>.plist`, or `~/Library/LaunchAgents/<name>.plist` with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good.
+Content of the job's property list, as XML: `/Library/LaunchDaemons/<name>.plist`, or `~/Library/LaunchAgents/<name>.plist` with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides: tend then leaves the file as it is, and refuses to load the job when launchd would not take the file, because another user owns it or others can write it. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good.
 
 </Attribute>
 

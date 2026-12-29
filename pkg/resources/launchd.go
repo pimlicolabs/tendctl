@@ -24,7 +24,7 @@ import (
 // LaunchdServiceSpec is a launchd job, optionally with its plist.
 type LaunchdServiceSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"The job's label, such as \"dev.example.sync\"."`
-	Plist   string `hcl:"plist,optional" json:"plist,omitempty" doc:"Content of the job's property list, as XML: /Library/LaunchDaemons/<name>.plist, or ~/Library/LaunchAgents/<name>.plist with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
+	Plist   string `hcl:"plist,optional" json:"plist,omitempty" doc:"Content of the job's property list, as XML: /Library/LaunchDaemons/<name>.plist, or ~/Library/LaunchAgents/<name>.plist with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides: tend then leaves the file as it is, and refuses to load the job when launchd would not take the file, because another user owns it or others can write it. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Whose job it is: a LaunchAgent of this user, which runs as them while they are logged in at the Mac. Their home directory must exist. While they are not logged in, tend writes the file, and launchd loads the job at their next login. Omit it for a LaunchDaemon, which runs as root, or as the plist's UserName, from boot on."`
 	Enabled *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Load the job at boot, or when the user logs in. It counts whatever the plist's Disabled key says. Default true."`
 	Running *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep the job loaded now. What launchd does with a loaded job is up to its plist: it keeps it running (KeepAlive), runs it once (RunAtLoad), or waits for its time, socket or path. So a job that waits for its schedule counts as running, and tend does not start it. false unloads the job, which stops it. Default true."`
@@ -435,6 +435,11 @@ func (j *launchdJob) converge(c *resource.Ctx, path string, enabled, running *bo
 			c.Logf("%s is not logged in: launchd loads %s at their next login", j.User, j.Name)
 		}
 	case run && (!st.Loaded || reload):
+		if j.Plist == "" {
+			if err := j.loadable(path); err != nil {
+				return err // nothing changed
+			}
+		}
 		if is {
 			if err := j.setBarred(c, false); err != nil {
 				return err
@@ -533,6 +538,24 @@ func (j *launchdJob) refused(f jobFile) string {
 		return "others can write its plist, so launchd does not load it"
 	}
 	return ""
+}
+
+// loadable refuses to load a job without plist from a file at path that launchd
+// does not load, for its owner or mode. The file is not tend's, so tend does not
+// make it root's either: it can say what another user wrote.
+func (j *launchdJob) loadable(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil // launchd says what it makes of that
+	}
+	f := jobFile{there: true, meta: idMeta{UID: int(statOf(fi).Uid), Mode: fi.Mode() & permBits}}
+	if j.User != "" && f.meta.UID == 0 {
+		f.meta.UID = j.owner.UID // launchd takes a user's job from root too
+	}
+	if why := j.refused(f); why != "" {
+		return fmt.Errorf("%s: %s. Without plist, tend leaves the file as it is: check what it runs, then make it %s's, with mode 0644, or set plist", path, why, j.owner.Name)
+	}
+	return nil
 }
 
 // outdated says why the job that launchd has is not the one of the spec's plist,
@@ -813,9 +836,10 @@ func (launchdImpl) Desired(_ *resource.Ctx, s *LaunchdServiceSpec) (launchdObser
 	return o, nil
 }
 
-// Preview shows the change to the plist.
+// Preview shows the change to the plist. Without one, it refuses to load a job
+// that launchd would not take, unless something changes the file before.
 func (launchdImpl) Preview(c *resource.Ctx, s *LaunchdServiceSpec) (resource.Preview, error) {
-	if s.Plist == "" || ignored(c, "plist_sha256") {
+	if s.Plist == "" && (c.Unsettled || !*s.Running) || s.Plist != "" && ignored(c, "plist_sha256") {
 		return resource.Preview{}, nil
 	}
 	j, ok, err := s.open(c)
@@ -823,6 +847,13 @@ func (launchdImpl) Preview(c *resource.Ctx, s *LaunchdServiceSpec) (resource.Pre
 		return resource.Preview{}, err
 	}
 	defer j.dir.Close()
+	if s.Plist == "" {
+		st, err := j.look(c)
+		if err == nil && (!st.Loaded && !st.NoSession && !ignored(c, "running") || st.failing(c) != "" && !ignored(c, "problems")) {
+			err = j.loadable(st.Path)
+		}
+		return resource.Preview{}, err
+	}
 	f, err := j.read()
 	if err != nil {
 		return resource.Preview{}, err
@@ -887,7 +918,7 @@ func (j *launchdJob) apply(c *resource.Ctx, was jobFile, cur launchdObserved) er
 		return err
 	}
 	if j.Plist == "" || cur.PlistSHA256 == sha256Hex([]byte(j.Plist)) {
-		if len(cur.Problems) > 0 && j.refused(was) != "" {
+		if j.Plist != "" && len(cur.Problems) > 0 && j.refused(was) != "" {
 			if err := j.write(was.content, j.meta(), was.unloaded); err != nil {
 				return err
 			}

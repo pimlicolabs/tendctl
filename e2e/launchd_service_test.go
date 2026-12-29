@@ -595,6 +595,64 @@ func TestLaunchdServiceSameLabel(t *testing.T) {
 	})
 }
 
+// TestLaunchdServiceNotOurs: a job without plist whose file launchd does not load,
+// for its owner or mode. The plan fails and says so, and neither the file nor the job
+// changes, unless a resource before it has the file right. launchd takes a user's job
+// from a file of root's.
+func TestLaunchdServiceNotOurs(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		f, err := h.target.Facts(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const label, target, file = "dev.tend.e2e.launchd.not-ours", "system/dev.tend.e2e.launchd.not-ours", daemons + "dev.tend.e2e.launchd.not-ours.plist"
+		// sleep fails at once with a time that is none, and launchd tries again.
+		h.jobFixture(label, jobPlist(label, "never", keepAlive))
+		crashed := "for i in 1 2 3 4 5 6 7 8 9 10; do launchctl print " + target + " | grep -q 'last exit code = 1' && exit; sleep 0.2; done; exit 1"
+		g := h.graph(job(label, "", ""))
+		for _, k := range []struct{ hand, stat, err string }{
+			{"chown " + f.User + " " + file, "644 " + f.User, f.User + " owns its plist, so launchd does not load it"},
+			{"chmod 666 " + file, "666 root", "others can write its plist, so launchd does not load it"},
+		} {
+			h.sh(crashed)
+			h.sh(k.hand)
+			for _, loaded := range []bool{true, false} {
+				if !loaded {
+					h.sh("launchctl bootout --wait " + target)
+					if out := h.sh("launchctl bootstrap system " + file + " 2>&1 || true"); !strings.Contains(out, "Input/output error") {
+						t.Fatalf("%s: launchd loads it: %s", k.hand, out)
+					}
+				}
+				h.fails(g, file+": "+k.err)
+				if _, err := h.target.Plan(t.Context(), g); err == nil || !strings.Contains(err.Error(), k.err) {
+					t.Fatalf("%s, loaded %v: planned: %v", k.hand, loaded, err)
+				}
+				if got := h.sh("stat -c '%a %U' " + file); got != k.stat+"\n" {
+					t.Fatalf("%s, loaded %v: the file has %s", k.hand, loaded, got)
+				}
+				if got := h.launchdJob(target); (got != "unloaded") != loaded {
+					t.Fatalf("%s: loaded %v, now %s", k.hand, loaded, got)
+				}
+			}
+			h.sh("chown root " + file + "; chmod 644 " + file + "; launchctl bootstrap system " + file)
+		}
+		h.sh("launchctl bootout --wait " + target + "; chown " + f.User + " " + file)
+		h.apply(h.graph("file \"plist\" {\n  path = \"" + file + "\"\n  content = <<EOT\n" + jobPlist(label, "86111", keepAlive) + "EOT\n}\n" +
+			job(label, "", "  depends_on = [file.plist]")))
+		h.process(target, "root", "86111")
+
+		const agent = "dev.tend.e2e.launchd.agent-of-root"
+		dir, domain := f.Home+"/Library/LaunchAgents", "gui/"+strings.TrimSpace(h.sh("id -u "+f.User))
+		h.fixture("test -d "+dir+" || install -d -o "+f.User+" "+dir+"; printf %s "+quote(jobPlist(agent, "86112", keepAlive))+" > "+dir+"/"+agent+".plist",
+			"launchctl bootout --wait "+domain+"/"+agent+" 2>/dev/null; rm -f "+dir+"/"+agent+".plist")
+		h.apply(h.graph(job(agent, "", "  user = host.user\n") + removed("file.plist", "forget")))
+		h.process(domain+"/"+agent, f.User, "86112")
+		if got := h.sh("stat -c %U " + dir + "/" + agent + ".plist"); got != "root\n" {
+			t.Fatalf("root's file is now %s", got)
+		}
+	})
+}
+
 // TestLaunchdServiceHardLink: tend neither shows nor changes a file that a user
 // cannot read and has a hard link to where their plist is.
 func TestLaunchdServiceHardLink(t *testing.T) {

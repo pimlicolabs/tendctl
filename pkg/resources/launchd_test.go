@@ -574,6 +574,86 @@ func TestLaunchdServiceProblems(t *testing.T) {
 	}
 }
 
+// TestLaunchdServiceNotOurs: without plist, tend leaves a file that launchd does
+// not load as it is. The plan of what would load it fails, and so does an apply,
+// before it stops the job.
+func TestLaunchdServiceNotOurs(t *testing.T) {
+	const crashing = "\tstate = spawn scheduled\n\truns = 9\n\tlast exit code = 3\n"
+	const writable, owned = "others can write its plist, so launchd does not load it", " owns its plist, so launchd does not load it"
+	for _, k := range []struct {
+		name    string
+		loaded  bool
+		say     string
+		mode    os.FileMode
+		theirs  bool // the file is another user's
+		ignored string
+		settled bool // nothing changes the file before
+		err     string
+		plans   bool
+	}{
+		{"it crashes", true, crashing, 0o664, false, "", true, writable, false},
+		{"it crashes, another user's", true, crashing, 0o644, true, "", true, owned, false},
+		{"it crashes, ignored", true, crashing, 0o664, false, "problems", true, writable, true},
+		{"it is not loaded", false, "", 0o664, false, "", true, writable, false},
+		{"it is not loaded, ignored", false, "", 0o664, false, "running", true, "", true},
+		{"it is not loaded, and its file changes before", false, "", 0o664, false, "", false, writable, true},
+		{"it runs", true, "", 0o664, false, "", true, "", true},
+	} {
+		t.Run(k.name, func(t *testing.T) {
+			f := newFakeLaunchd(t)
+			if k.theirs {
+				daemonOwner.UID++
+			}
+			text := jobPlist("x", sleepArgs)
+			f.write(text)
+			if err := os.Chmod(f.plist(), k.mode); err != nil {
+				t.Fatal(err)
+			}
+			if k.loaded {
+				f.load()
+			}
+			if k.say != "" {
+				f.set("say", k.say)
+			}
+			refused := func(what string, err error, want string) {
+				t.Helper()
+				if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), f.plist()+": ") || !strings.Contains(err.Error(), want)) {
+					t.Errorf("%s: %v, want %q", what, err, want)
+				}
+			}
+			c, s, before := f.ctx(), normalized(t, LaunchdServiceSpec{Name: "x"}), f.state()
+			c.Ignored, c.Unsettled = map[string]any{k.ignored: nil}, !k.settled
+			want := k.err
+			if k.plans {
+				want = ""
+			}
+			_, err := launchdImpl{}.Preview(c, s)
+			refused("planned", err, want)
+			o, _, err := launchdImpl{}.Read(c, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused("updated", launchdImpl{}.Update(c, s, o, launchdData{}), k.err)
+			if k.loaded {
+				want := writable
+				if k.theirs {
+					want = owned
+				}
+				refused("restarted", launchdImpl{}.Trigger(c, s, triggerRestart), want)
+			}
+			if got := f.changes(); got != "" || f.state() != before {
+				t.Errorf("ran %q, is %s", got, f.state())
+			}
+			if fi, err := os.Stat(f.plist()); err != nil || fi.Mode().Perm() != k.mode {
+				t.Errorf("mode %v, %v", fi.Mode(), err)
+			}
+			if got, err := os.ReadFile(f.plist()); err != nil || string(got) != text {
+				t.Errorf("content %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestLaunchdServiceTrigger(t *testing.T) {
 	yes, no := true, false
 	for _, k := range []struct {
