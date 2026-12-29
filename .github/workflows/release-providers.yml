@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -36,10 +37,19 @@ jobs:
           done
           (cd dist && sha256sum tend-* > SHA256SUMS)
           cat dist/SHA256SUMS
+      # The workflow's own token reaches only this repository. The GitHub App can write
+      # to tend-providers, and trusts this file on main without a stored key: that is
+      # its workload federation policy.
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ vars.TEND_PROVIDERS_APP_CLIENT_ID }}
+          owner: pimlicolabs
+          repositories: tend-providers
+          permission-contents: write
       - name: Publish
         env:
-          # The workflow's own token reaches only this repository.
-          GH_TOKEN: ${{ secrets.TEND_PROVIDERS_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           VERSION: ${{ inputs.version }}
         run: |
           {
