@@ -535,6 +535,12 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 			t.Errorf("%s: %s", expr, errs)
 		}
 	}
+	// Whether there is a file outside is not said either.
+	for path, want := range map[string]string{"a.txt": `"true"`, "in": `"true"`, "nope": `"false"`, "sub/nope": `"false"`, "dangling": `"false"`, "../secret": "is outside", "../nope": "is outside", "out": "is outside", "outdir/nope": "is outside", "/nope": "is outside", "sub": "is not a regular file"} {
+		if got, errs := run(`fileexists(var.path) ? "true" : "false"`, path); got != want && (errs == "" || !strings.Contains(errs, want)) {
+			t.Errorf("fileexists of %s: %s%s, want %s", path, got, errs, want)
+		}
+	}
 	for expr := range all {
 		want := fmt.Sprintf("config/real/pipe is a link to /dev/fd/%d: ", pipe.Fd())
 		if pipeHasPath(pipe) {

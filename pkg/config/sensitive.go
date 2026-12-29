@@ -211,7 +211,7 @@ var errSensitiveArgument = errors.New("an argument is sensitive, and is not show
 
 // printedKeys has, for each function that returns the keys of a map or a text with
 // them, the marks of the keys that it returns of an argument.
-var printedKeys = map[string]func(cty.Value) cty.ValueMarks{"format": keyMarks, "jsonencode": keyMarks, "keys": ownKeyMarks, "plistencode": keyMarks}
+var printedKeys = map[string]func(cty.Value) cty.ValueMarks{"format": keyMarks, "jsonencode": keyMarks, "keys": ownKeyMarks, "plistencode": keyMarks, "yamlencode": keyMarks}
 
 // discreet returns f, which configs call by name, with errors that show nothing
 // sensitive, and with the text of what it returns in the marks. An error can quote

@@ -17,6 +17,9 @@ import (
 // functionExamples has a call of every function. The reference shows it
 // with the result the function really returns.
 var functionExamples = map[string]string{
+	"base64decode":   `base64decode("dGVuZA==")`,
+	"base64encode":   `base64encode("tend")`,
+	"can":            `can(regex("^v[0-9]+$", "v12"))`,
 	"coalesce":       `coalesce(null, "fallback")`,
 	"concat":         `concat(["curl"], ["git", "jq"])`,
 	"contains":       `contains(["dev", "staging"], "dev")`,
@@ -26,6 +29,7 @@ var functionExamples = map[string]string{
 	"file":           `file("keys/docker.asc")`,
 	"filebase64":     `filebase64("files/logo.png")`,
 	"fileexecutable": `fileexecutable("files/deploy.sh") ? "0755" : "0644"`,
+	"fileexists":     `fileexists("files/motd") ? file("files/motd") : ""`,
 	"fileset":        `fileset("files/app", "**/*.conf")`,
 	"sensitive":      `sensitive(trimspace(file("secrets/api.key")))`,
 	"setsubtract":    `setsubtract(["api", "web", "db"], ["db"])`,
@@ -41,9 +45,11 @@ var functionExamples = map[string]string{
 	"lookup":         `lookup({ web = 8080 }, "api", 80)`,
 	"lower":          `lower("Web-1")`,
 	"merge":          `merge({ web = 8080, api = 9090 }, { api = 9091 })`,
+	"one":            `one([for name, port in { web = 80, api = 9090 } : name if port < 1024])`,
 	"plistencode":    `plistencode({ Label = "com.example.backup", RunAtLoad = true })`,
 	"range":          `[for n in range(1, 4) : format("web-%d", n)]`,
-	"replace":        `replace("web.example.com", ".", "-")`,
+	"regex":          `regex("^v([0-9]+)[.]([0-9]+)", "v1.28.3")`,
+	"replace":        `replace("Web 1 (old)", "/[^A-Za-z0-9]+/", "-")`,
 	"sort":           `sort(["jq", "curl", "git"])`,
 	"split":          `split(",", "curl,git,jq")`,
 	"templatefile":   `templatefile("Caddyfile.tmpl", { domain = var.domain })`,
@@ -53,15 +59,19 @@ var functionExamples = map[string]string{
 	"trimprefix":     `trimprefix("v1.2.3", "v")`,
 	"trimspace":      `trimspace("  tend\n")`,
 	"trimsuffix":     `trimsuffix("web.service", ".service")`,
+	"try":            `try(jsondecode("{\"port\": 8080}").host, "127.0.0.1")`,
 	"upper":          `upper("web")`,
+	"urlencode":      `"https://example.com/k3s/${urlencode("v1.31.4+k3s1")}"`,
 	"values":         `values({ web = 8080, api = 9090 })`,
+	"yamldecode":     `yamldecode("port: 8080\ntags: [web, 1]\n")`,
+	"yamlencode":     `yamlencode({ port = 8080, tags = ["web", "yes"] })`,
 }
 
 // readsInputs names the functions whose result depends on the machine tend
 // runs on, so their examples show none.
 var readsInputs = map[string]bool{
 	"env": true, "file": true, "templatefile": true, "filebase64": true,
-	"fileexecutable": true, "fileset": true, "dirset": true, "symlinkset": true,
+	"fileexecutable": true, "fileexists": true, "fileset": true, "dirset": true, "symlinkset": true,
 	"sensitive": true, // which shows nowhere
 }
 

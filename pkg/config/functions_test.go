@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function/stdlib"
 )
 
 // tree makes a source tree in a new directory. Entries: "f:<path>" a file
@@ -254,6 +258,103 @@ func TestJSONDecode(t *testing.T) {
 	}
 }
 
+// evaluated returns the value of an expression as jsonencode writes it, or "error: " and why
+// it has none.
+func evaluated(t *testing.T, expr string, partial bool) string {
+	t.Helper()
+	parsed, diags := hclsyntax.ParseExpression([]byte(expr), "x.hcl", hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Fatal(expr, diags)
+	}
+	v, diags := Evaluate(parsed, &hcl.EvalContext{Functions: Functions("", partial)})
+	switch {
+	case diags.HasErrors():
+		return "error: " + diags.Error()
+	case !v.IsWhollyKnown():
+		return "unknown"
+	}
+	out, err := stdlib.JSONEncode(v)
+	if err != nil {
+		t.Fatal(expr, err)
+	}
+	return out.AsString()
+}
+
+func TestExpressions(t *testing.T) {
+	os.Unsetenv("TEND_TEST_UNSET")
+	for expr, want := range map[string]string{
+		`try({ a = 1 }.a, 2)`:                       "1",
+		`try({ a = 1 }.b, 2)`:                       "2",
+		`try({ a = 1 }.b, [][0], "x")`:              `"x"`,
+		`try({ a = null }.a, 2)`:                    "null",
+		`try(env("TEND_TEST_UNSET"), "dev")`:        `"dev"`,
+		`[for x in [{ p = 1 }, {}] : try(x.p, 80)]`: "[1,80]",
+		`try(try({}.a), try({}.b, 3))`:              "3",
+		`try({}.a, {}["b"])`:                        `error: no argument has a value:`,
+		`try()`:                                     "error: at least one argument",
+		`try(var.nope, 1)`:                          "1", // declared or not is seen before
+		`can({ a = 1 }.a)`:                          "true",
+		`can({ a = 1 }.b)`:                          "false",
+		`can(regex("^v[0-9]", "v1"))`:               "true",
+		`can(regex("^v[0-9]", "1"))`:                "false",
+
+		`one([])`:                "null",
+		`one(["a"])`:             `"a"`,
+		`one(toset([]))`:         "null",
+		`one(toset(["a", "a"]))`: `"a"`,
+		`one([[1, 2]])`:          "[1,2]",
+		`one(["a", "b"])`:        "error: the list has 2 elements, not one or none",
+		`one(toset(["a", "b"]))`: "error: the list has 2 elements, not one or none",
+		`one("a")`:               "error: it takes a list or a set, not string",
+		`one({ a = 1 })`:         "error: it takes a list or a set, not object",
+
+		`regex("[0-9]+", "a12b3")`:                     `"12"`,
+		`regex("([a-z])([0-9]+)", "a12b3")`:            `["a","12"]`,
+		`regex("(?P<name>[a-z])(?P<n>[0-9]+)", "a12")`: `{"n":"12","name":"a"}`,
+		`regex("x", "a")`:                              "error: did not match",
+		`regex("(", "a")`:                              "error: missing closing )",
+
+		`replace("a1b22", "/[0-9]+/", "-")`: `"a-b-"`,
+		`replace("ab", "/(a)(b)/", "$2$1")`: `"ba"`,
+		`replace("a.b", ".", "-")`:          `"a-b"`,
+		`replace("a/b", "/", "-")`:          `"a-b"`,
+		`replace("http://x//y", "//", "/")`: `"http:/x/y"`,
+		`replace("/etc/x", "/etc", "/opt")`: `"/opt/x"`,
+		`replace("a", "/(/", "")`:           "error: error parsing regexp",
+
+		`base64encode("é")`:       `"w6k="`,
+		`base64decode("w6k=")`:    `"é"`,
+		`base64decode("w6k")`:     "error: illegal base64 data",
+		`base64decode("/w==")`:    "error: not valid UTF-8",
+		`urlencode("a b/c+d&é%")`: `"a+b%2Fc%2Bd%26%C3%A9%25"`,
+
+		`yamldecode("a: 1\nb: [x, true, ~]\nc: {}\n")`:                              `{"a":1,"b":["x",true,null],"c":{}}`,
+		`yamldecode("x: &x {p: 1, q: 1}\nz: {<<: *x, p: 2}\n").z`:                   `{"p":2,"q":1}`,
+		`yamldecode("a: 1\na: 2\n")`:                                                `error: mapping key "a" already defined at line 1`,
+		`yamldecode("- {b: {c: 1, c: 1}}")`:                                         `error: mapping key "c" already defined at line 1`,
+		`yamldecode("a: 1\n---\na: 2\n")`:                                           "error: extra content",
+		`yamldecode("a: [")`:                                                        "error: not valid YAML",
+		`yamldecode("")`:                                                            "error: missing start of document",
+		`yamlencode({ b = "yes", a = 1, c = "0644", d = null, e = [] })`:            `"\"a\": 1\n\"b\": \"yes\"\n\"c\": \"0644\"\n\"d\": null\n\"e\": []\n"`,
+		`yamldecode(yamlencode({ on = "no", m = "a: b\nc\n", l = [{ x = 1.5 }] }))`: `{"l":[{"x":1.5}],"m":"a: b\nc\n","on":"no"}`,
+	} {
+		got := evaluated(t, expr, false)
+		if reason, fails := strings.CutPrefix(want, "error: "); got != want && !(fails && strings.HasPrefix(got, "error: ") && strings.Contains(got, reason)) {
+			t.Errorf("%s = %s, want %s", expr, got, want)
+		}
+	}
+	// While a config is checked, what is not known yet can still fail.
+	const unset = `env("TEND_TEST_UNSET")`
+	for _, expr := range []string{
+		`try(` + unset + `, 1)`, `try({ a = ` + unset + ` }, 1)`, `can(` + unset + `)`, `one([` + unset + `])`, `one(toset([` + unset + `, "a"]))`,
+		`regex("a", ` + unset + `)`, `regex(` + unset + `, "a")`, `base64decode(` + unset + `)`, `yamldecode(` + unset + `)`, `yamlencode([` + unset + `])`, `replace("a", ` + unset + `, "")`,
+	} {
+		if got := evaluated(t, expr, true); got != "unknown" {
+			t.Errorf("%s = %s, want unknown", expr, got)
+		}
+	}
+}
+
 func TestPlistEncode(t *testing.T) {
 	got, err := call("", "plistencode", cty.ObjectVal(map[string]cty.Value{
 		"b": cty.TupleVal([]cty.Value{cty.NumberIntVal(1), cty.MustParseNumberVal("0.5"), cty.StringVal("x")}),
@@ -312,6 +413,13 @@ func TestFileFunctions(t *testing.T) {
 	}
 	if _, err := call(dir, "filebase64", cty.StringVal("d")); err == nil || !strings.Contains(err.Error(), "d is not a regular file") {
 		t.Errorf("filebase64 of a directory: %v", err)
+	}
+
+	for path, want := range map[string]string{"text": "true", "bin": "true", "nope": "false", "d/nope": "false", "d": "d is not a regular file"} {
+		v, err := call(dir, "fileexists", cty.StringVal(path))
+		if got := fmt.Sprint(err); err == nil && fmt.Sprint(v.True()) != want || err != nil && !strings.Contains(got, want) {
+			t.Errorf("fileexists of %s: %#v %v", path, v, err)
+		}
 	}
 
 	for mode, want := range map[os.FileMode]bool{0o644: false, 0o664: false, 0o655: false, 0o755: true, 0o775: true, 0o711: true} {

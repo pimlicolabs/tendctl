@@ -72,6 +72,10 @@ func TestSensitiveFollows(t *testing.T) {
 		"set variable":        `join(",", var.set)`,
 		"map variable":        `var.map["a"]`,
 		"coalesce":            `coalesce(null, var.s)`,
+		"base64decode":        `base64decode(base64encode(var.s))`,
+		"base64encode":        `base64encode(var.s)`,
+		"can":                 `can(regex("^x", var.s)) ? "yes" : "no"`,
+		"can, of an index":    `can({ a = "x" }[var.s]) ? "yes" : "no"`,
 		"concat":              `concat(["a"], [var.s])[1]`,
 		"contains":            `contains(["a"], var.s) ? "yes" : "no"`,
 		"distinct":            `distinct([var.s, var.s])[0]`,
@@ -82,6 +86,8 @@ func TestSensitiveFollows(t *testing.T) {
 		"join":                `join(",", ["a", var.s])`,
 		"jsondecode":          `jsondecode(var.json).password`,
 		"jsonencode":          `jsonencode({ a = { b = [var.s] } })`,
+		"one":                 `one([var.s])`,
+		"one, of a list":      `one(var.list)`,
 		"plistencode":         `plistencode({ a = { b = [var.s] } })`,
 		"keys":                `keys({ (var.s) = 1 })[0]`,
 		"length":              `"${length(split("-", var.s))}"`,
@@ -92,7 +98,10 @@ func TestSensitiveFollows(t *testing.T) {
 		"merge":               `merge({ a = "x" }, { b = var.s }).b`,
 		"merge sensitive":     `merge(var.map, { b = "x" }).a`,
 		"range":               `"${range(length(split("-", var.s)))[1]}"`,
+		"regex":               `regex("[a-z]+", var.s)`,
+		"regex, group":        `regex("([a-z]+)", var.s)[0]`,
 		"replace":             `replace(var.s, "2", "3")`,
+		"replace a pattern":   `replace(var.s, "/[0-9]/", "3")`,
 		"setsubtract":         `tolist(setsubtract([var.s], ["x"]))[0]`,
 		"sort":                `sort(["a", var.s])[1]`,
 		"split":               `split("-", var.s)[0]`,
@@ -103,10 +112,23 @@ func TestSensitiveFollows(t *testing.T) {
 		"trimprefix":          `trimprefix(var.s, "h")`,
 		"trimspace":           `trimspace(" ${var.s} ")`,
 		"trimsuffix":          `trimsuffix(var.s, "t")`,
+		"try":                 `try(var.s, "x")`,
+		"try, not the first":  `try({}.a, var.s)`,
+		"try, a regex":        `try(regex("^x", var.s), "no")`,
+		"try, an index":       `try({ a = "x" }[var.s], "no")`,
+		"try, an attribute":   `try(var.obj.nope, "no")`,
+		"try, a conversion":   `try(var.obj + 1, "no")`,
+		"try, a function":     `try(jsondecode(sensitive("x")), "no")`,
+		"try, a for":          `try([for x in var.set : x.a][0], "no")`,
+		"try in try":          `try(try(regex("^x", var.s)), "no")`,
 		"upper":               `upper(var.s)`,
+		"urlencode":           `urlencode(var.s)`,
 		"values":              `values({ a = var.s })[0]`,
+		"yamldecode":          `yamldecode(var.json).password`,
+		"yamlencode":          `yamlencode({ a = { b = [var.s] } })`,
 		"file":                `sensitive(file("x.key"))`,
 		"file by its path":    `file(var.path)`,
+		"fileexists":          `fileexists(var.path) ? "yes" : "no"`,
 		"filebase64":          `sensitive(filebase64("x.key"))`,
 		"file, trimmed":       `trimspace(sensitive(file("x.key")))`,
 		"function":            `sensitive("a")`,
@@ -328,6 +350,7 @@ exec "x" {
 		"keys, changed":             {`join(" ", [for k, v in var.m : "${upper(k)}:${v}"])`, "", secret.Shown},
 		"keys as JSON":              {`jsonencode(var.m)`, "", `{"(sensitive)":"(sensitive)"}`},
 		"keys in it as JSON":        {`jsonencode({ a = 1, m = var.m })`, "", `{"a":1,"m":{"(sensitive)":"(sensitive)"}}`},
+		"keys as YAML":              {`yamlencode(var.m)`, "", "\"(sensitive)\": \"(sensitive)\"\n"},
 		"keys as a property list":   {`plistencode(var.m)`, "", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n\t<dict>\n\t\t<key>(sensitive)</key>\n\t\t<string>(sensitive)</string>\n\t</dict>\n</plist>\n"},
 		"keys further in":           {`join(" ", flatten([for g, m in var.deep : [for k, v in m : "${g} ${k} ${v}"]]))`, "", "(sensitive) (sensitive) (sensitive)"},
 		"keys further in alone":     {`join(" ", flatten([for m in var.deep : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
@@ -357,6 +380,25 @@ exec "x" {
 		}
 		if shown := secret.New(r.Secrets...).Hide(spec.Command); shown != tc.want {
 			t.Errorf("%s: shows %q, want %q", name, shown, tc.want)
+		}
+	}
+}
+
+// What try and can say of a value that is not sensitive is not, also when there is
+// one next to it.
+func TestSensitiveNextToTry(t *testing.T) {
+	for _, expr := range []string{
+		`try(local.o.port, "80")`, `try(local.o.host, "x")`, `try(local.o, {}).host`, `try(local.o.host, var.s)`,
+		`can(local.o.port) ? "yes" : "no"`, `try(regex("^x", "y"), "no")`,
+	} {
+		dir := write(t, map[string]string{"main.hcl": "variable \"s\" {\n sensitive = true\n default = \"" + hunter + "\"\n}\nlocals {\n o = { password = var.s, host = \"h\" }\n}\nfile \"x\" {\n path = \"/x\"\n content = " + expr + "\n}\n"})
+		g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+		if errs != "" {
+			t.Errorf("%s: %s", expr, errs)
+			continue
+		}
+		if r := resourceOf(t, g, "file.x"); r.Sensitive != nil || r.Secrets != nil {
+			t.Errorf("%s: %v %q", expr, r.Sensitive, r.Secrets)
 		}
 	}
 }
@@ -441,6 +483,9 @@ func TestSensitiveErrors(t *testing.T) {
 		"missing file in it":  {out(`file("/no/${var.s}")`), "an argument is sensitive"},
 		"json":                {out(`jsondecode(var.s)`), "an argument is sensitive"},
 		"format":              {out(`format("%d", var.s)`), "an argument is sensitive"},
+		"yaml":                {out(`yamldecode("${var.s}: 1\n${var.s}: 2\n")`), "an argument is sensitive"},
+		"try":                 {out(`try(file(var.s), jsonencode({ (var.s) = 1, (var.s) = 2 }))`), "an argument is sensitive"},
+		"try in a for":        {out(`join(",", [for x in toset([var.s]) : try(file(x))])`), "details are not shown"},
 		"number":              {out(`var.s + 1`), "details are not shown"},
 		"template file":       {out(`templatefile("x.tmpl", { s = var.s })`), "an argument is sensitive"},
 		"missing env":         {out(`env(var.s)`), "an argument is sensitive"},

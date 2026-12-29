@@ -541,6 +541,11 @@ func TestEnvironment(t *testing.T) {
 		`join(",", [env("UNSET")])`:                {true, "UNSET"},
 		`jsondecode(env("UNSET"))`:                 {true, "UNSET"},
 		`jsondecode("[\"${env("SET")}\"]")[0]`:     {true, ""},
+		`try(env("SET").nope, "dev")`:              {true, ""},
+		`can(regex("^x", env("SET")))`:             {true, ""},
+		`try({ a = "dev" }.a, env("SET"))`:         {false, ""},
+		`try(env("UNSET"), "dev")`:                 {true, "UNSET"},
+		`can(env("UNSET"))`:                        {true, "UNSET"},
 	} {
 		f := loaded(t, "locals {\n set = [env(\"SET\")]\n unset = \"${env(\"UNSET\")}\"\n template = { v = local.unset }\n}\n"+
 			"host \"web-1\" {\n config = [\"./base\"]\n vars = {\n  a = 1\n  x = "+expr+"\n }\n}")
@@ -740,6 +745,9 @@ func TestFunctionsKeepMarks(t *testing.T) {
 		`tolist([env("TOK")])`, `tomap({ a = env("TOK") })`, `toset([env("TOK")])`, `trimprefix(env("TOK"), "x")`, `trimspace(env("TOK"))`,
 		`trimsuffix(env("TOK"), "x")`, `upper(env("TOK"))`, `values({ a = env("TOK") })`, `file(env("TOK"))`, `filebase64(env("TOK"))`,
 		`fileexecutable(env("TOK"))`, `fileset("dir", env("TOK"))`, `setsubtract([env("TOK")], ["a"])`, `contains(["a"], env("TOK"))`,
+		`base64decode(base64encode(env("TOK")))`, `can(regex("x", env("TOK")))`, `fileexists(env("TOK"))`, `one([env("TOK")])`, `range(length(split("", env("TOK"))))`,
+		`regex("[a-z]", env("TOK"))`, `replace(env("TOK"), "/[0-9]/", "")`, `try(regex("x", env("TOK")), "no")`, `urlencode(env("TOK"))`,
+		`yamldecode(env("TOK"))`, `yamlencode({ a = env("TOK") })`,
 		`templatefile("x.tmpl", { v = env("TOK") })`, `{ for k in split(",", env("TOK")) : k => 1 }`, `[env("TOK")][*]`, `"${env("TOK")}"`,
 	} {
 		f, got := load(t, "group \"x\" {\n vars = { x = "+expr+" }\n}")

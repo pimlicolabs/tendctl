@@ -444,6 +444,7 @@ host "proxy" {
 It makes a host for each element of `for_each`. The key, `each.key`, is the host's
 name, and `each.value` is what the file says of it. `tend hosts -f fleet.hcl` prints
 what it printed before, and every other command works as it did.
+For a file in YAML, write `yamldecode` in place of `jsondecode`.
 
 From then on, a new server takes two commands. The second also adds it to the
 backends of the proxy:
