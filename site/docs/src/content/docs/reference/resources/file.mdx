@@ -92,7 +92,7 @@ The file's full content, base64-encoded, for binary files: use `filebase64()` to
 
 ### `sensitive`
 
-Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it on files that hold secrets.
+Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it for a secret that has no mark: a value marked as sensitive, such as a variable with `sensitive = true`, hides the file by itself.
 
 </Attribute>
 

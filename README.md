@@ -26,7 +26,8 @@ sudo tend apply -c config/                     # the machine you are on
 ## Configs
 
 A config is one or more directories of `*.hcl` files. `-c` can be repeated to
-layer directories (a shared base, then per-person files) into one graph.
+layer directories (a shared base, then per-person files) into one graph. A
+directory without any is an error: an empty config is an empty `main.hcl`.
 
 ```hcl
 variable "domain" {}
@@ -38,7 +39,7 @@ file "caddyfile" {
 
 systemd_service "caddy" {
   name         = "caddy"
-  restarted_by = file.caddyfile   # restart when the Caddyfile changes
+  restarted_by = file.caddyfile # restart when the Caddyfile changes
 }
 
 exec "bun" {
@@ -51,7 +52,7 @@ exec "bun" {
 directory "data" {
   path = "/srv/data"
   lifecycle {
-    on_remove = "forget"   # leave it on the host when it leaves the config
+    on_remove = "forget" # leave it on the host when it leaves the config
   }
 }
 ```
@@ -83,8 +84,9 @@ directory "data" {
   (a map or a set of strings; `each.key`, `each.value`; instances are
   `type.name["key"]`), `depends_on`, `triggered_by` (react to a change of these
   resources, such as by running a command again; a `systemd_service` has
-  `reloaded_by` and `restarted_by` instead, a `launchd_service` `restarted_by`),
-  `triggers` (the same from the other side: have these resources react, as in
+  `reloaded_by` and `restarted_by` instead, a `supervisor_program` `signaled_by`
+  and `restarted_by`, a `launchd_service` `restarted_by`), `triggers` (the same
+  from the other side: have these resources react, as in
   `triggers = systemd_service.caddy.reload`), and a `lifecycle` block with
   `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
   `ignore_changes`. The lists take one resource without brackets, and may name a
@@ -96,8 +98,9 @@ directory "data" {
   already on the host as if tend had created it. A `removed` block (`from`,
   `on_remove`) says what happens to an adopted resource, or to a whole module,
   that left the config.
-- Functions read files next to the config (`file`, `templatefile`, `fileset`)
-  and work on strings and collections. Configs cannot define functions.
+- Functions read files next to the config (`file`, `templatefile`, `fileset`),
+  read and write JSON (`jsondecode`, `jsonencode`), and work on strings and
+  collections. Configs cannot define functions.
 - Resource types cover files, packages, Homebrew, language packages, users and
   access, git, services (systemd's and macOS's launchd), system settings, macOS
   settings, the firewall and SELinux.
@@ -116,7 +119,7 @@ A fleet file lists hosts and groups, with the config directories and the values
 that each of them gets:
 
 ```hcl
-group "all" {                      # every host is in it
+group "all" { # every host is in it
   config = ["./base"]
 }
 
@@ -138,20 +141,21 @@ no other is started unless `--keep-going` is given. A host's values win over its
 groups', and these over those of `all`; two groups that disagree are an error.
 A host that leaves a group loses what the group's config created there. A `hosts`
 block makes hosts from data, such as a JSON file that Terraform writes:
-`for_each = jsondecode(file("hosts.json"))`.
+`for_each = jsondecode(file("hosts.json"))`. A host and a group can give
+`ssh_options`, in which relative paths start at the fleet file.
 
 Configs that are run this way can read `fleet.hosts`, `fleet.groups.<group>` and
 `fleet.host`: names, groups and values, but no facts of other hosts. `tend hosts`
-shows what each host gets, and from which line. `facts`, `validate`, `test`,
-`import` and `fmt` take `-f` too, and `plan -f --json` saves the plans of all hosts
-for `apply -f --plan`. Hosts have no order, and nothing about a fleet is stored:
-the state of each host stays on it.
+lists the hosts, and with `--on` shows what each of them gets, and from which
+line. `facts`, `validate`, `test`, `import` and `fmt` take `-f` too, and
+`plan -f --json` saves the plans of all hosts for `apply -f --plan`. Hosts have no
+order, and nothing about a fleet is stored: the state of each host stays on it.
 
 ## How it works
 
-The controller (your machine, CI, or the portal) evaluates the config into a
-JSON graph, using facts it first collects from the host. It copies its own
-binary to the host and runs it there as an agent, as root (via `sudo`, with
+The controller (your machine, CI, or a program of yours) copies its own binary to
+the host, collects the host's facts with it, and evaluates the config into a JSON
+graph. Then it runs the binary on the host as an agent, as root (via `sudo`, with
 the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
 applies, saving state after every resource. It stops when the controller is
@@ -186,11 +190,12 @@ State records whether tend **created** each resource or **adopted** one that
 was already there, which it recognizes by a stable identity such as a path or
 a name. It keeps no copy of what it changes. Removing a created resource
 deletes it. Removing an adopted one fails the plan until `on_remove`, in its
-`lifecycle` or in a `removed` block, says `"delete"` or `"forget"`. Removing a
-setting, such as a time zone or a kernel parameter, leaves its value and needs
-no decision. A `cron_job` has no such identity: when a matching entry is
-there, the plan fails until an `import` says it is the same job. Resources
-removed together go in reverse order: each before those it depends on, and a
+`lifecycle` or in a `removed` block, says `"delete"` or `"forget"`. So does
+removing what holds data, such as a `postgres_database` with tables, also when
+tend created it. Removing a setting, such as a time zone or a kernel parameter,
+leaves its value and needs no decision. A `cron_job` has no such identity: when a
+matching entry is there, the plan fails until an `import` says it is the same job.
+Resources removed together go in reverse order: each before those it depends on, and a
 path before the directory that holds it, the old path of a resource that moves
 out of it included, also when that directory gives way to a symlink; and a path
 under a symlink before that leads elsewhere. One that depends on what was
@@ -203,6 +208,12 @@ is recognized by its check. A file that tend made and that
 a resource of another type writes from then on, such as a unit file that moves
 into a service's `unit_file`, stays tend's own if no one changed it since: it
 counts as created, not as adopted.
+
+When a file gets another path, the new one is written first, and the old one is
+deleted before a service that lists the file in `restarted_by` restarts. Most types
+do so; what can still be in use then, such as an old `user` or `directory`, goes at
+the end of the apply. A restart, or another trigger action, that an apply failed
+before stays due: the next plan shows it.
 
 Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in
@@ -248,6 +259,10 @@ pkg/facts      host facts
 pkg/target     local, SSH and Docker targets; the remote side of a run
 pkg/agent      the host side of a remote run (`tend agent`)
 pkg/provider   the contract of providers, programs that add resource types
+pkg/secret     keeps sensitive values out of what tend prints
+pkg/hostenv    the environment of what a run starts on a host
+pkg/nss        users and groups, as the host looks them up
+pkg/plist      property lists of macOS
 providers      tend's own: docker (images, containers, Compose projects...) and postgres
 cmd/tend       the tend binary
 internal/cli   the CLI: flags and rendering only
@@ -265,9 +280,7 @@ The SDK is the product: everything the CLI does is a call into `pkg/`.
 CGO_ENABLED=0 go build -o bin/tend ./cmd/tend
 ```
 
-The project is published as `tendctl`; the command is `tend`. Packages also
-install a `tendctl` link to the same binary, for hosts where another `tend`
-is already installed.
+The project is published as `tendctl`; the command is `tend`.
 
 Build static (`CGO_ENABLED=0`): the same binary is copied to hosts as the
 agent. To manage a host of another system or architecture, build for it and pass
@@ -287,7 +300,11 @@ go run ./scripts/e2e affected          # the e2e tests that your change needs: u
 go run ./scripts/e2e                   # all of them: about 20 minutes and $2.50
 ```
 
-The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and removes.
+`tend test` refuses a config that needs systemd, such as `examples/service`: check
+that one on a real host, with `tend apply` and then `tend plan --detailed-exitcode`.
+
+The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and removes,
+and on the Mac that `TEND_E2E_MAC` names.
 [e2e/README.md](e2e/README.md) says how to write one, which command to use when, and how
 to read the result.
 
@@ -306,10 +323,10 @@ description or example, or a config in the documentation does not load.
 ## Releases
 
 Run the e2e tests on the commit first, with `go run ./scripts/e2e -on all`, which
-is red for a flaky test too: nothing runs them for you. Then push a tag such as
-`v0.1.0`. GitHub runs the lint, the unit tests and the website's build, and
-publishes static binaries, `tend-linux-amd64` and `tend-linux-arm64`, with
-`SHA256SUMS`, as a GitHub release.
+is red for a flaky test too, and with `TEND_E2E_MAC` set: nothing runs them for you.
+Then push a tag such as `v0.1.0`. GitHub runs the lint, the unit tests and the
+website's build, and publishes static binaries, `tend-linux-amd64` and
+`tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
 
 ## License
 

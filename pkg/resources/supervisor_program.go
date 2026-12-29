@@ -31,7 +31,7 @@ type SupervisorProgramSpec struct {
 	// Signal is not observed: it says what a trigger does.
 	Signal string `hcl:"signal,optional" json:"signal,omitempty" doc:"The signal that a change to a resource in signaled_by sends. Default \"HUP\"."`
 	// Sensitive is not observed: it only hides the file in plans.
-	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the program's file in plans: a change to it, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the file's SHA-256. Set it when environment or settings hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
+	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the program's file in plans: a change to it, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the file's SHA-256. Set it for a secret in environment or settings that has no mark. A value marked as sensitive, such as a variable with sensitive = true, hides the file by itself. Mark a weak secret: it can be guessed from its SHA-256, but not from the digest that a mark shows instead."`
 }
 
 var (

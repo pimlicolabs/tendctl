@@ -127,14 +127,15 @@ Tailscale's own SSH server works too, but macOS does not let it delete users: th
 
 `scripts/e2e` makes machines at DigitalOcean, as many as the work needs, and removes them.
 It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in. With `TEND_E2E_MAC`
-set, each of these runs the tests of the Mac there as well.
+set, each of these runs the tests of the Mac there as well, one at a time. The times below
+are without the Mac, whose tests take more than an hour in all.
 
 | `go run ./scripts/e2e ...` | When | Takes |
 |---|---|---|
 | `-run '^TestFileOfOneLine$'` | you work on a test | 1 to 5 min, cents |
 | `affected` | a change is ready: the tests that it needs | 1 to 12 min, $0.02 to $1 |
 | nothing more | once for a batch of changes, on its last commit | 20 min, $2.50 |
-| `-on all` | before a release: all 14 distributions | 40 min, $5 |
+| `-on all` | before a release: all 14 distributions | 40 to 50 min, $5; longer when others hold many of the account's droplets |
 
 - **On a branch that is stacked on another, add `-base tend/x` to each of these.** The
   change is what the tree has since it left the base, `origin/main` by default, and a

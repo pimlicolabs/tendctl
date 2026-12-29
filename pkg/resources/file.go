@@ -20,7 +20,7 @@ type FileSpec struct {
 	// ContentBase64 is decoded by Normalize: bytes() is what is written.
 	ContentBase64 string `hcl:"content_base64,optional" json:"content_base64,omitempty" doc:"The file's full content, base64-encoded, for binary files: use filebase64() to read it from the config directory. Set content or content_base64, not both."`
 	// Sensitive is not observed: it only hides the content in plans.
-	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it on files that hold secrets."`
+	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it for a secret that has no mark: a value marked as sensitive, such as a variable with sensitive = true, hides the file by itself."`
 	// Validate is not observed: it guards writes and changes nothing.
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	// Attributes has no omitempty: null (not managed) and [] (none set)

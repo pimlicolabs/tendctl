@@ -18,16 +18,16 @@ what is inside it.
 ## Get a provider
 
 Releases don't include providers yet, so build them from tend's source, with Go.
-Use the commit your `tend` was built from: the two refuse to work together when
-the protocol between them differs.
+Take the source of the release that `tend --version` prints: the two refuse to work
+together when the protocol between them differs.
 
 ```sh
-git clone https://github.com/pimlicolabs/tendctl
+git clone --branch "$(tend --version | cut -d ' ' -f 3)" https://github.com/pimlicolabs/tendctl
 tendctl/scripts/build-provider postgres ./tend-postgres
 ```
 
 This makes a directory with the provider's types and its Linux binaries for
-`amd64` and `arm64`.
+`amd64` and `arm64`. When you upgrade tend, build it again.
 
 ## Use it in a config
 
@@ -124,7 +124,9 @@ it](/docs/guides/secrets-and-data/#when-a-command-fails).
 
 Delete the `provider` block together with its resources, and the next apply
 removes them. It needs no `--provider`: the host keeps the provider's program for
-as long as it has something to remove.
+as long as it has something to remove. That is the program of the last apply, and a newer
+tend can refuse it as too old. So after an upgrade of tend, first apply once with the new
+provider while its resources are still in the config.
 
 To decide what happens to a resource with a
 [`removed`](/docs/reference/config-language/#removed) block, keep the `provider`
