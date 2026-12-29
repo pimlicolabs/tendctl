@@ -56,6 +56,7 @@ func functionsOver(dir files) map[string]function.Function {
 		"lookup":     stdlib.LookupFunc,
 		"lower":      stdlib.LowerFunc,
 		"merge":      stdlib.MergeFunc,
+		"range":      describe(stdlib.RangeFunc, "Returns a list of numbers: range(limit), range(start, limit) or range(start, limit, step). It starts at start, or 0, and ends before limit, which is not in the list. The step is 1 if none is given, or -1 if limit is below start. Fails if the list would have more than 1024 numbers."),
 		"replace":    stdlib.ReplaceFunc,
 		"sort":       stdlib.SortFunc,
 		"split":      stdlib.SplitFunc,

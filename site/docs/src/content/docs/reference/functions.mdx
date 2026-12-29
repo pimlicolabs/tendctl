@@ -265,6 +265,17 @@ plistencode({ Label = "com.example.backup", RunAtLoad = true })
 # </plist>
 ```
 
+### `range`
+
+`range(params...)`
+
+Returns a list of numbers: range(limit), range(start, limit) or range(start, limit, step). It starts at start, or 0, and ends before limit, which is not in the list. The step is 1 if none is given, or -1 if limit is below start. Fails if the list would have more than 1024 numbers.
+
+```hcl
+[for n in range(1, 4) : format("web-%d", n)]
+# ["web-1", "web-2", "web-3"]
+```
+
 ### `replace`
 
 `replace(str, substr, replace)`

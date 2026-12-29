@@ -91,6 +91,7 @@ func TestSensitiveFollows(t *testing.T) {
 		"lower":               `lower(var.s)`,
 		"merge":               `merge({ a = "x" }, { b = var.s }).b`,
 		"merge sensitive":     `merge(var.map, { b = "x" }).a`,
+		"range":               `"${range(length(split("-", var.s)))[1]}"`,
 		"replace":             `replace(var.s, "2", "3")`,
 		"setsubtract":         `tolist(setsubtract([var.s], ["x"]))[0]`,
 		"sort":                `sort(["a", var.s])[1]`,
