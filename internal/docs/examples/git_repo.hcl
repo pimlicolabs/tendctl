@@ -16,3 +16,14 @@ git_repo "app" {
   tag  = "v1.2.0" # or commit = "<full ID>"
   user = user.app.name
 }
+
+# One that people commit in: tend clones it, and then leaves it where it is.
+git_repo "notes" {
+  url  = "https://github.com/example/notes.git"
+  path = "${host.home}/notes"
+  user = host.user
+
+  lifecycle {
+    ignore_changes = ["commit"]
+  }
+}

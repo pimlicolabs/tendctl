@@ -542,6 +542,9 @@ func TestGitRepoLocalCommits(t *testing.T) {
 			}
 			want := path + " has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: " +
 				strings.Join(commits, ", ") + "; push them, put them on another branch (git branch <name> " + id + "), or drop them yourself (" + drop + ")"
+			if !s.pinned() { // as at the last apply
+				want += `; or keep them only here, with ignore_changes = ["commit"] in its lifecycle: tend then leaves the checkout where it is until the config changes branch, tag or commit`
+			}
 			for _, err := range []error{planned, applied} {
 				if err == nil || err.Error() != want {
 					t.Errorf("error %v\nwant  %s", err, want)
@@ -852,6 +855,40 @@ func TestGitRepoPinnedToLocalCommit(t *testing.T) {
 			h.git("branch", "keep", mine)
 			h.apply("git_repo.app:update", from)
 			h.converged(from)
+		})
+	}
+}
+
+// TestGitRepoKeepsLocalCommits: the error names ignore_changes where that keeps
+// the commits and lets the plan pass, and not where the config names something
+// else than at the last apply: the checkout moves then all the same.
+func TestGitRepoKeepsLocalCommits(t *testing.T) {
+	const hint = `ignore_changes = ["commit"]`
+	ignoring := func(r graph.Resource) graph.Resource {
+		r.Lifecycle.IgnoreChanges = []string{"commit"}
+		return r
+	}
+	for _, tc := range []struct{ attr, value string }{{"branch", "main"}, {"tag", "v1"}, {"commit", ""}} {
+		t.Run(tc.attr, func(t *testing.T) {
+			h := newGitCheckoutHost(t)
+			if tc.attr == "commit" {
+				tc.value = h.r.hidden
+			}
+			r := h.repo(tc.attr, tc.value)
+			h.apply("git_repo.app:create", r)
+			mine := h.commit("mine")
+			h.fails(hint, r)
+			if tc.attr != "branch" { // the branch still has it
+				for _, other := range []graph.Resource{h.repo("commit", h.r.one), ignoring(h.repo("commit", h.r.one))} {
+					if _, err := h.plan(other); err == nil || !strings.Contains(err.Error(), "the apply would drop them") || strings.Contains(err.Error(), hint) {
+						t.Errorf("pinned to another commit: %v", err)
+					}
+				}
+			}
+			h.apply("", ignoring(r)) // which records that it is ignored
+			h.r.commit("three")
+			h.converged(ignoring(r))
+			h.at(mine)
 		})
 	}
 }

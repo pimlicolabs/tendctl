@@ -875,12 +875,21 @@ git_repo "app" {
 		h.apply(cfg(""))
 		at(six)
 
-		// Ignored, the commit stays where it is, and so do those made there.
+		// Ignored, as the error says, the commit stays where it is, and so do those
+		// made there, also when the repository has a newer one.
 		const ignore = `lifecycle {
     ignore_changes = ["commit"]
   }`
-		h.apply(cfg(ignore))
 		mine = commit("ignored")
+		if _, err := h.target.Plan(context.Background(), cfg("")); err == nil || !strings.Contains(err.Error(), `ignore_changes = ["commit"]`) {
+			t.Fatalf("err = %v", err)
+		}
+		if got := summary(h.apply(cfg(ignore))); got != "" {
+			t.Fatalf("got %s", got)
+		}
+		at(mine)
+		mine = commit("ignored-too")
+		push("seven", one)
 		if p := h.plan(cfg(ignore)); !p.Empty() {
 			t.Fatalf("got %s", summary(p))
 		}

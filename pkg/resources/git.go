@@ -346,7 +346,7 @@ type gitRepoImpl struct{}
 
 // GitRepo manages a git checkout.
 var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_repo",
-	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
+	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. Where people commit in the checkout on purpose, list commit in ignore_changes: tend then leaves it where it is, also when the branch gets new commits, until the config changes branch, tag or commit. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
 	true, gitRepoImpl{})
 
 func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
@@ -601,7 +601,8 @@ func refuseLocalCommits(c *resource.Ctx, s *GitRepoSpec) error {
 	// The apply also resets the spec's tag, when it has one.
 	args = append(args, "--not", "--exclude="+s.Branch, "--branches", "--exclude="+s.Tag, "--tags", "--remotes", "--glob="+pinnedRefs)
 	last, _ := c.Recorded["commit"].(string)
-	if was, ok := c.Applied.(*GitRepoSpec); ok && was.Commit == "" && gitCommitID.MatchString(last) {
+	was, _ := c.Applied.(*GitRepoSpec)
+	if was != nil && was.Commit == "" && gitCommitID.MatchString(last) {
 		args = append(args, last)
 	}
 	// After "--" nothing is taken for a file, such as one called HEAD.
@@ -629,8 +630,13 @@ func refuseLocalCommits(c *resource.Ctx, s *GitRepoSpec) error {
 	if s.pinned() {
 		drop = "git fetch origin " + cmp.Or(s.Commit, "refs/tags/"+s.Tag) + " && git checkout --detach FETCH_HEAD"
 	}
-	return fmt.Errorf("%s has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: %s; push them, put them on another branch (git branch <name> %s), or drop them yourself (%s)",
-		s.Path, strings.Join(atMost(commits), ", "), newest, drop)
+	ways := fmt.Sprintf("push them, put them on another branch (git branch <name> %s), or drop them yourself (%s)", newest, drop)
+	// Of a config that names something else now, the lifecycle ignores no commit.
+	if was != nil && was.Branch == s.Branch && was.Tag == s.Tag && was.Commit == s.Commit {
+		ways += `; or keep them only here, with ignore_changes = ["commit"] in its lifecycle: tend then leaves the checkout where it is until the config changes branch, tag or commit`
+	}
+	return fmt.Errorf("%s has commits that are on no other branch or tag, nor on a branch of a remote as last fetched, and the apply would drop them: %s; %s",
+		s.Path, strings.Join(atMost(commits), ", "), ways)
 }
 
 // pinnedRefs holds refs of tend's own, each called by the ID of its commit: those
