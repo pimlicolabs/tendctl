@@ -9,7 +9,8 @@ import (
 	"slices"
 )
 
-// OnRemove says what happens to a resource that leaves the config.
+// OnRemoveDelete and OnRemoveForget are the values of on_remove, which says
+// what happens to a resource that leaves the config.
 const (
 	OnRemoveDelete = "delete" // delete it from the host
 	OnRemoveForget = "forget" // drop it from state and leave the host as it is
@@ -163,7 +164,10 @@ func (l Lifecycle) Ignores(attr string) bool {
 }
 
 // New builds a resource from a typed spec, for SDK callers that build graphs
-// in Go instead of HCL.
+// in Go instead of HCL. The spec is a struct of the type, such as
+// resources.FileSpec, or a map with the names of the type's attributes: it is
+// kept as JSON. New checks only that it can be written as JSON: whether the
+// type exists and takes these attributes shows in a plan.
 func New(typ, name string, spec any) (Resource, error) {
 	raw, err := json.Marshal(spec)
 	if err != nil {
@@ -172,7 +176,9 @@ func New(typ, name string, spec any) (Resource, error) {
 	return Resource{Type: typ, Name: name, Spec: raw}, nil
 }
 
-// Add appends a resource built with New.
+// Add appends a resource built with New. A resource that needs more than a
+// spec, such as DependsOn or TriggeredBy, is built with New, changed, and
+// appended to Resources.
 func (g *Graph) Add(typ, name string, spec any) error {
 	r, err := New(typ, name, spec)
 	if err != nil {
@@ -183,7 +189,10 @@ func (g *Graph) Add(typ, name string, spec any) error {
 }
 
 // Validate checks addresses are unique and every reference and import
-// points at a resource in the graph.
+// points at a resource in the graph, that on_remove has one of its values
+// everywhere, and that the dependencies have no cycle. It does not look at the
+// specs: a type that does not exist, or an attribute that it does not have,
+// shows in a plan.
 func (g *Graph) Validate() error {
 	seen, named := make(map[string]bool, len(g.Resources)), map[string]bool{}
 	for _, r := range g.Resources {

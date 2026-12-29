@@ -1,6 +1,7 @@
 // Command docs writes the generated pages of the documentation site's
 // reference (site/docs) from the code: resource types, those of tend's
-// providers included, and facts from their doc tags, functions from their descriptions, and commands from the CLI.
+// providers included, and facts from their doc tags, functions from their
+// descriptions, commands from the CLI, and the Go SDK from its doc comments.
 // Examples of resource types are in examples/, sections of their own in notes/,
 // and examples of functions in functions.go. Run it with
 // go generate ./internal/docs.
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -35,6 +37,9 @@ const sidebar = "../../resource-types.json"
 // typesDir holds only generated pages, one per resource type and an index.
 const typesDir = "reference/resources"
 
+// generatedDirs hold no other pages than generated ones.
+var generatedDirs = []string{typesDir, goDir}
+
 //go:embed templates/*.tmpl examples/*.hcl notes/*.mdx
 var sources embed.FS
 
@@ -44,12 +49,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// Pages of types that no longer exist go too.
-	if err := os.RemoveAll(filepath.Join(content, typesDir)); err != nil {
-		log.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(content, typesDir), 0o755); err != nil {
-		log.Fatal(err)
+	// Pages of types and packages that no longer exist go too.
+	for _, dir := range generatedDirs {
+		if err := os.RemoveAll(filepath.Join(content, dir)); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(content, dir), 0o755); err != nil {
+			log.Fatal(err)
+		}
 	}
 	for path, page := range pages {
 		if err := os.WriteFile(filepath.Join(content, path), page, 0o644); err != nil {
@@ -67,6 +74,7 @@ func generate() (map[string][]byte, error) {
 		"summary": summary,
 		"split":   split,
 		"systems": systems,
+		"heading": heading,
 	}).ParseFS(sources, "templates/*.tmpl")
 	if err != nil {
 		return nil, err
@@ -97,8 +105,18 @@ func generate() (map[string][]byte, error) {
 			return nil, err
 		}
 	}
+	goPkgs, err := readGoPackages()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range slices.Concat(goPkgs.First, goPkgs.Others) {
+		if err := render(goDir+"/"+p.Name+".mdx", "gopackage.mdx.tmpl", p); err != nil {
+			return nil, err
+		}
+	}
 	for path, data := range map[string]any{
 		typesDir + "/index.mdx":   groups,
+		goDir + "/index.mdx":      goPkgs,
 		"reference/facts.mdx":     factEntries("host", reflect.TypeFor[facts.Facts]()),
 		"reference/functions.mdx": fns,
 		"reference/cli.mdx":       commandEntries(cli.Root("")),
@@ -111,6 +129,9 @@ func generate() (map[string][]byte, error) {
 		}
 	}
 	if pages[sidebar], err = sidebarItems(groups); err != nil {
+		return nil, err
+	}
+	if pages[goSidebar], err = goSidebarItems(goPkgs); err != nil {
 		return nil, err
 	}
 	return pages, nil
@@ -144,12 +165,17 @@ var codeLike = regexp.MustCompile("`[^`]+`" +
 
 // text formats plain text as MDX.
 func text(s string) string {
+	return formatText(s, codeLike, func(match string) string { return "`" + strings.Trim(match, "`") + "`" })
+}
+
+// formatText formats plain text as MDX, with format for what code matches.
+func formatText(s string, code *regexp.Regexp, format func(match string) string) string {
 	var out strings.Builder
 	escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", "{", "&#123;", "}", "&#125;", "|", `\|`, "*", `\*`)
 	last := 0
-	for _, m := range codeLike.FindAllStringIndex(s, -1) {
+	for _, m := range code.FindAllStringIndex(s, -1) {
 		out.WriteString(escape.Replace(s[last:m[0]]))
-		out.WriteString("`" + strings.Trim(s[m[0]:m[1]], "`") + "`")
+		out.WriteString(format(s[m[0]:m[1]]))
 		last = m[1]
 	}
 	out.WriteString(escape.Replace(s[last:]))

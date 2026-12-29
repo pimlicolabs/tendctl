@@ -2,6 +2,7 @@ import starlight from '@astrojs/starlight';
 import { defineConfig } from 'astro/config';
 import starlightLinksValidator from 'starlight-links-validator';
 
+import goPackages from './src/go-packages.json' with { type: 'json' };
 import resourceTypes from './src/resource-types.json' with { type: 'json' };
 import codeTheme from './src/styles/code-theme.json' with { type: 'json' };
 
@@ -68,6 +69,10 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Go SDK',
+					items: ['sdk', 'sdk/graphs', 'sdk/targets', 'sdk/plan-and-apply', 'sdk/fleets', 'sdk/providers'],
+				},
+				{
 					label: 'Reference',
 					items: [
 						'reference/config-language',
@@ -77,6 +82,7 @@ export default defineConfig({
 						'reference/facts',
 						'reference/functions',
 						'reference/cli',
+						{ label: 'Go packages', items: ['reference/go', ...goPackages] },
 					],
 				},
 			],

@@ -1,0 +1,630 @@
+---
+title: Write a provider
+description: Add resource types to tend with a Go program of your own.
+---
+
+A provider is a program that adds resource types to tend. For each type it says
+how to read, create, change and delete one kind of thing, such as a user of a
+Redis server. The rest is tend's: the plan, the order, the state, drift, adoption
+and removal work as they do for its own types.
+
+tend runs the program on the host, as root. How a config uses one is in
+[Providers](/docs/guides/providers/). This page writes one.
+
+## When to write one
+
+| You want to | Use |
+| --- | --- |
+| Use a group of tend's resources again, with other inputs | a [module](/docs/guides/modules/) |
+| Run a command that has one check for "done" | an [`exec`](/docs/reference/resources/exec/) |
+| Manage files, packages, services and users of the system | [tend's own types](/docs/reference/resources/) |
+| Manage things inside software that has an API or a command of its own | a provider |
+
+An `exec` knows only whether its command has to run. A provider's type knows
+attributes: a plan shows which one differs, a change by hand shows as drift, and a
+password stays out of the state. Several `exec`s whose checks pick at the output of one
+command are a sign that you want a provider.
+
+A type fits when each thing has a name that stays the same, and when you can ask the
+software what it has. Providers work on Linux hosts only.
+
+## Try the example
+
+The code on this page is from `examples/sdk/provider-redis` in tend's repository. It
+has two types: `redis_user`, with a password, and `redis_library`, which loads a file
+of functions into the server.
+
+Make it a module of your own, with the version of tend that you run, and build it for
+your hosts. The first line takes the version from what `tend --version` prints, such as
+`tend version v0.4.0`:
+
+```sh
+version=$(tend --version | cut -d ' ' -f 3)
+git clone --branch "$version" https://github.com/pimlicolabs/tendctl
+cp -r tendctl/examples/sdk/provider-redis tend-redis
+cd tend-redis
+
+go mod init example.com/tend-redis
+go get "github.com/pimlicolabs/tendctl@$version"
+go mod tidy
+
+mkdir dist
+go run . schema > dist/schema.json
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/tend-redis-linux-amd64 .
+```
+
+Its config installs Redis, and makes a user and a library in it:
+
+```hcl title="examples/sdk/provider-redis/config/main.hcl"
+provider "redis" {}
+
+apt_package "redis" {
+  name = "redis-server"
+}
+
+systemd_service "redis" {
+  name       = "redis-server"
+  depends_on = apt_package.redis
+}
+
+file "limits" {
+  path       = "/etc/redis/limits.lua"
+  content    = file("limits.lua")
+  depends_on = apt_package.redis
+}
+
+redis_library "limits" {
+  name       = "limits"
+  file       = file.limits.path
+  depends_on = systemd_service.redis
+}
+
+redis_user "app" {
+  name       = "app"
+  password   = env("APP_REDIS_PASSWORD")
+  keys       = ["app:*"]
+  commands   = ["expire", "fcall", "get", "incr", "set"]
+  depends_on = systemd_service.redis
+}
+```
+
+```sh
+export APP_REDIS_PASSWORD=...
+tend apply -c config/ --provider redis=dist --host you@server
+```
+
+A second plan is empty. Then somebody gives the user more rights by hand, and the next one
+says so:
+
+```text
+Changed outside tend since the last apply:
+  ~ redis_user.app (app)
+      commands: ["expire","fcall","get","incr","set"] → ["@all"]
+      keys: ["app:*"] → ["app:*","extra:*"]
+      password: "hmac:9d602606…" → "hmac:c86a3f71…"
+
+Changes:
+  ~ redis_user.app (app)
+      commands: ["@all"] → ["expire","fcall","get","incr","set"]
+      keys: ["app:*","extra:*"] → ["app:*"]
+      password: "hmac:c86a3f71…" → "hmac:9d602606…"
+
+Plan: 1 to update.
+```
+
+## The program
+
+`main` names the provider and its types.
+[`provider.Main`](/docs/reference/go/provider/#main) does the rest: it prints
+`schema.json`, and answers tend on the host.
+
+```go title="examples/sdk/provider-redis/main.go" wrap
+func main() { provider.Main("redis", User, Library) }
+```
+
+A type is a call of [`resource.Define`](/docs/reference/go/resource/#define). Its name
+starts with the provider's name and `_`:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+// User is the redis_user type.
+var User = resource.Define[userSpec, userObserved, struct{}](
+	"redis_user",
+	"A user of the Redis server on the host (7.0 or later). "+
+		"tend runs redis-cli, which has to get in on port 6379 without a password. "+
+		"Redis writes its users to its aclfile, or to redis.conf when it has none. "+
+		"Removing the resource deletes the user.",
+	false, // the ID is not a path
+	user{},
+)
+```
+
+The three types in brackets are what the resource has in a config, what you observe of
+it on the host, and what `Delete` needs to know besides. That last one is mostly
+nothing: `struct{}`. The `false` says that the ID is not a path, which a provider's
+type can never have.
+
+`user{}` has the six methods of [`resource.Impl`](/docs/reference/go/resource/#impl):
+
+| Method | What it does |
+| --- | --- |
+| `ID` | names the thing on the host. Another ID is another thing: tend creates that one and deletes the old one |
+| `Read` | observes the thing, or says that it is not there |
+| `Desired` | returns what `Read` returns once all is as the config says |
+| `Create` | makes the thing, or adopts the one that `Read` found |
+| `Update` | changes what differs |
+| `Delete` | deletes the thing. It has only the state to go by |
+
+`ID`, `Read` and `Desired` change nothing on the host. The calls come one after another,
+and one process answers them all for a whole plan or apply.
+
+## The attributes
+
+The spec is a struct with a field for each attribute:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+type userSpec struct {
+	Name     string           `hcl:"name" json:"name" doc:"The user's name. Another name is another user."`
+	Password *provider.Secret `hcl:"password,optional" json:"password,omitempty" doc:"The password. Omit it to leave the user's passwords alone; a new user then has none."`
+	Enabled  *bool            `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Whether one can log in as the user. Default true."`
+	Keys     []string         `hcl:"keys" json:"keys" doc:"Patterns of the keys that the user can use, such as \"app:*\"."`
+	Commands []string         `hcl:"commands" json:"commands" doc:"The commands that the user can run, such as \"get\". It takes no categories, such as @read."`
+}
+```
+
+| Tag | What it has |
+| --- | --- |
+| `hcl` | the attribute's name in a config. Without `,optional` it is required |
+| `json` | the same name. An optional one takes `omitempty` |
+| `doc` | what it is, for people. It is in `schema.json` |
+
+An attribute is a string, a bool, a number, a list or a map of these, a
+[secret](#secrets) or a [host file](#files-on-the-host). There are no nested blocks or
+objects. Take a pointer for an optional one, so that you can tell "not set" from
+`false` or `""`: leave alone what the config does not set.
+[Meta-arguments](/docs/reference/meta-arguments/), such as `depends_on` and `for_each`,
+work without your help.
+
+With a method `Normalize`, the spec sets its defaults and checks itself:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+if s.Enabled == nil {
+	s.Enabled = new(true)
+}
+```
+
+`Normalize` runs on the host. So `tend validate` finds an unknown or missing attribute
+and a wrong type, which it knows from `schema.json`, and a plan finds the rest:
+
+```text wrap
+Error: redis_user.app: commands "@read": use the name of a command, in lower case, such as "get"
+```
+
+## Read and compare
+
+tend compares what `Read` returns with what `Desired` returns, attribute by attribute.
+Equal means that there is nothing to do. It also compares `Read` with what it was after
+the last apply, which is drift.
+
+What they return is a struct with what the type manages:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+// userObserved is what tend compares and shows in a plan.
+type userObserved struct {
+	Password string   `json:"password,omitempty"` // a digest
+	Enabled  bool     `json:"enabled"`
+	Keys     []string `json:"keys"`
+	Commands []string `json:"commands"`
+}
+```
+
+`Read` asks the server:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+func (user) Read(c *resource.Ctx, s *userSpec) (o userObserved, exists bool, err error) {
+	var live *struct { // null when there is no such user
+		Flags, Passwords []string
+		Commands, Keys   string
+	}
+	err = query(c, &live, "ACL", "GETUSER", s.Name)
+	if err != nil || live == nil {
+		return o, false, unseen(c, err)
+	}
+	o.Enabled = slices.Contains(live.Flags, "on")
+	o.Keys = rules(live.Keys, "~")
+	o.Commands = rules(strings.TrimPrefix(live.Commands, "-@all"), "+")
+	if s.Password != nil {
+		stored := strings.Join(live.Passwords, " ")
+		if slices.Contains(live.Flags, "nopass") {
+			stored = "any password"
+		}
+		o.Password, err = observePassword(c, *s.Password, stored)
+	}
+	return o, true, err
+}
+```
+
+`Desired` goes by the config:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+func (user) Desired(c *resource.Ctx, s *userSpec) (o userObserved, err error) {
+	o = userObserved{Enabled: *s.Enabled, Keys: s.Keys, Commands: s.Commands}
+	if s.Password != nil {
+		o.Password, err = provider.Digest(c, string(*s.Password))
+	}
+	return o, err
+}
+```
+
+Software often gives a value back in another form than it got it. Redis has an order of
+its own for the commands of a user, so the spec and `Read` both sort them. Where you
+cannot put the two in one form, refuse the value in `Normalize`, as this type does with
+categories of commands. Otherwise every plan shows the same change again.
+
+Leave out of the observation what the config does not manage, as `Read` does with the
+password when the config sets none.
+
+### A server that is not there yet
+
+One apply can install Redis and make a user in it. The plan runs before that, so
+`Read` cannot fail when nothing answers. It reports that the user is not there, and
+says why it could not look:
+
+```go title="examples/sdk/provider-redis/redis.go" wrap
+// unseen is for the error of a Read. A server that does not answer is none: an
+// earlier resource of the same apply can install or start it. Read then reports
+// the resource absent, and tend says that it could not be read.
+func unseen(c *resource.Ctx, err error) error {
+	if !errors.Is(err, errNoServer) {
+		return err
+	}
+	c.Unseen, c.Unmet.Now = true, errNoServer.Error()
+	return nil
+}
+```
+
+With `c.Unseen`, tend does not say that somebody deleted the user, and adopts what
+`Create` finds later:
+
+```text
+Changed outside tend since the last apply:
+  ~ systemd_service.redis (redis-server.service)
+      running: true → false
+  ~ redis_library.limits (limits): could not be read: no Redis server answers on this host
+  ~ redis_user.app (app): could not be read: no Redis server answers on this host
+```
+
+## Create and change
+
+`Create` gets what `Read` found, or `nil`. A thing that is there already is adopted:
+bring it to what the config says, as `Update` does.
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+func (t user) Create(c *resource.Ctx, s *userSpec, existing *userObserved) (struct{}, error) {
+	var current userObserved // a new user is disabled and can do nothing
+	if existing != nil {
+		current = *existing
+	}
+	return struct{}{}, t.Update(c, s, current, struct{}{})
+}
+```
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+func (t user) Update(c *resource.Ctx, s *userSpec, current userObserved, _ struct{}) error {
+	want, err := t.Desired(c, s)
+	if err != nil {
+		return err
+	}
+	command, password := append([]string{"ACL", "SETUSER", s.Name}, changes(current, want)...), ""
+	if s.Password != nil && want.Password != current.Password {
+		command, password = append(command, "resetpass"), "#"+hash(*s.Password)
+	}
+	// A server that cannot save its users fails here, before anything changed.
+	if err := save(c); err != nil {
+		return err
+	}
+	if _, err := redis(c, password, command...); err != nil {
+		return err
+	}
+	return save(c)
+}
+```
+
+- **Change only what differs from `current`.** An attribute in
+  [`ignore_changes`](/docs/reference/meta-arguments/#ignore_changes) shows there as
+  what the config wants. A type that writes everything each time would overwrite it.
+- **Leave nothing half made.** When `Create` fails, the next plan must not find a thing
+  that it takes for done. This type first checks that the server can save its users,
+  and then changes the user with one command.
+
+## Run commands
+
+The first argument, [`c`](/docs/reference/go/resource/#ctx), runs commands on the host:
+
+```go title="examples/sdk/provider-redis/redis.go" wrap
+// redis runs a command in the server and returns the answer, as JSON. input, if
+// there is any, is the command's last argument: redis-cli reads it from its
+// standard input. Any user of the host can read the arguments of a process.
+func redis(c *resource.Ctx, input string, command ...string) (string, error) {
+	args := []string{"-e", "--json"} // -e: an error of the server is one of redis-cli
+	if input != "" {
+		args = append(args, "-x")
+	}
+	out, err := c.Output(resource.Command{Name: "redis-cli", Args: append(args, command...), Stdin: input})
+	switch {
+	case resource.CommandMissing(err):
+		return "", fmt.Errorf("%w: redis-cli is not installed: install it first, with an apt_package or dnf_package in depends_on: %w", errNoServer, err)
+	case strings.Contains(resource.Printed(err), "Could not connect"):
+		return "", fmt.Errorf("%w: %w", errNoServer, err)
+	case strings.Contains(resource.Printed(err), "NOAUTH"):
+		return "", fmt.Errorf("Redis asks tend for a password: its user default must have none: %w", err)
+	}
+	return out, err
+}
+```
+
+`c.Output` returns what the command printed on its standard output, and `c.Run` that and
+the errors together. [`resource.Command`](/docs/reference/go/resource/#command) can run it
+as another user. When the command fails, the error has what it printed.
+[`resource.Printed`](/docs/reference/go/resource/#printed) returns that text, to find out
+why it failed. A Ctrl-C interrupts the command: if you take a failure for an answer,
+such as "not there", check
+[`resource.Interrupted`](/docs/reference/go/resource/#interrupted) first.
+
+This is what else `c` has for a provider's type:
+
+| Of `c` | For |
+| --- | --- |
+| the context | your own HTTP or database client. It ends when the run is stopped |
+| `Logf` | a line of progress. What you print yourself is not shown |
+| `Unseen`, `Unmet` | `Read` that cannot look, as above |
+| `Started` | `Create` or `Update` that started the thing anew: a [trigger](/docs/how-it-works/#triggers) then has nothing left to do |
+| `Ignored` | the attributes in `ignore_changes`, in `Update` and in a trigger's action |
+| `Once`, `Keep`, [`RunValue`](/docs/reference/go/resource/#runvalue) | what you do or look up once for the whole run |
+| `DataDir` | a directory on the host for files of your own. Delete yours in `Delete` |
+| `Shown`, `Misread`, `Conceal` | quoting output in a message, see [below](#secrets) |
+
+Other fields, such as `Managed` and `Declared`, are empty in a provider: its types do not
+see the other resources, or the paths that they manage. A type that has to know those
+belongs in tend itself.
+
+## Secrets
+
+An attribute with the type [`provider.Secret`](/docs/reference/go/provider/#secret), or a
+map of them, never gets into a plan or the state. A digest does, made with a key
+that only root can read on the host. A list of secrets does not work this way: its values
+are kept in clear.
+
+[`provider.Digest`](/docs/reference/go/provider/#digest) makes the digest that you return
+as the observation:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+// observePassword returns what stands for the user's password: the digest of
+// want when the server has that one, and otherwise the digest of what it has.
+func observePassword(c *resource.Ctx, want provider.Secret, stored string) (string, error) {
+	switch {
+	case stored == "":
+		return "", nil
+	case want.Kept(): // from the state, which has only the digest
+		return string(want), nil
+	case stored == hash(want):
+		return provider.Digest(c, string(want))
+	}
+	return provider.Digest(c, stored)
+}
+```
+
+- **The state has only the digest.** Drift is read with the spec of the last apply, whose
+  secret is then a digest: `Kept` tells you. `Delete` never has the secret.
+- **Never put a secret in an argument of a command.** Every user of the host can read
+  those. Give it on the standard input, as `redis` above does.
+- **Output can hold the secret.** When a resource has one, the errors of `c.Output` and
+  `c.Run` leave the output out by themselves. Pass what you quote yourself through
+  `c.Shown`, or `c.Misread` for an answer that you cannot read.
+
+```text
+Error: redis_user.app: redis-cli: exit status 1 (output hidden)
+```
+
+So check in `Normalize` what you can. tend shows its errors, unless the secret itself is
+what is wrong.
+
+## Files on the host
+
+A type can read a file that a [`file`](/docs/reference/resources/file/) resource of the
+same config writes. Its attribute is a
+[`provider.HostFile`](/docs/reference/go/provider/#hostfile):
+
+```go title="examples/sdk/provider-redis/library.go" wrap
+type librarySpec struct {
+	Name string            `hcl:"name" json:"name" doc:"The library's name, as in the first line of its code: #!lua name=<name>. Another name is another library."`
+	File provider.HostFile `hcl:"file" json:"file" doc:"Absolute path of the file on the host that has the code. Refer to the file resource that writes it."`
+}
+```
+
+`Content` returns what the file will have once the config is applied. So the plan
+shows a change to the file and what it does to the library together:
+
+```go title="examples/sdk/provider-redis/library.go" wrap
+func (library) Desired(c *resource.Ctx, s *librarySpec) (o libraryObserved, err error) {
+	code, err := s.File.Content(c)
+	if err != nil {
+		return o, err
+	}
+	if nameIn(code) != s.Name {
+		return o, fmt.Errorf("the first line of %s has to be #!lua name=%s", s.File, s.Name)
+	}
+	return observeCode(code), nil
+}
+```
+
+```text
+Changes:
+  ~ file.limits (/etc/redis/limits.lua)
+      sha256: "0f938c48…" → "42c7d705…"
+        ...
+  ~ redis_library.limits (limits)
+      code_sha256: "0f938c48…" → "42c7d705…"
+```
+
+tend refuses a config in which the resource does not come after the `file`. An error of
+`Desired`, such as this one, fails the plan before anything has changed.
+
+A provider does not write files that a config should know of. Leave them to `file`.
+
+## Ownership and removal
+
+tend remembers whether it created a thing or adopted it. You decide nothing about that,
+and get it for free:
+
+| The thing | When its resource leaves the config |
+| --- | --- |
+| created by tend | deleted |
+| there before | the plan fails until the config says [`"delete"` or `"forget"`](/docs/guides/existing-hosts/#removing-what-was-there-before) |
+
+`Delete` is called only when it is decided. It works from the state alone, and what is
+gone already is no error:
+
+```go title="examples/sdk/provider-redis/user.go" wrap
+func (user) Delete(c *resource.Ctx, s *userSpec, _ struct{}) error {
+	// Redis deletes a user that is not there without an error.
+	if _, err := redis(c, "", "ACL", "DELUSER", s.Name); err != nil {
+		return deleted(c, err)
+	}
+	return save(c)
+}
+```
+
+What you can decide, you say with one more method. A provider's type can have these:
+
+| Interface | When |
+| --- | --- |
+| [`RemovalChecker`](/docs/reference/go/resource/#removalchecker) | the plan can see that a removal fails (`Problem`), loses data for good (`Loses`), or takes other things along (`Takes`) |
+| [`Setting`](/docs/reference/go/resource/#setting) | the thing is a value that is always there: removing the resource leaves it |
+| [`DeleteLast`](/docs/reference/go/resource/#deletelast) | the removal fails while something still uses the thing: tend removes it at the end of the apply |
+| [`DeleteBeforeReplace`](/docs/reference/go/resource/#deletebeforereplace) | the old and the new one cannot be there together |
+| [`Triggered`](/docs/reference/go/resource/#triggered), [`NamedTriggers`](/docs/reference/go/resource/#namedtriggers) | the type can do something when another resource changes, for [`triggered_by`](/docs/reference/meta-arguments/#triggered_by) |
+| [`Normalizer`](/docs/reference/go/resource/#normalizer), of the spec | defaults and checks |
+| [`Retirer`](/docs/reference/go/resource/#retirer), of the spec | a new version of the provider drops an attribute, which the state of a host still has |
+
+A thing that holds data needs `Loses`: the plan then fails until the config has an
+`on_remove`, also when tend created the thing. PostgreSQL's databases do this. Both types
+here use a `Problem`, because only a server that runs can delete something:
+
+```go title="examples/sdk/provider-redis/redis.go" wrap
+for i := range checks {
+	checks[i].Problem = "Redis has to run to delete it, and does not answer: start it."
+	checks[i].OrForget = true
+}
+```
+
+```text
+Error: the plan has problems:
+
+redis_user.app: Redis has to run to delete it, and does not answer: start it.
+To leave app on the host instead, set
+  removed {
+    from      = redis_user.app
+    on_remove = "forget"
+  }
+```
+
+The interfaces that [`Type.CoreOnly`](/docs/reference/go/resource/#typecoreonly) lists,
+such as `FileOwner`, are for tend's own types. A provider with one of them does not start,
+and prints no `schema.json`.
+
+## What a build has
+
+`--provider` takes a directory with these files:
+
+```text
+dist/
+├── schema.json               # what "go run . schema" prints
+├── tend-redis-linux-amd64    # tend-<provider>-linux-<architecture>
+└── tend-redis-linux-arm64
+```
+
+`schema.json` is for the machine that you start tend on, which checks a config with it.
+The programs are for the hosts, one for each architecture that you have. tend copies the
+right one to the host and runs it there. Build all of them from the same code, with
+`CGO_ENABLED=0`, so that they need no libraries of the host.
+
+A provider imports only `pkg/provider` and `pkg/resource` of tend. Those of tend itself are
+in `providers/<name>` in its repository, where `scripts/build-provider <name> <directory>`
+makes this directory.
+
+## Build it for your tend
+
+tend and a provider talk in a protocol with a number, `provider.Protocol`. The number
+is in `schema.json`, and both sides must have the same one:
+
+```text wrap
+Error: --provider redis: it is too old for this tend: it speaks protocol 5, and this tend 6
+```
+
+tend supports no older protocols, and any release can raise the number. So build a provider
+from the release, or the commit, that your `tend` is from, and build it again when you
+upgrade tend.
+
+The host keeps the program that last applied something, to be able to remove that after
+the provider left the config. A new build takes over at the next apply, and works with what
+the old one stored. Without a `Retirer`, it cannot delete a thing whose stored spec has an
+attribute that you dropped.
+
+## Test it
+
+**Unit tests** need no server. Test what is only Go: `Normalize`, what reads the answers,
+and what makes the commands.
+
+```go title="examples/sdk/provider-redis/redis_test.go" wrap
+func TestChanges(t *testing.T) {
+	want := userObserved{Enabled: true, Keys: []string{"app:*"}, Commands: []string{"get", "set"}}
+	other := want
+	other.Commands = []string{"get"}
+	for args, current := range map[string]userObserved{
+		"on resetkeys ~app:* nocommands +get +set": {},
+		"nocommands +get +set":                     other,
+		"":                                         want,
+	} {
+		if got := strings.Join(changes(current, want), " "); got != args {
+			t.Errorf("from %+v: got %q, want %q", current, got, args)
+		}
+	}
+}
+```
+
+**`tend validate`** checks a config with your `schema.json`.
+
+**[`tend test`](/docs/guides/ci/#check-every-change)** applies a config in a container, and fails when a
+second plan is not empty. That finds a `Read` and a `Desired` that differ. The
+container runs no systemd, so start the server with an `exec`:
+
+```hcl title="examples/sdk/provider-redis/test/main.hcl"
+exec "redis" {
+  command    = "redis-server /etc/redis/redis.conf"
+  unless     = "redis-cli ping"
+  undo       = "redis-cli shutdown || true"
+  depends_on = apt_package.redis
+}
+```
+
+```text
+$ tend test -c test/ --provider redis=dist
+...
+Pass: applied, and a second plan is empty.
+```
+
+**A real host** shows the rest. Go through this for each type:
+
+- Create, then plan again: the plan is empty.
+- Change each attribute, and plan again after the apply.
+- Change each attribute by hand: the plan shows it as drift, and an apply puts it back.
+- Take the resource out of the config: the thing is gone. Do it again with one that was
+  there before tend: the plan asks.
+- Stop the server, then plan: with the resource, and without it.
+- Install the software and create the thing in one apply, on a new host.
+- Make a command fail, and look for the secret in what tend prints and in
+  `/var/lib/tend/state.json`.
+
+tend's own providers are longer examples: `providers/postgres` talks SQL through `psql` and
+protects data, and `providers/docker` has seven types. The rules that all of tend's types
+follow are in `CONTRIBUTING.md`.

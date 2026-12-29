@@ -92,6 +92,7 @@ func (r *Run) Plan(ctx context.Context) []*Result {
 // produces it, and leaves the other results as they are. After a host has
 // failed it starts no further one, unless the run keeps going. It calls onEvent
 // and onDone, which is called for each host that was started, one at a time.
+// Neither may be nil.
 func (r *Run) Apply(ctx context.Context, onEvent func(*Host, engine.Event), onDone func(*Result)) []*Result {
 	var todo []*Result
 	for _, res := range r.results {

@@ -1,0 +1,238 @@
+---
+title: Plan and apply
+description: Read a plan, show it to somebody, and apply exactly what was approved.
+---
+
+`Plan` says what an apply would do, and changes nothing. `Apply` plans again on the host,
+and goes on only if the result is the plan that you give it. What a person or a check
+approved is then what happens, however long that took.
+
+The code here is from `examples/sdk/approve`, which does the two in separate runs:
+
+```sh
+docker run -d --name approve ubuntu:24.04 sleep infinity
+go run ./examples/sdk/approve plan approve plan.json
+go run ./examples/sdk/approve apply approve plan.json
+```
+
+```text
+create directory.app (/srv/app)
+create file.env (/srv/app/app.env)
+    --- /srv/app/app.env
+    +++ /srv/app/app.env
+    @@ -0,0 +1,2 @@
+    +PORT=3000
+    +WORKERS=4
+2 changes
+```
+
+```text
+directory.app: create...
+file.env: create...
+```
+
+## What is in a plan
+
+An [`engine.Plan`](/docs/reference/go/engine/#plan) is data, and has JSON names for all of
+it:
+
+| Field | What it has |
+| --- | --- |
+| `Changes` | What an apply does, in order. |
+| `Drift` | What somebody changed on the host since the last apply. Most of it is a change too, which puts it back. |
+| `Problems` | What the desired state has to settle first, such as what happens to a file that was there before tend and is not in the graph any more. With one, an apply fails and changes nothing. |
+| `Notes` | What a resource tells about the host that no apply changes. |
+| `Unrecorded`, `Forgotten` | What an apply updates only in tend's records. |
+
+Look at the problems before anything else:
+
+```go title="examples/sdk/provision/main.go"
+plan, err := t.Plan(ctx, g)
+if err != nil {
+	return err
+}
+if err := plan.Err(); err != nil {
+	return err // something that the desired state has to settle first
+}
+for _, c := range plan.Changes {
+	fmt.Printf("%s %s (%s)\n", c.Action, c.Address, c.ID)
+}
+if plan.Done() {
+	fmt.Println("Nothing to do.")
+	return nil
+}
+```
+
+- **`Err`** has all problems in one error, which is `engine.ErrUndecided`. A plan can have
+  problems and no changes, so `Empty` and `Done` alone don't say that a host is as it
+  should be.
+- **`Empty`** is true without changes. **`Done`** is true when an apply would not even
+  update tend's records. Skip an apply for `Done`, and ask a person only when a plan is
+  not `Empty`.
+
+## Show it
+
+Each [`engine.Change`](/docs/reference/go/engine/#change) has an `Action`, such as
+`create`, `update`, `replace` or `delete`, the address of its resource, and an `ID`: what
+it is on the host, such as the path of a file. The rest says what changes:
+
+```go title="examples/sdk/approve/main.go"
+for _, c := range p.Changes {
+	fmt.Fprintf(w, "%s %s (%s)\n", c.Action, c.Address, c.ID)
+	if c.Action == engine.Replace {
+		fmt.Fprintf(w, "    %s the old one (%s)\n", c.OldAction, c.OldID)
+	}
+	if len(c.Takes) > 0 {
+		fmt.Fprintf(w, "    deletes with it: %s\n", strings.Join(c.Takes, ", "))
+	}
+	if c.Action == engine.Update || c.Adopt { // otherwise all of it is new
+		for _, d := range c.Diff {
+			fmt.Fprintf(w, "    %s: %v -> %v\n", d.Attr, d.Old, d.New)
+		}
+	}
+	switch {
+	case c.Sensitive:
+		fmt.Fprintln(w, "    content: (sensitive)")
+	case c.TextDiff != "":
+		fmt.Fprintln(w, "    "+strings.ReplaceAll(strings.TrimSpace(c.TextDiff), "\n", "\n    "))
+	}
+}
+```
+
+Show at least these to the person who approves, since they are what can be lost: every
+`delete`, what a `replace` does to the old one, `Takes`, which is what goes along with a
+deletion, `Adopt`, for a resource that is there already and is overwritten, and `Absent`,
+for a resource that keeps something off the host: its `Diff` has what is there now and is
+deleted.
+
+Drift reads like this:
+
+```go title="examples/sdk/approve/main.go"
+for _, d := range p.Drift {
+	switch {
+	case d.Reason != "": // not as it was, or it could not be read
+		fmt.Fprintf(w, "%s: %s\n", d.Address, d.Reason)
+	case d.Gone:
+		fmt.Fprintf(w, "changed by hand: %s was deleted\n", d.Address)
+	default:
+		fmt.Fprintf(w, "changed by hand: %s\n", d.Address)
+	}
+}
+```
+
+A `Reason` is there when nobody changed the resource itself: the check of an `exec` fails
+now (`its unless fails`), or the resource could not be read, as a user of a database server
+that does not run. Without one, `Diff` has the attributes that differ.
+
+With another `PORT` in the file on the host, the example prints:
+
+```text wrap
+changed by hand: file.env
+update file.env (/srv/app/app.env)
+    sha256: 0c5a7b0473ab40a197f71ecfecc9ced5830aa8ce1b46139c70346f2259327103 -> 2fbf57b15b1d2d0a0627f0ba8f845b1f6f332248fdf3c872cb877555a6a6ec7b
+    --- /srv/app/app.env
+    +++ /srv/app/app.env
+    @@ -1 +1,2 @@
+    -PORT=4000
+    +PORT=3000
+    +WORKERS=4
+1 changes
+```
+
+[Reading a plan](/docs/how-it-works/#reading-a-plan) says what the CLI makes of all this.
+
+## Apply what was approved
+
+A plan survives JSON. Save it when you plan:
+
+```go title="examples/sdk/approve/main.go"
+raw, err := json.MarshalIndent(p, "", "  ")
+if err != nil {
+	return err
+}
+return os.WriteFile(file, append(raw, '\n'), 0o600) // it can quote what is on the host
+```
+
+Then give it to `Apply`, together with the same graph:
+
+```go title="examples/sdk/approve/main.go"
+_, err = t.Apply(ctx, g, approved, func(ev engine.Event) {
+	switch ev.Kind {
+	case "start":
+		fmt.Printf("%s: %s...\n", ev.Address, ev.Action)
+	case "log":
+		fmt.Printf("%s: %s\n", ev.Address, ev.Message)
+	}
+})
+if errors.Is(err, engine.ErrPlanChanged) {
+	return fmt.Errorf("nothing was applied, approve a new plan: %w", err)
+}
+return err
+```
+
+The plan is not a script that the host runs. The host makes a new plan of the graph, and
+compares. When the two differ, because somebody changed the host or your program built
+another graph, nothing is changed. The error is `engine.ErrPlanChanged`, with what
+differs:
+
+```text
+the host changed since the plan was made; run plan again:
+  change directory.app: in the approved plan (create), not any more
+  change file.env: in the approved plan (create), not any more
+```
+
+So build the same graph both times: with the same inputs, and [in the same
+order](/docs/sdk/graphs/#several-of-a-kind).
+
+Without a plan, `t.Apply(ctx, g, nil, nil)` applies whatever the host plans at that
+moment. Problems stop that too.
+
+### Events
+
+The function gets each [`engine.Event`](/docs/reference/go/engine/#event) while the apply
+runs, one after another, on the goroutine that called `Apply`. It can be nil. The SDK
+prints and logs nothing by itself: the events, the plan and the error are all there is.
+
+| `Kind` | When |
+| --- | --- |
+| `start` | A change begins. `Action` says what is done to `Address`. |
+| `log` | The resource at `Address` tells how it goes on, in `Message`: `apt-get install caddy`. |
+| `done` | The change is made, and in the state. |
+
+A deletion that the plan shows as a part of a `replace` has events of its own.
+
+### When an apply fails
+
+It stops at the first error. What was done until then stays, and is in the state, so the
+next plan has only what is left. Plan again, and have that approved: the old plan does not
+fit any more.
+
+With `errors.Is` you can tell `engine.ErrPlanChanged`, `target.ErrUnreachable` and the
+[end of the context](/docs/sdk/targets/#when-it-goes-wrong) from other errors. An apply on
+a remote host does not return `engine.ErrUndecided` for a plan with problems, only its
+text. Ask the plan with `Err` before.
+
+`Apply` returns the plan that it applied. Don't count on it next to an error: a `Remote`
+returns nil then, and a `Local` the plan that it made, if it came that far.
+
+## Sensitive values
+
+What the graph marks as [sensitive](/docs/guides/secrets-and-data/#secrets) is in no plan,
+event or error. The plan has a digest or `Sensitive: true` in its place, so a saved plan
+does not hold it either. Everything else is there in clear, diffs of files included: keep
+a saved plan as you keep the config.
+
+For a person who asks to see the values, set `Reveal` on the target. `plan.Clear` is then
+a second plan that hides nothing, and errors and events hide nothing either. Show `Clear`
+on a screen, and store the plan itself: `Clear` is not in its JSON.
+
+The state on the host does hold these values, [in
+clear](/docs/guides/secrets-and-data/#what-is-not-hidden), where only root can read them.
+
+## Take over what is there
+
+An [import in the graph](/docs/sdk/graphs/#what-is-there-and-what-left) makes something on
+the host tend's own on every host that gets the graph.
+`t.Import(ctx, g, graph.Import{To: "file.issue"})` does it once, on one host. The resource
+has to be in the graph. What tend manages already changes hands at once. For the rest, the
+result says `Pending`, and the next apply takes it over.

@@ -1,0 +1,17 @@
+[
+  "reference/go/graph",
+  "reference/go/config",
+  "reference/go/target",
+  "reference/go/engine",
+  "reference/go/fleet",
+  "reference/go/resource",
+  "reference/go/provider",
+  "reference/go/agent",
+  "reference/go/facts",
+  "reference/go/hostenv",
+  "reference/go/nss",
+  "reference/go/plist",
+  "reference/go/resources",
+  "reference/go/secret",
+  "reference/go/state"
+]

@@ -66,6 +66,7 @@
 		--sl-text-h1: 2.75rem;
 		--sl-text-h2: 1.75rem;
 		--sl-text-h3: 1.25rem;
+		--sl-text-h4: 1.0625rem;
 	}
 }
 
@@ -138,6 +139,7 @@ a.code-link {
 .sl-markdown-content .attribute > .sl-heading-wrapper {
 	grid-area: 1 / 1;
 	--sl-text-h3: 1rem;
+	--sl-text-h4: 1rem;
 }
 .sl-markdown-content .attribute > .meta {
 	grid-area: 1 / 2;

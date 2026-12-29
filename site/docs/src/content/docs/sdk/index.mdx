@@ -1,0 +1,186 @@
+---
+title: Go SDK
+description: Plan and apply from a Go program of your own, with the packages that tend is made of.
+---
+
+`tend` is one client of a set of Go packages. A program of yours can be another: a
+provisioning pipeline, an internal portal, a command-line tool that sets up a certain kind
+of host. It gets the same plans, state, drift detection and safety, and decides by itself
+where the desired state comes from, who approves a plan and how one looks.
+
+To add resource types to tend, for its own CLI too, [write a
+provider](/docs/sdk/providers/).
+
+## A first program
+
+This whole program puts a directory and a file into a Docker container. It builds the
+desired state, plans, prints the plan and applies it:
+
+```go title="examples/sdk/provision/main.go"
+// Command provision sets up a directory and a file in a running Docker
+// container. It is the smallest whole program with tend's SDK: desired state
+// built in Go, a plan, and an apply of that plan.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/target"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("usage: provision <container>")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := provision(ctx, os.Args[1]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func provision(ctx context.Context, container string) error {
+	// Desired state: everything that this program manages on the host.
+	g := &graph.Graph{}
+	err := errors.Join(
+		g.Add("directory", "app", map[string]any{"path": "/srv/app"}),
+		g.Add("file", "env", map[string]any{
+			"path":    "/srv/app/app.env",
+			"content": "PORT=3000\n",
+		}),
+	)
+	if err != nil {
+		return err
+	}
+
+	t := &target.Remote{
+		Transport: &target.Docker{Container: container},
+		Binary:    agentBinary,
+	}
+	defer t.Close()
+
+	plan, err := t.Plan(ctx, g)
+	if err != nil {
+		return err
+	}
+	if err := plan.Err(); err != nil {
+		return err // something that the desired state has to settle first
+	}
+	for _, c := range plan.Changes {
+		fmt.Printf("%s %s (%s)\n", c.Action, c.Address, c.ID)
+	}
+	if plan.Done() {
+		fmt.Println("Nothing to do.")
+		return nil
+	}
+
+	// The host applies this plan, or nothing if it would plan differently now.
+	_, err = t.Apply(ctx, g, plan, func(ev engine.Event) {
+		if ev.Kind == "done" {
+			fmt.Println("done:", ev.Address)
+		}
+	})
+	return err
+}
+
+// agentBinary returns the tend binary that is copied to the host: one for each
+// system and architecture that the hosts have.
+func agentBinary(goos, goarch string) (string, error) {
+	return fmt.Sprintf("bin/tend-%s-%s", goos, goarch), nil
+}
+```
+
+It needs a module, the SDK, and a `tend` binary to copy to the host:
+
+```sh
+mkdir provision && cd provision
+go mod init example.com/provision
+go get -tool github.com/pimlicolabs/tendctl/cmd/tend@latest
+
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/tend-linux-amd64 \
+  github.com/pimlicolabs/tendctl/cmd/tend
+```
+
+Write `GOARCH=arm64` and `bin/tend-linux-arm64` where Docker runs `arm64` containers, as
+on a Mac with Apple silicon. Save the program as `main.go`, and run it twice:
+
+```sh
+docker run -d --name web ubuntu:24.04 sleep infinity
+go run . web
+go run . web
+```
+
+```text
+create directory.app (/srv/app)
+create file.env (/srv/app/app.env)
+done: directory.app
+done: file.env
+Nothing to do.
+```
+
+Change `app.env` in the container by hand, and the next run puts it back.
+
+## How it works
+
+1. **Your program has the desired state,** a [graph](/docs/sdk/graphs/) of resources. It
+   builds it in Go, or loads it from HCL.
+2. **A [target](/docs/sdk/targets/) reaches the host,** over SSH or in a container. It
+   copies a `tend` binary there, and runs that as root for as long as a plan or an apply
+   takes.
+3. **The host [plans and applies](/docs/sdk/plan-and-apply/).** The plan comes back as a
+   Go struct, and an apply sends events while it runs.
+4. **The state stays on the host,** in `/var/lib/tend`. Your program has nothing to store.
+
+For many hosts, a [fleet file](/docs/sdk/fleets/) says which gets what.
+
+## Packages
+
+| Package | What it is for |
+| --- | --- |
+| [`graph`](/docs/reference/go/graph/) | The desired state of a host. |
+| [`config`](/docs/reference/go/config/) | Makes a graph of HCL files, with errors that point at the line. |
+| [`target`](/docs/reference/go/target/) | Reaches a host, and plans and applies there. |
+| [`engine`](/docs/reference/go/engine/) | What a plan, a change and an event are. The engine itself runs on the host. |
+| [`fleet`](/docs/reference/go/fleet/) | Reads a fleet file, and works on its hosts side by side. |
+| [`resources`](/docs/reference/go/resources/) | tend's resource types, with the attributes of each as a Go struct. |
+| [`facts`](/docs/reference/go/facts/) | What tend knows about a host: its distribution, architecture, addresses. |
+| [`provider`](/docs/reference/go/provider/), [`resource`](/docs/reference/go/resource/) | Resource types of your own. |
+
+The [reference](/docs/reference/go/) has every package.
+
+## Before you build on it
+
+- **A graph is all that tend manages on the host.** What an earlier apply made and the
+  graph no longer has is deleted. It doesn't matter who applied it: the CLI and every
+  program share the one state of the host. So give each host one owner, and don't let two
+  programs apply their own part to it.
+- **The API changes between releases.** tend keeps no backward compatibility: a new
+  release can rename or remove what your program uses. `go.mod` pins the version, so you
+  choose when to move.
+- **Ship a `tend` binary of the same version** for each system and architecture that your
+  hosts have. `go get -tool` above keeps the two together: the binary is built from the
+  version in `go.mod`. [Targets](/docs/sdk/targets/#the-agent-binary) has the other ways.
+- **How a plan looks is up to you.** The SDK gives the plan as data. The text that
+  `tend plan` prints is a part of the CLI.
+- **The packages print nothing and log nothing.** What happens comes back as a plan,
+  events and an error.
+
+## The examples
+
+All code in this guide is from programs in
+[`examples/sdk`](https://github.com/pimlicolabs/tendctl/tree/main/examples/sdk). The other
+pages run them from a clone of the repository, with the container from above and an agent
+binary for it:
+
+```sh
+git clone https://github.com/pimlicolabs/tendctl
+cd tendctl
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/tend-linux-amd64 ./cmd/tend
+```

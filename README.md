@@ -272,7 +272,13 @@ e2e/           end-to-end tests on containers and droplets of every distribution
 scripts/       the runner of the e2e tests, and building providers
 ```
 
-The SDK is the product: everything the CLI does is a call into `pkg/`.
+The SDK is the product: everything the CLI does to a host is a call into
+`pkg/`. What is the CLI's own is in `internal/cli`: flags, how a plan is printed,
+reading a saved plan, `tend fmt` and `tend test`. The
+[guide of the Go SDK](site/docs/src/content/docs/sdk/index.mdx) shows how to
+use the packages from a program, and
+[its reference](site/docs/src/content/docs/reference/go/index.mdx) has
+everything that they export.
 
 ## Building
 

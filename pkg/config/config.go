@@ -62,7 +62,10 @@ type Options struct {
 	EnvVars map[string]string
 	// Fleet is what a fleet file gives the config. Vars and EnvVars are not
 	// used with it.
-	Fleet    *Fleet
+	Fleet *Fleet
+	// Registry has the resource types that the config can use, and must be
+	// set: resources.Registry() is all of tend's own. A block of a type that
+	// it does not have is an error.
 	Registry resource.Registry
 	// Providers gives the types of a provider that the config declares. Nil
 	// means there are none to declare.
@@ -80,7 +83,8 @@ type Fleet struct {
 	// Values sets variables; each must be declared by the config.
 	Values map[string]Input
 	// Object is what expressions see as fleet, with no marks but that of what is
-	// sensitive. It has the attributes of fleetType.
+	// sensitive. It is an object with hosts, groups and host, and host has name,
+	// groups and vars.
 	Object cty.Value
 	// Errors are what is wrong with the values of the hosts of each group, all
 	// included. The parts of Object that they are about are not to be used: a
@@ -160,7 +164,12 @@ func newLoader(opts Options) *loader {
 	}
 }
 
-// Load parses and evaluates the config.
+// Load parses and evaluates the config. The result is never nil. Its Graph is
+// nil after an error in any phase but the last, the making of the graph, so
+// look at the diagnostics before the graph. Its Files are for printing the
+// diagnostics with the lines that they are about, with hcl.NewDiagnosticTextWriter.
+// A diagnostic that is about no place in a file, such as a value for a variable
+// that no config declares, has no Subject.
 func Load(opts Options) (*Result, hcl.Diagnostics) {
 	l := newLoader(opts)
 	g := l.load()

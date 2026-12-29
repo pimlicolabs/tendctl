@@ -44,7 +44,8 @@ type Event struct {
 type Engine struct {
 	Registry resource.Registry
 	Store    state.Store
-	// Providers are the providers of the graph's resources (graph.Providers).
+	// Providers are the binaries of the providers that the graph names
+	// (graph.Graph.Providers).
 	Providers []provider.Binary
 	// OnEvent receives progress; it may be nil.
 	OnEvent func(Event)

@@ -1,0 +1,259 @@
+---
+title: Targets
+description: Reach a host over SSH or in a container, give it an agent, and handle what goes wrong.
+---
+
+A [`target.Target`](/docs/reference/go/target/#target) is a host that a program plans and
+applies on. There are two: `target.Remote`, for a host that a transport reaches, and
+`target.Local`, for the machine the program runs on. This is how to make each:
+
+```go title="examples/sdk/connect/main.go"
+switch {
+case host != "":
+	return &target.Remote{
+		Transport: &target.SSH{
+			Destination: host,
+			Options:     append(sshOptions, "-o", "ConnectTimeout=10"),
+		},
+		Binary:       agentBinary,
+		SudoPassword: os.Getenv("SUDO_PASSWORD"),
+	}
+case container != "":
+	return &target.Remote{
+		Transport: &target.Docker{Container: container},
+		Binary:    agentBinary,
+	}
+}
+return &target.Local{}
+```
+
+Nothing connects yet. The first call does, and later calls use what it set up, so make one
+target for a host and keep it until you are done. `Close` ends the connection.
+
+All targets have the same methods: `Facts`, `Plan`, `Apply`, `Import` and `Close`.
+
+## The agent binary
+
+The engine runs on the host. A `Remote` copies a program there, the agent, and runs it as
+root for each plan and apply. The agent is `tend` itself. So a program that uses the SDK
+has to come with **a `tend` binary for each system and architecture of its hosts**, and
+`Binary` says which file that is:
+
+```go title="examples/sdk/provision/main.go"
+// agentBinary returns the tend binary that is copied to the host: one for each
+// system and architecture that the hosts have.
+func agentBinary(goos, goarch string) (string, error) {
+	return fmt.Sprintf("bin/tend-%s-%s", goos, goarch), nil
+}
+```
+
+The names are Go's: `linux` or `darwin`, and `amd64` or `arm64`. For a machine of another
+kind, they are what `uname -s` prints there, in lower case, and what `uname -m` prints.
+The function returns the path of a file, so a program that has the binaries embedded
+writes the one that is needed to a temporary file first.
+
+The shortest way to get the binaries is to build them from the module that your program
+uses already:
+
+```sh
+go get -tool github.com/pimlicolabs/tendctl/cmd/tend@latest
+
+CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o bin/tend-linux-amd64  github.com/pimlicolabs/tendctl/cmd/tend
+CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -o bin/tend-linux-arm64  github.com/pimlicolabs/tendctl/cmd/tend
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o bin/tend-darwin-arm64 github.com/pimlicolabs/tendctl/cmd/tend
+```
+
+The first line is needed once. It records the command in `go.mod`, where `go mod tidy`
+leaves it. [Releases](https://github.com/pimlicolabs/tendctl/releases) have
+`tend-linux-amd64` and `tend-linux-arm64` ready to download, and nothing for a Mac.
+
+**The agent must be of the same version as the SDK in your `go.mod`.** The two exchange
+graphs and plans, and nothing checks that they agree: an older agent can miss a part of a
+graph without a word. Built as above, they always match. Take a download from the release
+that `go.mod` names.
+
+The binary stays on the host, in `~/.cache/tend` of the login user, so the next run does
+not copy it again. Each version that a host has seen is there, 20 to 30 MB each. Nothing
+removes them, or the binaries of [providers](#providers) next to them: see [what stays on
+the host](#what-stays-on-the-host).
+
+### Be the agent yourself
+
+A program can also be its own agent, and then there is nothing else to ship. `Remote` runs
+the binary as `<binary> agent facts` and as `<binary> agent <command> --input <file>`, and
+[`pkg/agent`](/docs/reference/go/agent/) does the work:
+
+```go title="examples/sdk/selfagent/main.go"
+// What target.Remote runs on the host: `selfagent agent facts`, or
+// `selfagent agent plan --input <file>`. Look for it before anything else.
+if len(os.Args) > 1 && os.Args[1] == "agent" {
+	if err := serve(ctx, os.Args[2:]); err != nil {
+		log.Fatal(err)
+	}
+	return
+}
+```
+
+```go title="examples/sdk/selfagent/main.go"
+// serve is the host side of a run. Only pkg/agent may write to its output.
+func serve(ctx context.Context, args []string) error {
+	switch {
+	case len(args) == 1 && args[0] == "facts":
+		return agent.Facts(os.Stdout)
+	case len(args) == 3 && args[1] == "--input":
+		return agent.Run(ctx, args[0], args[2], os.Stdin, os.Stdout)
+	}
+	return fmt.Errorf("agent: unexpected arguments %q", args)
+}
+```
+
+With that, `Binary: target.SelfBinary(nil)` gives the running program to every host with
+the system and architecture of your machine. For others, pass the program built for them:
+`target.SelfBinary(map[string]string{"linux/arm64": "bin/selfagent-linux-arm64"})`. Build
+it with `CGO_ENABLED=0`, so that it runs on any distribution.
+
+:::caution
+Without this code, don't use `SelfBinary(nil)`. It copies your program to the host and
+runs it there as `<program> agent facts`. A program that does not look at its arguments
+then does on the host what it was made to do on your machine.
+:::
+
+## SSH
+
+`target.SSH` runs the `ssh` of the machine your program is on, so its keys, agent and
+`~/.ssh/config` work as they do in a terminal. `Destination` is what `ssh` takes: a host,
+`user@host` or an alias. All commands of a target share one connection.
+
+- **It asks nothing.** A host whose key is not in `known_hosts` is refused, and so is a
+  login that needs a password. To accept new hosts, as answering yes would, add
+  `"-o", "StrictHostKeyChecking=accept-new"` to `Options`.
+- **`Options`** are arguments of `ssh`: `"-i", "deploy.key"`, `"-p", "2222"`,
+  `"-J", "jump"`. A relative path in them starts at `Dir`, or where your program runs.
+- **There is no timeout of tend's own.** `ssh` waits for a host as long as the system
+  does, so set `ConnectTimeout`, as above. Once connected, it asks the host for a sign of
+  life every 15 seconds and gives up after 8 without one, a little over 2 minutes.
+  `Options` can set other values for `ServerAliveInterval` and `ServerAliveCountMax`. How
+  long a plan or an apply may take is up to the [context](#when-it-goes-wrong) that you
+  give.
+- **A login user that is not root needs `sudo`,** without a password or with
+  `SudoPassword`. The SDK reads no environment variable for it. The error that asks for
+  one names `TEND_SUDO_PASSWORD`, which is the CLI's.
+
+## Containers and others
+
+`target.Docker` runs `docker exec`, in a container that is up. Most images have no
+systemd, so types that need it, such as `systemd_service`, fail there.
+
+A [`Transport`](/docs/reference/go/target/#transport) of your own reaches anything else
+that can run a shell command and pass its input and output, such as a virtual machine's
+console tool.
+
+## This machine
+
+`target.Local` needs no agent. The engine runs in your program, which has to be root for
+most things.
+
+- `StateDir` puts the state somewhere else than `/var/lib/tend`. A remote host has no such
+  choice.
+- `Plan`, `Apply` and `Import` change the environment of your process, and leave it so:
+  `HOME`, `PATH`, `LC_ALL` and the umask become [those of a
+  run](/docs/how-it-works/#the-environment-commands-run-in), and `LANGUAGE` is unset. In
+  a long-running service, run them in a process of their own.
+- `Facts` reads the machine as the user of your program, and changes nothing.
+
+## Facts
+
+```go title="examples/sdk/connect/main.go"
+facts, err := t.Facts(ctx)
+if errors.Is(err, target.ErrUnreachable) {
+	return fmt.Errorf("try again later: %w", err)
+}
+if err != nil {
+	return err
+}
+fmt.Printf("%s: %s %s on %s, as %s\n", facts.Hostname, facts.OS.ID, facts.OS.VersionID, facts.Arch, facts.User)
+```
+
+[`facts.Facts`](/docs/reference/go/facts/#facts) is what a config sees as
+[`host`](/docs/reference/facts/). A program that builds its graph in Go uses it the same
+way: an `apt_package` where `facts.OS.Family` is `debian`, a `dnf_package` where it is
+`rhel`. It needs no `sudo`.
+
+```sh
+go run ./examples/sdk/connect -container web
+go run ./examples/sdk/connect -host deploy@web-1 -- -i ~/.ssh/deploy
+```
+
+```text
+0088077c3f0a: ubuntu 24.04 on amd64, as root
+web-1: ubuntu 24.04 on amd64, as deploy
+```
+
+## Providers
+
+The types of a [provider](/docs/guides/providers/) are in a program of its own, which the
+target copies to the host too. Open the directory of its release, and give it to the
+target:
+
+```go title="examples/sdk/load/main.go"
+providers := target.Providers{}
+flag.Func("provider", "a provider's directory, as name=directory", func(s string) error {
+	name, path, _ := strings.Cut(s, "=")
+	release, err := provider.OpenRelease(name, path)
+	if err != nil {
+		return err
+	}
+	providers[name] = release
+	return nil
+})
+```
+
+```go title="examples/sdk/load/main.go"
+t := &target.Remote{
+	Transport: &target.Docker{Container: container},
+	Binary:    agentBinary,
+	Providers: providers,
+}
+```
+
+A config says which providers it uses. In a graph built in Go, say it with
+`g.Providers = []string{"postgres"}`. `providers.Types` gives
+[`config.Load`](/docs/sdk/graphs/#load-hcl) the types.
+
+## What stays on the host
+
+| Where | What |
+| --- | --- |
+| `/var/lib/tend` | The state: `state.json` and its journal, the lock, and what resource types and providers keep for themselves. It belongs to root. The CLI uses the same directory, and the next plan needs it. |
+| `~/.cache/tend` of the login user | The agent binaries and those of providers, each under a name made of its hash. A run copies again what is missing there, so old ones can be deleted between runs. |
+
+The graph of a run goes to the host as a file in `~/.cache/tend` that only the login user
+can read, and the agent deletes it once it has read it. Your program keeps nothing: a
+plan that you save is the only thing to store.
+
+## When it goes wrong
+
+- **`target.ErrUnreachable`** means that ssh could not connect, or that the connection
+  broke. Trying again can help. When it breaks during an apply, the host stops by itself,
+  and the next apply goes on from there. It is every failure of `ssh` itself, so a host
+  key that is refused and a login that fails give it too: the text of the error says which,
+  and trying again does not help then. For a container there is no such error:
+  `docker exec` fails with its own text.
+- **One run at a time on a host.** A plan, an apply and an import lock the host. While
+  another one runs, from your program or anybody's CLI, the call fails at once:
+  `another tend run holds the lock on this host`. It does not wait, so try again later.
+  `Facts` takes no lock.
+- **One goroutine for a target.** A target is not made for calls from two goroutines at a
+  time. Targets of different hosts share nothing: work on as many hosts side by side as
+  you like, each with a target of its own, as [`pkg/fleet`](/docs/sdk/fleets/) does.
+- **The end of the context** stops the run on the host too. The call returns once the host
+  has answered, or after 30 seconds without an answer. The command that runs there is
+  interrupted, nothing more is started, and what was done is in the state:
+
+  ```text wrap
+  context deadline exceeded: stopped in the middle of exec.slow, which can be half done: sh: signal: interrupt
+  ```
+
+  The error wraps the cause, for `errors.Is(err, context.DeadlineExceeded)` or for what
+  your program gave `context.WithCancelCause`. Killing your program stops the run as well,
+  without an answer.

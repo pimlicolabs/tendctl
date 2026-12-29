@@ -1,0 +1,224 @@
+---
+title: Fleets
+description: Plan and apply the hosts of a fleet file from a Go program.
+---
+
+[`pkg/fleet`](/docs/reference/go/fleet/) reads a [fleet file](/docs/guides/fleets/), and
+plans and applies its hosts side by side, as `tend plan -f` does. The file says how each
+host is reached, which configs it gets and with which values. Your program decides which
+hosts to work on, and what to make of the results.
+
+The example has three containers. Two of them get the config in `web/` besides `base/`:
+
+```hcl title="examples/sdk/fleet/fleet.hcl"
+group "all" {
+  config = ["./base"]
+}
+
+group "web" {
+  config = ["./web"]
+  vars   = { port = 3000 }
+}
+
+host "web-1" {
+  container = "web-1"
+  groups    = ["web"]
+}
+
+host "web-2" {
+  container = "web-2"
+  groups    = ["web"]
+}
+
+host "db-1" {
+  container = "db-1"
+}
+```
+
+```sh
+for name in web-1 web-2 db-1; do docker run -d --name $name ubuntu:24.04 sleep infinity; done
+go run ./examples/sdk/fleet -fleet examples/sdk/fleet/fleet.hcl -apply
+```
+
+```text
+web-1: 2 changes
+web-2: 2 changes
+db-1: 1 changes
+web-1: create file.motd
+web-1: create file.env
+db-1: create file.motd
+db-1: applied
+web-1: applied
+web-2: create file.motd
+web-2: create file.env
+web-2: applied
+```
+
+The hosts are worked on side by side, so their lines come in another order each time.
+
+## Read the file
+
+```go title="examples/sdk/fleet/main.go"
+file, diags := fleet.Load(path)
+hcl.NewDiagnosticTextWriter(os.Stderr, nil, 80, false).WriteDiagnostics(diags)
+if diags.HasErrors() {
+	return nil, errors.New("the fleet file has errors")
+}
+return file, nil
+```
+
+This connects to nothing. A fleet file can hold passwords, so its errors have the file and
+the line in their text, but don't show the line. That is why the writer needs no files
+here.
+
+`file.Hosts` has the hosts, in the file's order, and `file.Select` those that have one of
+some names, of their own or of a group:
+
+```go title="examples/sdk/fleet/main.go"
+hosts, err := file.Select(on)
+if err != nil {
+	return err
+}
+run := fleet.Open(hosts, options)
+defer run.Close()
+```
+
+To check every config without reaching a host, as `tend validate -f` does, call
+`host.Config(nil, nil)` for each. It returns what
+[`config.Load`](/docs/sdk/graphs/#errors) does.
+
+## Plan and apply
+
+A [`fleet.Run`](/docs/reference/go/fleet/#run) works on hosts in phases. `Plan` connects
+to each, reads its facts, evaluates its config and plans it. `Apply` applies those plans:
+
+```go title="examples/sdk/fleet/main.go"
+results := run.Plan(ctx)
+for _, r := range results {
+	if r.Err == nil { // report has the others
+		fmt.Printf("%s: %d changes\n", r.Host.Name, len(r.Plan.Changes))
+	}
+}
+```
+
+```go title="examples/sdk/fleet/main.go"
+if apply {
+	results = run.Apply(ctx, onEvent, onDone)
+}
+return report(results)
+```
+
+Both return a [`fleet.Result`](/docs/reference/go/fleet/#result) for every host of the
+run, in the order of the hosts, and no error of their own: what goes wrong with one host
+is in its result, and the others go on.
+
+```go title="examples/sdk/fleet/main.go"
+for _, r := range results {
+	if r.Err == nil {
+		continue
+	}
+	failed++
+	fmt.Printf("%s: %v\n", r.Host.Name, r.Err)
+	if errors.Is(r.Err, fleet.ErrConfig) {
+		hcl.NewDiagnosticTextWriter(os.Stdout, r.Files, 80, false).WriteDiagnostics(r.Diags)
+	}
+}
+```
+
+- **A host that failed to plan** is left out of the apply, and keeps its error. A plan
+  with [problems](/docs/sdk/plan-and-apply/#what-is-in-a-plan) counts as failed.
+- **After a host fails in the apply,** no further one is started, so that a broken change
+  stops at the first hosts. The rest have the error `fleet.ErrNotStarted`. `KeepGoing`
+  starts them all the same.
+- **`Applied`** is set for a host whose plan was applied, not for one that had nothing to
+  do.
+
+`Apply` takes two functions, for the events of a host and for its end. Neither can be nil.
+They are called one at a time, so they need no lock:
+
+```go title="examples/sdk/fleet/main.go"
+// onEvent and onDone are called one at a time, whichever hosts they are about.
+func onEvent(h *fleet.Host, ev engine.Event) {
+	if ev.Kind == "done" {
+		fmt.Printf("%s: %s %s\n", h.Name, ev.Action, ev.Address)
+	}
+}
+
+func onDone(r *fleet.Result) {
+	if r.Applied {
+		fmt.Printf("%s: applied\n", r.Host.Name)
+	}
+}
+```
+
+## Options
+
+```go title="examples/sdk/fleet/main.go"
+var options = fleet.Options{
+	Binary:       agentBinary,
+	SudoPassword: os.Getenv("SUDO_PASSWORD"),
+	Parallel:     10,
+}
+```
+
+| Option | What it is |
+| --- | --- |
+| `Binary` | The [agent binary](/docs/sdk/targets/#the-agent-binary) for each system. |
+| `Parallel` | How many hosts to work on at a time. Left out, it is one. |
+| `KeepGoing` | Start the remaining hosts after one has failed to apply. |
+| `SudoPassword` | For hosts without a `sudo_password` in the fleet file. |
+| `SSHOptions` | Arguments of `ssh` for every host. Where the fleet file sets the same option, the file wins. A relative path in them starts at the directory of the fleet file. |
+| `Providers` | [Providers](/docs/sdk/targets/#providers) that the configs use. |
+| `Reveal` | [Show sensitive values](/docs/sdk/plan-and-apply/#sensitive-values). |
+
+## Apply plans that were approved
+
+`fleet.Save` makes one document of the results, which survives JSON. It has the plan of
+each host, or why there is none:
+
+```go title="examples/sdk/fleet/main.go"
+raw, err := json.MarshalIndent(fleet.Save(results), "", "  ")
+if err != nil {
+	return err
+}
+if err := os.WriteFile(save, raw, 0o600); err != nil {
+	return err
+}
+```
+
+Another run takes it in place of planning. `SelectSaved` gives the hosts that it has, and
+`Approve` stands where `Plan` does:
+
+```go title="examples/sdk/fleet/main.go"
+hosts, err := inventory.SelectSaved(saved)
+if err != nil {
+	return err
+}
+run := fleet.Open(hosts, options)
+defer run.Close()
+run.Approve(ctx, saved)
+return report(run.Apply(ctx, onEvent, onDone))
+```
+
+```sh
+go run ./examples/sdk/fleet -fleet examples/sdk/fleet/fleet.hcl -save plans.json
+go run ./examples/sdk/fleet -fleet examples/sdk/fleet/fleet.hcl -plan plans.json
+```
+
+Each host applies its own plan if it [would still plan the
+same](/docs/sdk/plan-and-apply/#apply-what-was-approved). Otherwise it fails with
+`engine.ErrPlanChanged`, and nothing on it is changed. A host whose plan failed has none
+to apply, and fails again. The document is the one that `tend plan -f --json` prints and
+`tend apply -f --plan` takes, so one of the two can be the CLI.
+
+## Hosts from somewhere else
+
+A `fleet.Fleet` comes only from a file. When your hosts are in a database, there are two
+ways:
+
+- **Write them to a JSON file,** and let a [`hosts`
+  block](/docs/reference/fleet-file/#hosts) of the fleet file make one of each entry. This
+  keeps groups, values and saved plans.
+- **Loop over them yourself,** with a [target](/docs/sdk/targets/) and a
+  [graph](/docs/sdk/graphs/) for each. Hosts share nothing, so each can have its own
+  goroutine.

@@ -14,7 +14,9 @@ import (
 )
 
 // ErrUnreachable means the host could not be reached, or the connection to
-// it broke.
+// it broke. SSH returns it for every failure of ssh itself, so also for a
+// host key that is refused and a login that fails: the text of ssh says
+// which. Docker never returns it.
 var ErrUnreachable = errors.New("host unreachable")
 
 // Transport runs shell commands on a remote host.
@@ -30,6 +32,7 @@ type Transport interface {
 	Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error
 	// String names the host for messages.
 	String() string
+	// Close ends the connection, if one is kept between calls of Run.
 	Close() error
 }
 
@@ -39,8 +42,12 @@ type Transport interface {
 type SSH struct {
 	// Destination is what ssh takes: "host", "user@host", or a config alias.
 	Destination string
-	// Options are extra ssh options, such as "-p", "2222". They win over
-	// keepAlive.
+	// Options are extra arguments of ssh, such as "-p", "2222". ssh takes the
+	// first value that it is given for an option, and these come before tend's
+	// own ServerAliveInterval=15 and ServerAliveCountMax=8, so they win over
+	// those. They come after BatchMode=yes and the options of the shared
+	// connection (ControlMaster, ControlPath, ControlPersist), which they
+	// cannot change.
 	Options []string
 	// Dir is where ssh runs, and so where a relative path in Options starts, or
 	// in a config file that they name. It is the working directory if empty.
@@ -67,6 +74,7 @@ var keepAlive = []string{"-o", "ServerAliveInterval=15", "-o", "ServerAliveCount
 // brings its answer.
 var ownGroup = &syscall.SysProcAttr{Setpgid: true}
 
+// String implements Transport: it is Destination.
 func (s *SSH) String() string { return s.Destination }
 
 // socket is the control socket of the shared connection.
@@ -94,6 +102,9 @@ func (s *SSH) args(extra ...string) ([]string, error) {
 	return append(args, extra...), nil
 }
 
+// Run implements Transport. The first call opens the connection that the
+// later ones share. An error of ssh itself, as opposed to one of the command,
+// wraps ErrUnreachable.
 func (s *SSH) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
 	// The host gives the command to the user's login shell.
 	args, err := s.args(s.Destination, "--", "sh -c "+quote(command))
@@ -160,6 +171,8 @@ func connecting(ctx context.Context, args []string) *exec.Cmd {
 	return cmd
 }
 
+// Close implements Transport: it ends the shared connection and removes the
+// directory of its socket.
 func (s *SSH) Close() error {
 	if s.controlDir == "" {
 		return nil
@@ -171,15 +184,20 @@ func (s *SSH) Close() error {
 	return os.RemoveAll(s.controlDir)
 }
 
-// Docker reaches a running container with `docker exec`.
+// Docker reaches a running container with `docker exec`, as the user that
+// the container runs commands as.
 type Docker struct {
+	// Container is the name or the ID of the container.
 	Container string
 
 	reached bool
 }
 
+// String implements Transport: "container <name>".
 func (d *Docker) String() string { return "container " + d.Container }
 
+// Run implements Transport. Its errors start with "docker exec: ", and none
+// wraps ErrUnreachable.
 func (d *Docker) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
 	args := []string{"exec"}
 	if stdin != nil {
@@ -201,4 +219,5 @@ func (d *Docker) Run(ctx context.Context, command string, stdin io.Reader, stdou
 	return nil
 }
 
+// Close implements Transport. There is nothing to close.
 func (d *Docker) Close() error { return nil }

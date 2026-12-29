@@ -320,7 +320,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 18px">
 <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em; color: #2E6B45; text-transform: uppercase">Go SDK</p>
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">The CLI is one client. Build your own.</h2>
-<p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">Everything <code style="font-family: 'JetBrains Mono', monospace; font-size: 16px">tend</code> does is a call into its Go packages. Embed plan and apply in a provisioning pipeline, an internal portal or your own CLI, and get the same state, drift detection and safety.</p>
+<p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">Everything <code style="font-family: 'JetBrains Mono', monospace; font-size: 16px">tend</code> does to a host is a call into its Go packages. Embed plan and apply in a provisioning pipeline, an internal portal or your own CLI, and get the same state, drift detection and safety. The <a href="/docs/sdk/">Go SDK guide</a> shows how.</p>
 <ul style="list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px">
 <li style="display: flex; gap: 14px; align-items: baseline"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px; color: #2E6B45; flex: 0 0 120px">pkg/graph</code><span style="font-size: 15.5px; line-height: 1.5; color: #4A4E54">Build desired state in Go, or load it from HCL. One contract either way.</span></li>
 <li style="display: flex; gap: 14px; align-items: baseline"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px; color: #2E6B45; flex: 0 0 120px">pkg/config</code><span style="font-size: 15.5px; line-height: 1.5; color: #4A4E54">Evaluate your users' HCL into a graph, with full diagnostics.</span></li>
@@ -337,6 +337,14 @@ g.Add(<span class="s">"file"</span>, <span class="s">"caddyfile"</span>, map[str
     <span class="s">"path"</span>:    <span class="s">"/etc/caddy/Caddyfile"</span>,
     <span class="s">"content"</span>: caddyfile(site),
 })
+caddy, err := graph.New(<span class="s">"systemd_service"</span>, <span class="s">"caddy"</span>,
+    map[string]any{<span class="s">"name"</span>: <span class="s">"caddy"</span>})
+<span class="k">if</span> err != nil {
+    <span class="k">return</span> err
+}
+caddy.TriggeredBy = []string{<span class="s">"file.caddyfile"</span>}
+caddy.TriggerActions = map[string]string{<span class="s">"file.caddyfile"</span>: <span class="s">"reload"</span>}
+g.Resources = append(g.Resources, caddy)
 
 t := &amp;target.Remote{
     Transport: &amp;target.SSH{Destination: <span class="s">"deploy@"</span> + site.Host},
@@ -345,12 +353,16 @@ t := &amp;target.Remote{
 <span class="k">defer</span> t.Close()
 
 plan, err := t.Plan(ctx, g)
-<span class="k">if</span> err != nil || plan.Empty() {
+<span class="k">if</span> err != nil {
     <span class="k">return</span> err
 }
+<span class="k">if</span> err := plan.Err(); err != nil || plan.Done() {
+    <span class="k">return</span> err <span class="c">// a problem to settle first, or nothing to do</span>
+}
 _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
-    log.Println(ev.Address, ev.Action)
-})</pre>
+    log.Println(ev.Kind, ev.Address, ev.Action, ev.Message)
+})
+<span class="k">return</span> err</pre>
 </div>
 </section>
 

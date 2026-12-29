@@ -28,8 +28,15 @@ import (
 // architecture (Go's names, such as "linux" and "amd64").
 type AgentBinary func(goos, goarch string) (string, error)
 
-// SelfBinary uses the running executable when the host matches this
-// machine, and binaries[goos/goarch] otherwise.
+// SelfBinary returns an AgentBinary that gives the file that binaries has for
+// a host, by "<goos>/<goarch>", such as "linux/arm64", and the running
+// executable for a host of this machine's system and architecture that
+// binaries does not have.
+//
+// The running executable must then be an agent itself, as tend is: Remote
+// starts it on the host as "<binary> agent facts" and as "<binary> agent
+// <command> --input <file>", which package agent answers. Nothing checks
+// that it is one.
 func SelfBinary(binaries map[string]string) AgentBinary {
 	return func(goos, goarch string) (string, error) {
 		if p, ok := binaries[goos+"/"+goarch]; ok {
@@ -45,9 +52,17 @@ func SelfBinary(binaries map[string]string) AgentBinary {
 
 // Remote manages a host through a transport: it copies the tend binary to
 // the host and runs it there as an agent, as root.
+//
+// The first call connects, finds out what the host is and copies the binary,
+// which stays on the host in ~/.cache/tend of the login user, under a name made
+// of its hash. Later calls use that, so one Remote serves all calls for its
+// host.
 type Remote struct {
+	// Transport reaches the host.
 	Transport Transport
-	Binary    AgentBinary
+	// Binary finds the agent for the host. The agent must be built from the
+	// same version of tend as this package: nothing checks that.
+	Binary AgentBinary
 	// SudoPassword is used when the login user is not root. Empty means
 	// sudo must not ask for a password.
 	SudoPassword string
@@ -186,6 +201,8 @@ func (r *Remote) output(ctx context.Context, command string, stdin io.Reader) (s
 	return "", err
 }
 
+// Facts implements Target. The agent gathers the facts as the login user, so
+// it needs no sudo.
 func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 	if err := r.prepare(ctx); err != nil {
 		return facts.Facts{}, err
@@ -199,6 +216,7 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 	return *m.Facts, nil
 }
 
+// Plan implements Target. The agent plans as root.
 func (r *Remote) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
 	m, err := r.run(ctx, "plan", agent.Input{Graph: g, Reveal: r.Reveal}, nil)
 	if err != nil {
@@ -208,6 +226,11 @@ func (r *Remote) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error)
 	return m.Plan, nil
 }
 
+// Apply implements Target. The agent applies as root. With an error the plan
+// is nil, and the error wraps engine.ErrPlanChanged, ErrUnreachable or the
+// cause of the context's end where one of them is the reason. For a plan
+// with problems it has the text of engine.ErrUndecided but does not wrap it:
+// ask engine.Plan.Err after Plan.
 func (r *Remote) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
 	m, err := r.run(ctx, "apply", agent.Input{Graph: g, Approved: approved, Reveal: r.Reveal}, onEvent)
 	if err != nil {
@@ -216,6 +239,7 @@ func (r *Remote) Apply(ctx context.Context, g *graph.Graph, approved *engine.Pla
 	return m.Plan, nil
 }
 
+// Import implements Target. The agent runs as root.
 func (r *Remote) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error) {
 	m, err := r.run(ctx, "import", agent.Input{Graph: g, Import: imp}, nil)
 	if err != nil {
@@ -418,4 +442,5 @@ func (r *Remote) agent(ctx context.Context, command, password string, answers fu
 	return nil, fmt.Errorf("agent on %s: %s", r.Transport, msg)
 }
 
+// Close implements Target: it closes the transport.
 func (r *Remote) Close() error { return r.Transport.Close() }
