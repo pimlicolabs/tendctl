@@ -1228,9 +1228,20 @@ func TestSwapFileOpenWithoutMemory(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		// Swap of the host's own, as Fedora's in zram, has room for what is in
-		// the file. Its unit makes the zram device again too.
-		for _, other := range strings.Fields(h.sh("awk 'NR > 1 { print $1 }' /proc/swaps | xargs -r systemd-escape -p --suffix=swap")) {
-			h.fixture("systemctl stop "+quote(other), "systemctl start "+quote(other))
+		// the file. It cannot be turned off for the test: on Fedora 44 systemd
+		// starts it again with the next service, and on both 44 and 45 its
+		// device is at times still busy when it stops, and then it cannot be
+		// started again. So it stays on, and a process is promised as much
+		// memory as it holds, which waits for input and touches none of it.
+		const promised = `$(awk '$1 == "Committed_AS:" { print $2 }' /proc/meminfo)`
+		other, err := strconv.Atoi(strings.TrimSpace(h.sh("awk 'NR > 1 { kb += $3 } END { print kb + 0 }' /proc/swaps")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other > 0 {
+			h.fixture(fmt.Sprintf("want=$(( %s + %d )) && systemd-run --quiet --unit=tend-promised sh -c 'sleep infinity | dd bs=%dK of=/dev/null'"+
+				" && for i in $(seq 50); do test %[1]s -gt $want && exit 0; sleep 0.2; done; exit 1", promised, other/2, other),
+				"systemctl stop tend-promised")
 		}
 		const path = "/tend-swapfile-full"
 		g := h.graph(`
@@ -1245,11 +1256,11 @@ swap_file "f" {
 		before, fstab := file(), mountFstabSum(h)
 
 		// The kernel promises no more memory than 64M less than it has promised
-		// already, besides the swap: without the 512M of the file that is too much.
+		// already, besides the file: without its 512M that is too much.
 		h.sh("chmod 644 " + path)
-		h.fixture("sysctl -qw vm.overcommit_kbytes=$(( $(awk '$1 == \"Committed_AS:\" { print $2 }' /proc/meminfo) - 65536 )) vm.overcommit_memory=2",
+		h.fixture(fmt.Sprintf("sysctl -qw vm.overcommit_kbytes=$(( %s - %d - 65536 )) vm.overcommit_memory=2", promised, other),
 			"sysctl -qw vm.overcommit_memory=0 vm.overcommit_ratio=50")
-		err := mountApplyErr(h, g)
+		err = mountApplyErr(h, g)
 		h.sh("sysctl -qw vm.overcommit_memory=0 vm.overcommit_ratio=50")
 		for _, want := range []string{
 			"swapoff " + path + ": not enough free memory to take back what is swapped out",
