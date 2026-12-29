@@ -13,6 +13,39 @@ What a [module](/docs/guides/modules/#what-a-module-can-see) can call is less: i
 has no `env`, and the functions that take a path read only the module's own
 directory.
 
+### `base64decode`
+
+`base64decode(str)`
+
+Returns the text that a base64-encoded string holds. Fails if that is not valid UTF-8.
+
+```hcl
+base64decode("dGVuZA==")
+# "tend"
+```
+
+### `base64encode`
+
+`base64encode(str)`
+
+Returns a string base64-encoded. For the content of a file use filebase64, which also reads binary files.
+
+```hcl
+base64encode("tend")
+# "dGVuZA=="
+```
+
+### `can`
+
+`can(expression)`
+
+Reports whether an expression has a value rather than an error, such as that of a regex without a match. A name that is not declared is still an error.
+
+```hcl
+can(regex("^v[0-9]+$", "v12"))
+# true
+```
+
 ### `coalesce`
 
 `coalesce(vals...)`
@@ -105,6 +138,16 @@ Reports whether a file, relative to the config file's directory, is executable b
 
 ```hcl
 fileexecutable("files/deploy.sh") ? "0755" : "0644"
+```
+
+### `fileexists`
+
+`fileexists(path)`
+
+Reports whether there is a file, relative to the config file's directory. Fails if there is something else, such as a directory.
+
+```hcl
+fileexists("files/motd") ? file("files/motd") : ""
 ```
 
 ### `fileset`
@@ -245,6 +288,17 @@ merge({ web = 8080, api = 9090 }, { api = 9091 })
 # }
 ```
 
+### `one`
+
+`one(list)`
+
+Returns the only element of a list or set, or null if it is empty. Fails if there are more.
+
+```hcl
+one([for name, port in { web = 80, api = 9090 } : name if port < 1024])
+# "web"
+```
+
 ### `plistencode`
 
 `plistencode(val)`
@@ -276,15 +330,26 @@ Returns a list of numbers: range(limit), range(start, limit) or range(start, lim
 # ["web-1", "web-2", "web-3"]
 ```
 
+### `regex`
+
+`regex(pattern, string)`
+
+Returns the first match of a pattern in a string: its text, or a list of what the groups of the pattern matched, or an object of that if the groups have names. Fails without a match.
+
+```hcl
+regex("^v([0-9]+)[.]([0-9]+)", "v1.28.3")
+# ["1", "28"]
+```
+
 ### `replace`
 
 `replace(str, substr, replace)`
 
-Replaces all instances of the given substring in the given string with the given replacement string.
+Replaces substr wherever it is in a string. A substr between slashes is a pattern, and $1 in replace is then what its first group matched. So a directory with a slash at both ends is a pattern too: leave out the last slash in both.
 
 ```hcl
-replace("web.example.com", ".", "-")
-# "web-example-com"
+replace("Web 1 (old)", "/[^A-Za-z0-9]+/", "-")
+# "Web-1-old-"
 ```
 
 ### `sensitive`
@@ -419,6 +484,17 @@ trimsuffix("web.service", ".service")
 # "web"
 ```
 
+### `try`
+
+`try(expressions...)`
+
+Returns the value of the first argument that has one, and passes over those with an error, such as that of an attribute that an object lacks. Fails if none has one. A name that is not declared is still an error, and so is a resource that is disabled.
+
+```hcl
+try(jsondecode("{\"port\": 8080}").host, "127.0.0.1")
+# "127.0.0.1"
+```
+
 ### `upper`
 
 `upper(str)`
@@ -430,6 +506,17 @@ upper("web")
 # "WEB"
 ```
 
+### `urlencode`
+
+`urlencode(str)`
+
+Returns a string as it is written in the query of a URL: every character that means something in a URL becomes % and its code, and a space +.
+
+```hcl
+"https://example.com/k3s/${urlencode("v1.31.4+k3s1")}"
+# "https://example.com/k3s/v1.31.4%2Bk3s1"
+```
+
 ### `values`
 
 `values(mapping)`
@@ -439,4 +526,32 @@ Returns the values of elements of a given map, or the values of attributes of a 
 ```hcl
 values({ web = 8080, api = 9090 })
 # [9090, 8080]
+```
+
+### `yamldecode`
+
+`yamldecode(str)`
+
+Parses a string as YAML. A mapping of it becomes an object, and a sequence a list whose elements can have different types. As in Terraform, yes, no, on, off, y and n without quotes are true and false, also as keys. Fails if a mapping has a key twice, or if there is more than one document.
+
+```hcl
+yamldecode("port: 8080\ntags: [web, 1]\n")
+# {
+#   port = 8080
+#   tags = ["web", 1]
+# }
+```
+
+### `yamlencode`
+
+`yamlencode(value)`
+
+Returns a value as YAML. The keys of a map or object are sorted, and texts are in quotes, so that one such as `"yes"` or `"0644"` stays a text.
+
+```hcl
+yamlencode({ port = 8080, tags = ["web", "yes"] })
+# "port": 8080
+# "tags":
+# - "web"
+# - "yes"
 ```

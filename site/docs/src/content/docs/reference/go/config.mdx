@@ -144,6 +144,14 @@ func SensitiveVariables(dirs []string) (map[string]bool, error)
 
 `SensitiveVariables` returns the names of the variables that the config in dirs marks as sensitive, also when it has errors and cannot be loaded.
 
+### `UnknownFunctions`
+
+```go wrap
+func UnknownFunctions(expr hcl.Expression, fns map[string]function.Function) hcl.Diagnostics
+```
+
+`UnknownFunctions` reports the calls in expr of what is not in fns, as evaluation does.
+
 ### `Wrap`
 
 ```go wrap

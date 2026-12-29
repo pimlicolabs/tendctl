@@ -253,6 +253,9 @@ func TestLoadErrors(t *testing.T) {
 		"reference in local": {"locals {\n a = var.x\n}", "fleet.hcl:2: a fleet file can refer only to local.<name>, and text must be written in quotes"},
 		"all locals":         {"locals {\n a = 1\n b = local\n}", "fleet.hcl:3: a fleet file can refer only to local.<name>, and text must be written in quotes"},
 		"undeclared local":   {"host \"a\" {" + config + " ssh = local.x\n}", `fleet.hcl:3: reference to undeclared local "x"`},
+		"undeclared in try":  {"host \"a\" {" + config + " vars = { a = try(local.x, 1) }\n}", `fleet.hcl:3: reference to undeclared local "x"`},
+		"unknown function":   {"host \"a\" {" + config + " vars = { a = try(nope(1), 1) }\n}", `fleet.hcl:3: Call to unknown function`},
+		"unknown, in locals": {"locals {\n a = try(nope(1), 1)\n}", `fleet.hcl:2: Call to unknown function`},
 		"undeclared nested":  {"locals {\n a = 1\n}\nhost \"a\" {" + config + " vars = {\n  x = [upper(local.a), \"${local.b.c}\"]\n }\n}", `fleet.hcl:7: reference to undeclared local "b"`},
 		"undeclared, group":  {"group \"a\" {\n vars = local.x\n}", `fleet.hcl:2: reference to undeclared local "x"`},
 		"cycle":              {"locals {\n a = local.b\n b = local.a\n}", "fleet.hcl:2: local reference cycle: [local.a local.b local.a]"},
@@ -541,6 +544,11 @@ func TestEnvironment(t *testing.T) {
 		`join(",", [env("UNSET")])`:                {true, "UNSET"},
 		`jsondecode(env("UNSET"))`:                 {true, "UNSET"},
 		`jsondecode("[\"${env("SET")}\"]")[0]`:     {true, ""},
+		`try(env("SET").nope, "dev")`:              {true, ""},
+		`can(regex("^x", env("SET")))`:             {true, ""},
+		`try({ a = "dev" }.a, env("SET"))`:         {false, ""},
+		`try(env("UNSET"), "dev")`:                 {true, "UNSET"},
+		`can(env("UNSET"))`:                        {true, "UNSET"},
 	} {
 		f := loaded(t, "locals {\n set = [env(\"SET\")]\n unset = \"${env(\"UNSET\")}\"\n template = { v = local.unset }\n}\n"+
 			"host \"web-1\" {\n config = [\"./base\"]\n vars = {\n  a = 1\n  x = "+expr+"\n }\n}")
@@ -740,6 +748,9 @@ func TestFunctionsKeepMarks(t *testing.T) {
 		`tolist([env("TOK")])`, `tomap({ a = env("TOK") })`, `toset([env("TOK")])`, `trimprefix(env("TOK"), "x")`, `trimspace(env("TOK"))`,
 		`trimsuffix(env("TOK"), "x")`, `upper(env("TOK"))`, `values({ a = env("TOK") })`, `file(env("TOK"))`, `filebase64(env("TOK"))`,
 		`fileexecutable(env("TOK"))`, `fileset("dir", env("TOK"))`, `setsubtract([env("TOK")], ["a"])`, `contains(["a"], env("TOK"))`,
+		`base64decode(base64encode(env("TOK")))`, `can(regex("x", env("TOK")))`, `fileexists(env("TOK"))`, `one([env("TOK")])`, `range(length(split("", env("TOK"))))`,
+		`regex("[a-z]", env("TOK"))`, `replace(env("TOK"), "/[0-9]/", "")`, `try(regex("x", env("TOK")), "no")`, `urlencode(env("TOK"))`,
+		`yamldecode(env("TOK"))`, `yamlencode({ a = env("TOK") })`,
 		`templatefile("x.tmpl", { v = env("TOK") })`, `{ for k in split(",", env("TOK")) : k => 1 }`, `[env("TOK")][*]`, `"${env("TOK")}"`,
 	} {
 		f, got := load(t, "group \"x\" {\n vars = { x = "+expr+" }\n}")

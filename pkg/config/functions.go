@@ -3,7 +3,10 @@ package config
 import (
 	"encoding/base64"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +14,11 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	yaml "github.com/zclconf/go-cty-yaml"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
+	yamlv3 "go.yaml.in/yaml/v3"
 
 	"github.com/pimlicolabs/tendctl/pkg/plist"
 )
@@ -41,6 +46,7 @@ const noEnv = `env cannot be used in a module: pass the value in from the call, 
 // in the map that it returns.
 func functionsOver(dir files) map[string]function.Function {
 	fns := map[string]function.Function{
+		"can":        canFunc,
 		"coalesce":   stdlib.CoalesceFunc,
 		"concat":     stdlib.ConcatFunc,
 		"contains":   stdlib.ContainsFunc,
@@ -56,8 +62,10 @@ func functionsOver(dir files) map[string]function.Function {
 		"lookup":     stdlib.LookupFunc,
 		"lower":      stdlib.LowerFunc,
 		"merge":      stdlib.MergeFunc,
+		"one":        oneFunc,
 		"range":      describe(stdlib.RangeFunc, "Returns a list of numbers: range(limit), range(start, limit) or range(start, limit, step). It starts at start, or 0, and ends before limit, which is not in the list. The step is 1 if none is given, or -1 if limit is below start. Fails if the list would have more than 1024 numbers."),
-		"replace":    stdlib.ReplaceFunc,
+		"regex":      describe(stdlib.RegexFunc, "Returns the first match of a pattern in a string: its text, or a list of what the groups of the pattern matched, or an object of that if the groups have names. Fails without a match."),
+		"replace":    replaceFunc,
 		"sort":       stdlib.SortFunc,
 		"split":      stdlib.SplitFunc,
 		"tolist":     describe(stdlib.MakeToFunc(cty.List(cty.DynamicPseudoType)), "Converts a set or tuple to a list."),
@@ -66,16 +74,23 @@ func functionsOver(dir files) map[string]function.Function {
 		"trimprefix": stdlib.TrimPrefixFunc,
 		"trimspace":  stdlib.TrimSpaceFunc,
 		"trimsuffix": describe(stdlib.TrimSuffixFunc, "Removes the given suffix from the end of the given string, if present."),
+		"try":        tryFunc,
 		"upper":      stdlib.UpperFunc,
 		"values":     stdlib.ValuesFunc,
+		"yamldecode": yamlDecodeFunc,
+		"yamlencode": describe(yaml.YAMLEncodeFunc, "Returns a value as YAML. The keys of a map or object are sorted, and texts are in quotes, so that one such as \"yes\" or \"0644\" stays a text."),
 		"file":       fileFunc(dir),
 	}
+	fns["base64decode"] = base64DecodeFunc
+	fns["base64encode"] = base64EncodeFunc
+	fns["urlencode"] = urlEncodeFunc
 	// Listing and reading a directory of the config, to mirror it.
 	fns["fileset"] = listFunc(dir, filesetDoc, listFiles)
 	fns["dirset"] = listFunc(dir, dirsetDoc, listDirs)
 	fns["symlinkset"] = listFunc(dir, symlinksetDoc, listLinks)
 	fns["filebase64"] = fileBase64Func(dir)
 	fns["fileexecutable"] = fileExecutableFunc(dir)
+	fns["fileexists"] = fileExistsFunc(dir)
 	fns["plistencode"] = plistEncodeFunc
 	fns["setsubtract"] = stdlib.SetSubtractFunc
 	fns["templatefile"] = templateFileFunc(dir, fns)
@@ -103,6 +118,104 @@ var jsonDecodeFunc = function.New(&function.Spec{
 		return stdlib.JSONDecodeFunc.ReturnTypeForValues(args)
 	},
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) { return stdlib.JSONDecodeFunc.Call(args) },
+})
+
+// yamlDecodeFunc is the library's function for a text that has no key twice in a
+// mapping, for the reason that jsonDecodeFunc has. The library cannot tell, and the
+// other parser of YAML can.
+var yamlDecodeFunc = function.New(&function.Spec{
+	Description: "Parses a string as YAML. A mapping of it becomes an object, and a sequence a list whose elements can have different types. As in Terraform, yes, no, on, off, y and n without quotes are true and false, also as keys. Fails if a mapping has a key twice, or if there is more than one document.",
+	Params:      []function.Parameter{{Name: "str", Type: cty.String}},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		if args[0].IsKnown() {
+			var ignored any
+			if err := yamlv3.Unmarshal([]byte(args[0].AsString()), &ignored); err != nil {
+				return cty.NilType, fmt.Errorf("the text is not valid YAML: %w", err)
+			}
+		}
+		return yaml.YAMLDecodeFunc.ReturnTypeForValues(args)
+	},
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) { return yaml.YAMLDecodeFunc.Call(args) },
+})
+
+var base64EncodeFunc = function.New(&function.Spec{
+	Description: "Returns a string base64-encoded. For the content of a file use filebase64, which also reads binary files.",
+	Params:      []function.Parameter{{Name: "str", Type: cty.String}},
+	Type:        function.StaticReturnType(cty.String),
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		return cty.StringVal(base64.StdEncoding.EncodeToString([]byte(args[0].AsString()))), nil
+	},
+})
+
+var base64DecodeFunc = function.New(&function.Spec{
+	Description: "Returns the text that a base64-encoded string holds. Fails if that is not valid UTF-8.",
+	Params:      []function.Parameter{{Name: "str", Type: cty.String}},
+	Type:        function.StaticReturnType(cty.String),
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		raw, err := base64.StdEncoding.DecodeString(args[0].AsString())
+		if err != nil {
+			return cty.NilVal, err
+		}
+		if !utf8.Valid(raw) {
+			return cty.NilVal, errors.New("what the string holds is not valid UTF-8")
+		}
+		return cty.StringVal(string(raw)), nil
+	},
+})
+
+var urlEncodeFunc = function.New(&function.Spec{
+	Description: "Returns a string as it is written in the query of a URL: every character that means something in a URL becomes % and its code, and a space +.",
+	Params:      []function.Parameter{{Name: "str", Type: cty.String}},
+	Type:        function.StaticReturnType(cty.String),
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		return cty.StringVal(url.QueryEscape(args[0].AsString())), nil
+	},
+})
+
+// replaceFunc is what Terraform has: the library's two functions in one. Of a //
+// Terraform makes a pattern that matches between all characters.
+var replaceFunc = function.New(&function.Spec{
+	Description: "Replaces substr wherever it is in a string. A substr between slashes is a pattern, and $1 in replace is then what its first group matched. So a directory with a slash at both ends is a pattern too: leave out the last slash in both.",
+	Params:      stdlib.ReplaceFunc.Params(),
+	Type:        function.StaticReturnType(cty.String),
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		if p := args[1].AsString(); len(p) > 2 && strings.HasPrefix(p, "/") && strings.HasSuffix(p, "/") {
+			return stdlib.RegexReplace(args[0], cty.StringVal(p[1:len(p)-1]), args[2])
+		}
+		return stdlib.ReplaceFunc.Call(args)
+	},
+})
+
+var oneFunc = function.New(&function.Spec{
+	Description: "Returns the only element of a list or set, or null if it is empty. Fails if there are more.",
+	Params:      []function.Parameter{{Name: "list", Type: cty.DynamicPseudoType}},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		ty := args[0].Type()
+		switch {
+		case ty.IsListType() || ty.IsSetType():
+			return ty.ElementType(), nil
+		case ty.IsTupleType() && ty.Length() == 0:
+			return cty.DynamicPseudoType, nil
+		case ty.IsTupleType() && ty.Length() == 1:
+			return ty.TupleElementType(0), nil
+		case ty.IsTupleType():
+			return cty.NilType, fmt.Errorf("the list has %d elements, not one or none", ty.Length())
+		}
+		return cty.NilType, fmt.Errorf("it takes a list or a set, not %s", ty.FriendlyName())
+	},
+	Impl: func(args []cty.Value, ty cty.Type) (cty.Value, error) {
+		if !args[0].Length().IsKnown() { // a set with something unknown
+			return cty.UnknownVal(ty), nil
+		}
+		switch n := args[0].LengthInt(); n {
+		case 0:
+			return cty.NullVal(ty), nil
+		case 1:
+			return args[0].AsValueSlice()[0], nil
+		default:
+			return cty.NilVal, fmt.Errorf("the list has %d elements, not one or none", n)
+		}
+	},
 })
 
 var plistEncodeFunc = function.New(&function.Spec{
@@ -292,6 +405,21 @@ func fileExecutableFunc(dir files) function.Function {
 	})
 }
 
+func fileExistsFunc(dir files) function.Function {
+	return function.New(&function.Spec{
+		Description: "Reports whether there is a file, relative to the config file's directory. Fails if there is something else, such as a directory.",
+		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:        function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			_, _, err := regularFile(dir, args[0].AsString())
+			if errors.Is(err, fs.ErrNotExist) {
+				return cty.False, nil
+			}
+			return cty.True, err
+		},
+	})
+}
+
 // templateFileFunc renders a file as an HCL template (${...} and %{...}),
 // with the given variables and the same functions.
 func templateFileFunc(dir files, fns map[string]function.Function) function.Function {
@@ -317,9 +445,16 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 				return cty.NilVal, fmt.Errorf("vars must be an object, such as { domain = var.domain }")
 			}
 			expr, diags := hclsyntax.ParseTemplate(src, path, hcl.InitialPos)
-			if dir.within != "" && !diags.HasErrors() {
-				if diags := envCalls(expr); diags.HasErrors() {
-					return cty.NilVal, diags
+			if !diags.HasErrors() {
+				var wrong hcl.Diagnostics
+				if dir.within != "" {
+					wrong = envCalls(expr)
+				}
+				if !wrong.HasErrors() {
+					wrong = UnknownFunctions(expr, fns)
+				}
+				if wrong.HasErrors() {
+					return cty.NilVal, wrong
 				}
 			}
 			if !vars.IsWhollyKnown() {

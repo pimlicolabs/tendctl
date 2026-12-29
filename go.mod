@@ -14,6 +14,8 @@ require (
 	github.com/ulikunitz/xz v0.5.18
 	github.com/xdg-go/stringprep v1.0.5
 	github.com/zclconf/go-cty v1.20.0
+	github.com/zclconf/go-cty-yaml v1.2.0
+	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/sys v0.51.0

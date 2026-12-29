@@ -408,10 +408,10 @@ module "m" {
 // What is wrong with the inputs of a call is reported all at once.
 func TestWrongInputs(t *testing.T) {
 	got := failed(t, map[string]string{
-		"config/main.hcl":   "module \"m\" {\n source = \"./m\"\n a = \"x\"\n b = [1]\n c = nope.x\n}",
+		"config/main.hcl":   "module \"m\" {\n source = \"./m\"\n a = \"x\"\n b = [1]\n c = {}.x\n}",
 		"config/m/main.hcl": "variable \"a\" { type = number }\nvariable \"b\" { type = bool }\nvariable \"c\" {}\nlocals { d = var.a + 1 }\nfile \"x\" {\n path = \"/${local.d}\"\n}",
 	}, Options{Facts: testFacts})
-	for _, want := range []string{`main.hcl:3,6-9: variable "a" must be number`, `main.hcl:4,6-9: variable "b" must be bool`, "main.hcl:5,6-10: Unknown variable"} {
+	for _, want := range []string{`main.hcl:3,6-9: variable "a" must be number`, `main.hcl:4,6-9: variable "b" must be bool`, "main.hcl:5,8-10: Unsupported attribute"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q, want %q", got, want)
 		}
@@ -435,7 +435,7 @@ func TestModuleErrors(t *testing.T) {
 		"variable when":        {"variable \"when\" {}", `a module cannot have the variable "when"`},
 		"variable triggers":    {"variable \"triggers\" {}", `a module cannot have the variable "triggers"`},
 		"variable lifecycle":   {"variable \"lifecycle\" {}", `a module cannot have the variable "lifecycle"`},
-		"caller's variable":    {"file \"x\" {\n path = \"/${var.outer}\"\n}", at + `2,16-22: Unsupported attribute`},
+		"caller's variable":    {"file \"x\" {\n path = \"/${var.outer}\"\n}", at + `2,13-22: reference to undeclared variable "outer"`},
 		"a variable in a list": {"variable \"service\" { default = 1 }\nfile \"x\" {\n path = \"/x\"\n triggers = [var.service]\n}", at + `4,14-25: var.service is a value, not a resource: to name something outside the module, set depends_on or triggers on its call`},
 		"caller's local":       {"locals { x = local.outer }", at + `1,14-25: reference to undeclared local "outer"`},
 		"caller's resource":    {"file \"x\" {\n path = file.outer.path\n}", at + `2,9-24: reference to undeclared resource file.outer`},
@@ -533,6 +533,12 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		}
 		if _, errs := run(expr, "nope"); !strings.Contains(errs, "config/real/nope: no such file or directory") {
 			t.Errorf("%s: %s", expr, errs)
+		}
+	}
+	// Whether there is a file outside is not said either.
+	for path, want := range map[string]string{"a.txt": `"true"`, "in": `"true"`, "nope": `"false"`, "sub/nope": `"false"`, "dangling": `"false"`, "../secret": "is outside", "../nope": "is outside", "out": "is outside", "outdir/nope": "is outside", "/nope": "is outside", "sub": "is not a regular file"} {
+		if got, errs := run(`fileexists(var.path) ? "true" : "false"`, path); got != want && (errs == "" || !strings.Contains(errs, want)) {
+			t.Errorf("fileexists of %s: %s%s, want %s", path, got, errs, want)
 		}
 	}
 	for expr := range all {

@@ -5,6 +5,8 @@ import (
 	"slices"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty/function"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
@@ -79,8 +81,9 @@ func need(d *decl, n node) {
 	}
 }
 
-// uses adds what expr, an expression of n that sees the names in s, refers to.
-// What it leaves out, such as an undeclared variable, evaluation reports.
+// uses adds what expr, an expression of n that sees the names in s, refers to. It
+// reports a name that nothing declares: evaluation does not when the name is in what
+// try, can or a conditional passes over.
 func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 	d := n.declaration()
 	add := func(u use) {
@@ -88,6 +91,7 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 		d.uses = append(d.uses, u)
 		need(d, u.to)
 	}
+	l.failIn(s.path, UnknownFunctions(expr, d.source.functions)...)
 	_, isLocal := n.(*local)
 	for _, ref := range references(expr) {
 		root, name := ref.RootName(), ""
@@ -105,6 +109,8 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 		case root == "var":
 			if v := s.vars[name]; v != nil {
 				add(use{to: v})
+			} else {
+				l.failIn(s.path, errDiag(fmt.Sprintf("reference to undeclared variable %q", name), &rng))
 			}
 		case root == "local" && name == "":
 			for _, other := range s.nodes {
@@ -115,7 +121,7 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 		case root == "local":
 			if o := s.locals[name]; o != nil {
 				add(use{to: o})
-			} else if isLocal {
+			} else {
 				l.failIn(s.path, errDiag(fmt.Sprintf("reference to undeclared local %q", name), &rng))
 			}
 		case root == graph.ModuleType && isLocal:
@@ -130,8 +136,9 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 			}
 		case root == "fleet":
 			l.usesFleet(s, ref)
+		case root == "host" || root == "each":
 		case s.module.types[root] == nil:
-			// host, each, or an error that evaluation reports.
+			l.failIn(s.path, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: "Unknown variable", Detail: fmt.Sprintf("There is no variable named %q.", root), Subject: ref.Traversal[0].SourceRange().Ptr()})
 		case isLocal:
 			l.failIn(s.path, errDiag("locals cannot refer to resources", &rng))
 		case len(ref.steps) == 0 || ref.steps[0].index != nil || ref.steps[0].splat:
@@ -150,6 +157,22 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 			}
 		}
 	}
+}
+
+// UnknownFunctions reports the calls in expr of what is not in fns, as evaluation
+// does.
+func UnknownFunctions(expr hcl.Expression, fns map[string]function.Function) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	hclsyntax.VisitAll(expr.(hclsyntax.Node), func(n hclsyntax.Node) hcl.Diagnostics {
+		if call, ok := n.(*hclsyntax.FunctionCallExpr); ok {
+			if _, ok := fns[call.Name]; !ok {
+				_, unknown := call.Value(&hcl.EvalContext{Functions: fns}) // looks no further than the name
+				diags = append(diags, unknown...)
+			}
+		}
+		return nil
+	})
+	return diags
 }
 
 // usesFleet reports a reference to fleet where there is none, and what is wrong
