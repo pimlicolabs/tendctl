@@ -343,8 +343,11 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 		h.sql("postgres", "drop database tend1")
 		fill("tend3") // which that on_remove decides about too, once it leaves
 
-		// A connection stays open, and the removal says whose it is.
-		h.sh("cd / && (PGAPPNAME=puma setpriv --reuid postgres --regid postgres --init-groups psql -X -d tend3 -c 'select pg_sleep(600)') </dev/null >/dev/null 2>&1 &")
+		// A connection stays open, and the removal says whose it is. The cd is inside
+		// the parentheses: before them, bash, which is sh in the RHEL family, would
+		// keep a shell in the background that holds sh's output, and ssh would not
+		// return before the connection is gone.
+		h.sh("(cd / && PGAPPNAME=puma setpriv --reuid postgres --regid postgres --init-groups psql -X -d tend3 -c 'select pg_sleep(600)') </dev/null >/dev/null 2>&1 &")
 		h.sh("for i in $(seq 100); do cd / && setpriv --reuid postgres --regid postgres --init-groups psql -XAtc \"select 'up' from pg_stat_activity where datname = 'tend3'\" | grep -q up && exit; sleep 0.1; done; exit 1")
 		h.fails(h.graph(roleOnly), "tend closes no connections, and the database tend3 has these:", "postgres on this host (puma): 1")
 		want(t, "the connection and its database", h.sql("postgres", "select application_name from pg_stat_activity where datname = 'tend3'"), "puma")
@@ -354,7 +357,7 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 
 		// One that an app moves away from goes after the app has moved.
 		create("a=b")
-		h.sh("cd / && (setpriv --reuid postgres --regid postgres --init-groups env PGDATABASE=a=b psql -X -c 'select pg_sleep(600)') </dev/null >/dev/null 2>&1 &")
+		h.sh("(cd / && setpriv --reuid postgres --regid postgres --init-groups env PGDATABASE=a=b psql -X -c 'select pg_sleep(600)') </dev/null >/dev/null 2>&1 &")
 		h.sh("for i in $(seq 100); do cd / && setpriv --reuid postgres --regid postgres --init-groups psql -XAtc \"select 'up' from pg_stat_activity where datname = 'a=b'\" | grep -q up && exit; sleep 0.1; done; exit 1")
 		moved := h.graph(databaseConfig(install, databaseBlock("next", `name = "tend4"`)+`
 exec "move" {
