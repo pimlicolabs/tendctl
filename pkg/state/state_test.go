@@ -37,6 +37,67 @@ func addrs(t *testing.T, s Store) string {
 	return strings.Join(out, " ")
 }
 
+func TestStateNames(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "/foo", "../apps", "foo/bar", "foo bar", "-foo", "Apps", "apps\n", "a;b", strings.Repeat("a", 256)} {
+		if ValidateName(bad) == nil {
+			t.Errorf("accepted --state %q", bad)
+		}
+		if _, err := NewStore(t.TempDir(), bad); bad != "" && err == nil {
+			t.Errorf("opened state %q", bad)
+		}
+	}
+}
+
+func TestNamedStores(t *testing.T) {
+	root := t.TempDir()
+	store := func(name string) Store {
+		t.Helper()
+		s, err := NewStore(root, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	base, app, other := store("default"), store("app_2-prod"), store("other")
+	if base != store("") || base != (Store{Dir: root}) || app.Dir != filepath.Join(root, "states", "app_2-prod") {
+		t.Fatalf("default %+v, named %+v", base, app)
+	}
+	for _, s := range []Store{base, app, other} {
+		unlock, err := s.Lock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, second := range []Store{base, app, other} {
+			if release, err := second.Lock(); err == nil {
+				release()
+				t.Errorf("%s and %s ran together", s.Dir, second.Dir)
+			} else if !strings.Contains(err.Error(), "another tend run") {
+				t.Error(err)
+			}
+		}
+		unlock()
+	}
+	st, err := app.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Resources["x"] = rec("x")
+	if err := app.Commit(st, "x"); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if addrs(t, app) != "x" || addrs(t, base) != "" || addrs(t, other) != "" {
+			t.Fatal("a record escaped its state")
+		}
+	}
+	check()
+	if err := app.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
 // A user who may not reach the state is told to use sudo, whether tend ran here
 // before or not. Any other failure says nothing of it.
 func TestLockNeedsRoot(t *testing.T) {

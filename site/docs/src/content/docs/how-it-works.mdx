@@ -77,17 +77,52 @@ instead, through `DEVELOPER_DIR`. `xcode-select --install` installs them.
 
 ## State
 
-State is the record of what tend manages on a host: each resource, its
-settings, and how it looked after the last apply. It lives on the host itself,
-in `/var/lib/tend`, readable only by root. There is no state to store or share
-elsewhere, and anyone who can apply to the host sees the same record. A fleet has no
-state of its own.
+State records each resource tend manages, its settings and how it looked after the
+last apply. It lives on the host itself in `/var/lib/tend`, readable only by root.
+Local runs and runs over SSH use the same state by default. A fleet has no state
+of its own.
 
 Everyone who applies to a host needs a tend that is at least as new as the one that applied
 there last. An older one that lacks a resource type in the state fails before it changes
 anything, and names the resource. One that has all the types can still do harm: v0.3.0
 takes each [`exec`](/docs/reference/resources/exec/) that a newer tend applied for a new
 one, and runs its `undo`.
+
+### Named states
+
+Two teams can apply independent configs to one host. For example, the administrator
+can install Docker and PostgreSQL in the default state. The application team can
+then manage containers and databases in a state called `apps`.
+
+```sh
+tend apply --host server -c infra/
+tend plan  --host server -c apps/ --state apps
+tend apply --host server -c apps/ --state apps
+```
+
+**Use the same state name every time you run a config.** Each config describes
+everything tend should manage in the selected state. If you leave off `--state apps`
+in the last command, tend plans to remove resources from the administrator's state.
+Changing the name selects another state. It doesn't move existing records.
+
+- `plan`, `apply` and `import` take `--state` locally, over SSH, in a container and
+  with a fleet file. With `-f`, the name applies to every selected host. A saved
+  plan can only be applied to the state it was made for.
+- Omitting `--state` is the same as `--state default`. This keeps using
+  `/var/lib/tend/state.json`. A name such as `apps` puts the state, journal,
+  provider binaries and resource data in `/var/lib/tend/states/apps/`.
+  Use 1 to 255 lowercase ASCII letters, digits, hyphens or underscores, starting
+  with a letter or digit.
+- The states share one lock in `/var/lib/tend/lock`. A second plan, apply or
+  import fails immediately while the lock is held. The local-only `--state-dir`
+  changes the root directory for both the states and the lock.
+
+The teams still have root access to the same machine. tend does not check for
+overlap between states. If both manage one file, each can undo the other's
+changes. A directory that purges unmanaged files can delete another state's
+files. Keep the resources separate. When one config needs dependencies or
+triggers from another, [apply the directories together](/docs/guides/writing-configs/#layer-directories)
+in one state.
 
 ## Ownership
 

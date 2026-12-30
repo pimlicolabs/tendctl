@@ -68,6 +68,21 @@ func TestSaveAndApprove(t *testing.T) {
 	}
 }
 
+func TestApproveAnotherState(t *testing.T) {
+	r, hosts := run(t, 2, Options{State: "apps"})
+	saved := &SavedPlan{Hosts: []SavedHost{
+		{Name: "a", Plan: &engine.Plan{}},
+		{Name: "b", Plan: &engine.Plan{State: "apps"}},
+	}}
+	results := r.Approve(t.Context(), saved)
+	if !errors.Is(results[0].Err, engine.ErrPlanChanged) || results[1].Err != nil {
+		t.Fatalf("default: %v, apps: %v", results[0].Err, results[1].Err)
+	}
+	if hosts[0].facts.Load() != 0 {
+		t.Fatal("connected to a host with a plan for another state")
+	}
+}
+
 func TestSelectSaved(t *testing.T) {
 	r, _ := run(t, 3, Options{})
 	f := r.results[0].Host.fleet

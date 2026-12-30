@@ -30,10 +30,11 @@ tend plan [flags]
 | `-c, --config` | string, repeatable | Config directory; repeat to layer directories into one graph. Default `.` |
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Use a provider from this directory, such as one that you built, in place of the release that the config declares: `--provider name=./dir` |
+| `--state` | string | Name of the state to use on each host. Default `default` |
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
+| `--state-dir` | string | Root directory for all states and their lock on a local run only (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
@@ -55,10 +56,11 @@ tend apply [flags]
 | `-c, --config` | string, repeatable | Config directory; repeat to layer directories into one graph. Default `.` |
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Use a provider from this directory, such as one that you built, in place of the release that the config declares: `--provider name=./dir` |
+| `--state` | string | Name of the state to use on each host. Default `default` |
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
+| `--state-dir` | string | Root directory for all states and their lock on a local run only (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
@@ -81,10 +83,11 @@ tend import <address> [id] [flags]
 | `-c, --config` | string, repeatable | Config directory; repeat to layer directories into one graph. Default `.` |
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Use a provider from this directory, such as one that you built, in place of the release that the config declares: `--provider name=./dir` |
+| `--state` | string | Name of the state to use on each host. Default `default` |
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
+| `--state-dir` | string | Root directory for all states and their lock on a local run only (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
 | `--on` | string, repeatable | With a fleet file: the host, which must be named |
@@ -139,7 +142,7 @@ tend facts [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
+| `--state-dir` | string | Root directory for all states and their lock on a local run only (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |

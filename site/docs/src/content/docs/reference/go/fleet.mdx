@@ -235,6 +235,7 @@ Target returns the target that reaches the host. It connects to nothing yet. Its
 ```go wrap
 type Options struct {
 	Binary       target.AgentBinary
+	State        string
 	Providers    *provider.Releases
 	SSHOptions   []string
 	SudoPassword string
@@ -245,6 +246,14 @@ type Options struct {
 ```
 
 Options says how the hosts of a run are reached, and how many at a time.
+
+<Attribute type="string">
+
+#### `Options.State`
+
+State selects the same state name on each host. Empty means `"default"`.
+
+</Attribute>
 
 <Attribute type="*provider.Releases">
 

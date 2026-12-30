@@ -21,8 +21,8 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
-// ErrPlanChanged means the host changed between the plan that was approved
-// and the apply.
+// ErrPlanChanged means the approved plan was for a different state or the
+// host changed between the plan and the apply.
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 
 // ErrUndecided means the plan has problems only the config can settle, such
@@ -141,6 +141,11 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (_ *Plan, err error) 
 // next one, and returns an error that wraps context.Cause(ctx). What it had
 // finished by then is in the state.
 func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *Plan, err error) {
+	if approved != nil {
+		if err := approved.CheckState(e.Store.Name()); err != nil {
+			return nil, err
+		}
+	}
 	unlock, err := e.Store.Lock()
 	if err != nil {
 		return nil, err

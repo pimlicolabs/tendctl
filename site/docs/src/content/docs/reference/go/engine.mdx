@@ -24,7 +24,7 @@ Package engine plans and applies a graph on the host it runs on.
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 ```
 
-`ErrPlanChanged` means the host changed between the plan that was approved and the apply.
+`ErrPlanChanged` means the approved plan was for a different state or the host changed between the plan and the apply.
 
 ### `ErrUndecided`
 
@@ -471,6 +471,7 @@ Note is what a resource tells about the host that no apply changes, such as pack
 
 ```go wrap
 type Plan struct {
+	State      string    `json:"state,omitempty"`
 	Drift      []Drift   `json:"drift"`
 	Changes    []Change  `json:"changes"`
 	Problems   []Problem `json:"problems,omitempty"`
@@ -483,6 +484,14 @@ type Plan struct {
 ```
 
 Plan is what an apply would do. With Problems, an apply fails and changes nothing.
+
+<Attribute type="string">
+
+#### `Plan.State`
+
+State is the name of the state this plan applies to, empty for `"default"`.
+
+</Attribute>
 
 <Attribute type="[]Drift">
 
@@ -539,6 +548,14 @@ Forgotten lists what an apply forgot before it failed. No removal takes it along
 Clear is the plan with everything that is hidden here, for a person who asked to see it ([`Engine.Reveal`](/docs/reference/go/engine/#enginereveal)). It is in no JSON: neither a saved plan nor a comparison has it.
 
 </Attribute>
+
+#### `Plan.CheckState`
+
+```go wrap
+func (p *Plan) CheckState(name string) error
+```
+
+`CheckState` refuses a plan approved for another state, even when both states would make the same changes. An empty name means `"default"`.
 
 #### `Plan.Count`
 

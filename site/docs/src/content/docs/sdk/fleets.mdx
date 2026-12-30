@@ -164,6 +164,7 @@ var options = fleet.Options{
 | Option | What it is |
 | --- | --- |
 | `Binary` | The [agent binary](/docs/sdk/targets/#the-agent-binary) for each system. |
+| `State` | The [state name](/docs/how-it-works/#named-states) on each host. An empty value selects `default`. |
 | `Parallel` | How many hosts to work on at a time. Left out, it is one. |
 | `KeepGoing` | Start the remaining hosts after one has failed to apply. |
 | `SudoPassword` | For hosts without a `sudo_password` in the fleet file. |

@@ -38,6 +38,7 @@ it:
 
 | Field | What it has |
 | --- | --- |
+| `State` | The [state name](/docs/how-it-works/#named-states) the plan was made for. Empty for `default`. Applying it to another state returns `engine.ErrPlanChanged`. |
 | `Changes` | What an apply does, in order. |
 | `Drift` | What somebody changed on the host since the last apply. Most of it is a change too, which puts it back. |
 | `Problems` | What the desired state has to settle first, such as what happens to a file that was there before tend and is not in the graph any more. With one, an apply fails and changes nothing. |

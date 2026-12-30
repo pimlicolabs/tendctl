@@ -43,7 +43,7 @@ func (h *Host) Target(o Options) (target.Target, error) {
 	if len(h.lacks) > 0 {
 		return nil, errors.New(strings.Join(h.lacks, "; "))
 	}
-	r := &target.Remote{Binary: o.Binary, Providers: o.Providers, Reveal: o.Reveal}
+	r := &target.Remote{State: o.State, Binary: o.Binary, Providers: o.Providers, Reveal: o.Reveal}
 	if h.Container != "" {
 		r.Transport = &target.Docker{Container: h.Container}
 		return r, nil

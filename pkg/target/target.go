@@ -57,7 +57,9 @@ type Target interface {
 // (hostenv.Set). Facts does not: the config is read after it, and env() in it
 // gives what the person who runs tend has set.
 type Local struct {
-	// StateDir defaults to state.DefaultDir.
+	// State selects a state on the host. Empty means "default".
+	State string
+	// StateDir is the root shared by all states. It defaults to state.DefaultDir.
 	StateDir string
 	// Providers finds the providers that graphs declare.
 	Providers *provider.Releases
@@ -97,15 +99,15 @@ func needs(g *graph.Graph, r *provider.Release) bool {
 }
 
 func (l *Local) engine(ctx context.Context, g *graph.Graph, onEvent func(engine.Event)) (*engine.Engine, error) {
-	dir := l.StateDir
-	if dir == "" {
-		dir = state.DefaultDir
+	store, err := state.NewStore(l.StateDir, l.State)
+	if err != nil {
+		return nil, err
 	}
 	bins, err := binaries(ctx, l.Providers, g, runtime.GOOS, runtime.GOARCH)
 	if err == nil {
 		err = hostenv.Set()
 	}
-	return &engine.Engine{Registry: resources.Registry(), Store: state.Store{Dir: dir}, OnEvent: onEvent, Providers: bins, Reveal: l.Reveal}, err
+	return &engine.Engine{Registry: resources.Registry(), Store: store, OnEvent: onEvent, Providers: bins, Reveal: l.Reveal}, err
 }
 
 // Facts implements Target. It reads this machine as the user of this process.

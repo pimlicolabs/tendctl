@@ -82,6 +82,7 @@ func planCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	addState(cmd, &f.state)
 	f.addTarget(cmd)
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON, which apply --plan takes; with a fleet file, those of all hosts")
@@ -107,20 +108,27 @@ func applyCmd() *cobra.Command {
 			} else if onFleet {
 				return f.applyFleet(cmd.Context(), yes, planFile)
 			}
+			var p *engine.Plan
+			if planFile != "" {
+				// The saved plan is the approval: the host must produce
+				// it again, or apply changes nothing.
+				var err error
+				if p, err = readPlan(planFile); err != nil {
+					return err
+				}
+				if err := p.CheckState(f.state); err != nil {
+					return err
+				}
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
 			}
 			defer t.Close()
-			var p *engine.Plan
-			if planFile != "" {
-				// The saved plan is the approval: the host must produce
-				// it again, or apply changes nothing.
-				if p, err = readPlan(planFile); err != nil {
+			if p == nil {
+				if p, err = t.Plan(cmd.Context(), g); err != nil {
 					return err
 				}
-			} else if p, err = t.Plan(cmd.Context(), g); err != nil {
-				return err
 			}
 			renderPlan(os.Stdout, p)
 			if err := p.Err(); err != nil {
@@ -145,6 +153,7 @@ func applyCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	addState(cmd, &f.state)
 	f.addTarget(cmd)
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&f.keepGoing, "keep-going", false, "with a fleet file: start the remaining hosts also after one has failed")
@@ -225,7 +234,7 @@ func readSaved(path string) (*engine.Plan, *fleet.SavedPlan, error) {
 	switch {
 	case isPlan(one) && all.Hosts == nil:
 		return one, nil, nil
-	case one.Changes == nil && one.Drift == nil && isFleetPlan(all):
+	case one.State == "" && one.Changes == nil && one.Drift == nil && isFleetPlan(all):
 		return nil, all, nil
 	}
 	return nil, nil, fmt.Errorf("%s is not a plan saved by plan --json", path)
@@ -267,6 +276,9 @@ var symbols = map[engine.Action]string{
 
 // renderPlan prints p, or what it hides too when it has that (Plan.Clear).
 func renderPlan(w io.Writer, p *engine.Plan) {
+	if p.State != "" {
+		fmt.Fprintln(w, "State:", p.State)
+	}
 	revealed := map[string]bool{} // content that is hidden without Clear
 	if p.Clear != nil {
 		for _, c := range p.Changes {

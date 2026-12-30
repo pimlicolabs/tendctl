@@ -362,6 +362,7 @@ Mark a secret with [`sensitive`](#sensitive-values) to keep it out of all of the
 | Flag | Meaning |
 | --- | --- |
 | `-f`, `--fleet` | The fleet file. |
+| `--state` | The [state name](/docs/how-it-works/#named-states) for `plan`, `apply` and `import` on each selected host. Defaults to `default`. |
 | `--on` | Only these hosts, and the hosts of these groups: `--on web,db-1`, or repeat it. White space separates names too, so a file with a name on each line will do: `--on "$(cat hosts.txt)"`. A name that the file does not have is an error, and so is a selection without any host, such as a group that no host is in. `tend test` and `tend import` need it, and it must name one host. |
 | `--parallel` | How many hosts at a time, 10 unless said. They start in the file's order. |
 | `--keep-going` | Start the remaining hosts also after one has failed to apply. |

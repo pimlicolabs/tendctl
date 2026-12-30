@@ -191,6 +191,20 @@ line. `facts`, `validate`, `test`, `import` and `fmt` take `-f` too, and
 `plan -f --json` saves the plans of all hosts for `apply -f --plan`. Hosts have no
 order, and nothing about a fleet is stored: the state of each host stays on it.
 
+## Independent configs on one host
+
+An administrator can keep using the default state while a team deploys its
+applications in a [named state](site/docs/src/content/docs/how-it-works.mdx#named-states):
+
+```sh
+tend apply --host server -c infra/
+tend apply --host server --state apps -c apps/
+```
+
+Use the same name for every `plan`, `apply` and `import` of that config. Omitting
+`--state` selects `default`. Each state tracks its own resources. They share a
+host lock, but tend does not check for overlap. Give each resource one owner.
+
 ## How it works
 
 The controller (your machine, CI, or a program of yours) sends the host a binary
