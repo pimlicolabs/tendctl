@@ -35,6 +35,7 @@ To preview an unpublished archive locally, run the following from a full
 benchmark checkout with tend's tags available.
 
 ```sh
+./bench tools install --tool ansible  # once, for current playbook counts
 ./bench site --release
 tar -czf /tmp/benchmarks.tar.gz -C web/dist index.html app.js style.css data.json
 ```
