@@ -319,7 +319,7 @@ pkg/nss        users and groups, as the host looks them up
 pkg/plist      property lists of macOS
 providers      tend's own: docker (images, containers, Compose projects...) and postgres
 cmd/tend       the tend binary
-internal/cli   the CLI: flags and rendering only
+internal/cli   command-line interface and workflows
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
 e2e/           end-to-end tests on containers and droplets of every distribution, and on a Mac
