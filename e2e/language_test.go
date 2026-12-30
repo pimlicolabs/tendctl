@@ -66,12 +66,12 @@ func (s langScope) id(id string) string {
 	return id + " (user " + s.user + ")"
 }
 
-// run runs a command as the owner, with root's home for every user: sudo on a
-// droplet may keep the login user's HOME.
+// run runs a command as the owner. On a droplet sudo may keep the login
+// user's HOME and omit /usr/local/bin, where a test installs Node.js.
 func (s langScope) run(cmd string) string {
 	s.h.t.Helper()
 	if s.user == "" {
-		return s.h.sh("cd / && export HOME=/root && " + cmd)
+		return s.h.sh("cd / && export HOME=/root PATH=/usr/local/bin:$PATH && " + cmd)
 	}
 	return s.h.as(s.user, cmd)
 }

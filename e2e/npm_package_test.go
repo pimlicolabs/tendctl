@@ -123,8 +123,6 @@ func TestNpmPackageLifecycle(t *testing.T) {
 		if got := summary(h.apply(npmSemver(s, "7.6.2"))); got != "npm_package.semver:create" {
 			t.Fatalf("got %s", got)
 		}
-		// Commands run by their path: EL's sudo leaves /usr/local/bin out
-		// of PATH on a droplet.
 		if got := s.run(s.bin + "/semver 1.2.3; readlink " + s.bin + "/semver"); got != "1.2.3\n../lib/node_modules/semver/bin/semver.js\n" {
 			t.Fatalf("semver: %q", got)
 		}
@@ -1247,7 +1245,7 @@ npm_package "p" {
 
 			// Back to npm 11 for the next scope.
 			h.apply(h.graph(removed("npm_package.npm", "forget")))
-			h.sh("cd / && export HOME=/root && npm install --global --prefix /usr/local npm@11.21.3 >/dev/null 2>&1")
+			everyScope(h).run("npm install --global --prefix /usr/local npm@11.21.3 >/dev/null 2>&1")
 		}
 	})
 }
