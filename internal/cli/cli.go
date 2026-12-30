@@ -1,5 +1,4 @@
-// Package cli is the CLI around the tend SDK: every command is one SDK call
-// plus rendering.
+// Package cli implements the tend command line using the Go SDK.
 package cli
 
 import (
