@@ -17,12 +17,14 @@ async function download({ tag, sha256 }) {
 
 // Navigation belongs to the host site. Resolve homepage anchors from /benchmarks/.
 function withNavigation(viewer, home) {
+  const styles = home.match(/<style id="site-nav-styles">.*?<\/style>/s)[0]
   const header = home.match(/<header\b.*?<\/header>/s)[0]
     .replace('href="#top"', 'href="/"')
     .replaceAll('href="#', 'href="/#')
     .replace('href="/benchmarks/"', 'href="/benchmarks/" aria-current="page"')
   const footer = home.match(/<footer\b.*?<\/footer>/s)[0]
-  return viewer.replace('<!-- site header -->', () => header)
+  return viewer.replace('</head>', () => styles + '\n</head>')
+    .replace('<!-- site header -->', () => header)
     .replace('<!-- site footer -->', () => footer)
 }
 

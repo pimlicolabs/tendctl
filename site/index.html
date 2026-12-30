@@ -34,7 +34,31 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 @container (max-width:510px){.command{font-size:12px;gap:7px;padding:9px 7px 9px 12px}}
 @container (max-width:435px){.command::before{display:none}}
 @container (max-width:310px){#install .caption{font-size:12px}}
-@media (max-width:640px){#hero{padding:44px 20px!important;gap:32px!important}header>div{padding:14px 20px!important}nav{gap:16px!important}h1{font-size:clamp(36px,10vw,44px)!important}h2[style*="font-size: 44px"],h2[style*="font-size: 40px"]{font-size:32px!important}.navlink{display:none}}
+@media (max-width:640px){#hero{padding:44px 20px!important;gap:32px!important}header>div{padding:14px 20px!important}h1{font-size:clamp(36px,10vw,44px)!important}h2[style*="font-size: 44px"],h2[style*="font-size: 40px"]{font-size:32px!important}}
+</style>
+<style id="site-nav-styles">
+#site-nav,.nav-links:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:28px}
+#site-nav{position:relative;font:500 15px Inter,system-ui,sans-serif}
+#site-nav a,#site-nav button{color:#15171A;text-decoration:none}
+#site-nav button{font:inherit;cursor:pointer;background:none;border:0;border-radius:6px;padding:0;min-height:44px}
+#site-nav button:not([hidden]){display:flex;align-items:center;gap:6px}
+#site-nav button[aria-expanded=true] svg{transform:rotate(180deg)}
+#site-nav a:hover,#site-nav button:hover,#site-nav button[aria-expanded=true]{color:#2E6B45}
+#site-nav :focus-visible{outline:2px solid #2E6B45;outline-offset:3px}
+#site-nav .install{background:#15171A;color:#F5F3EE;border-radius:8px;padding:11px 18px;line-height:22px}
+#site-nav .install:hover{background:#2E6B45;color:white}
+#site-nav .dropdown:not([hidden]){
+  position:absolute;z-index:10;top:calc(100% + 8px);left:-16px;display:grid;gap:0;
+  min-width:168px;max-height:calc(100dvh - 110px);overflow:auto;
+  background:#fff;padding:6px;border:1px solid #DDD8CD;border-radius:12px;box-shadow:0 10px 28px #15171A14
+}
+#site-nav .dropdown a{padding:12px;border-radius:7px;line-height:20px}
+#site-nav .dropdown a:hover{background:#F5F3EE}
+@media(max-width:640px){
+  #site-nav{gap:16px}
+  #site-nav .dropdown:not([hidden]){left:auto;right:0;width:min(260px,100vw - 54px)}
+  #site-nav .dropdown .nav-links{display:grid;gap:0;border-bottom:1px solid #DDD8CD;padding-bottom:5px;margin-bottom:5px}
+}
 </style>
 </head>
 <body id="top">
@@ -47,19 +71,68 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="7" fill="#15171A"></rect><path d="M14 21V11M14 11c0-3 2-5 5-5M14 14c0-2.5-2-4-4.5-4" stroke="#8FD3A6" stroke-width="2" stroke-linecap="round"></path></svg>
 <span style="font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 22px; letter-spacing: -0.02em">tend</span>
 </a>
-<nav aria-label="Main" style="display: flex; flex-wrap: wrap; align-items: center; gap: 28px; font-size: 15px; font-weight: 500">
-<a href="#use-cases" class="navlink" style="color: #15171A; text-decoration: none">Use cases</a>
-<a href="#examples" class="navlink" style="color: #15171A; text-decoration: none">Examples</a>
-<a href="#sdk" class="navlink" style="color: #15171A; text-decoration: none">Go SDK</a>
-<a href="#compare" class="navlink" style="color: #15171A; text-decoration: none">Compare</a>
-<!-- benchmarks -->
-<a href="/benchmarks/" class="navlink" style="color: #15171A; text-decoration: none">Benchmarks</a>
-<!-- /benchmarks -->
-<a href="/docs/" style="color: #15171A; text-decoration: none">Docs</a>
-<a href="https://github.com/pimlicolabs/tendctl" style="color: #15171A; text-decoration: none">GitHub</a>
-<a href="/docs/install/" style="background: #15171A; color: #F5F3EE; text-decoration: none; padding: 11px 18px; border-radius: 8px; min-height: 22px">Install</a>
+<nav id="site-nav" aria-label="Main">
+  <button type="button" hidden>
+    <span>Explore</span>
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.5 6 4.5 4.5L12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+  <div id="site-links" class="nav-links">
+    <div id="site-sections" class="nav-links">
+      <a href="#use-cases">Use cases</a>
+      <a href="#examples">Examples</a>
+      <a href="#sdk">Go SDK</a>
+      <a href="#compare">Compare</a>
+    </div>
+    <!-- benchmarks -->
+    <a href="/benchmarks/">Benchmarks</a>
+    <!-- /benchmarks -->
+    <a href="/docs/">Docs</a>
+    <a href="https://github.com/pimlicolabs/tendctl">GitHub</a>
+  </div>
+  <a class="install" href="/docs/install/">Install</a>
 </nav>
 </div>
+<script>
+{
+  const nav = document.getElementById('site-nav');
+  const toggle = nav.querySelector('button');
+  const mobile = matchMedia('(max-width:640px)');
+  let menu;
+  function expand(open) {
+    menu.hidden = !open;
+    toggle.setAttribute('aria-expanded', open);
+  }
+  // On small screens the same button also reveals the links to other pages.
+  function layout() {
+    if (menu) {
+      menu.classList.remove('dropdown');
+      menu.hidden = false;
+    }
+    menu = document.getElementById(mobile.matches ? 'site-links' : 'site-sections');
+    menu.classList.add('dropdown');
+    toggle.setAttribute('aria-controls', menu.id);
+    toggle.querySelector('span').textContent = mobile.matches ? 'Menu' : 'Explore';
+    expand(false);
+  }
+  layout();
+  mobile.addEventListener('change', layout);
+  toggle.hidden = false;
+  toggle.addEventListener('click', () => expand(menu.hidden));
+  document.addEventListener('click', event => {
+    if (!menu.hidden && !toggle.contains(event.target)) expand(false);
+  });
+  nav.addEventListener('focusout', event => {
+    const next = event.relatedTarget;
+    if (!menu.hidden && next && next !== toggle && !menu.contains(next)) expand(false);
+  });
+  nav.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !menu.hidden) {
+      expand(false);
+      toggle.focus();
+    }
+  });
+}
+</script>
 </header>
 
 <!-- HERO -->
