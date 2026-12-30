@@ -19,7 +19,7 @@ pre{margin:0;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5p
 .cmp tbody tr:last-child th,.cmp tbody tr:last-child td{border-bottom:none}
 .tab{background:transparent;color:#15171A}.tab[aria-selected=true]{background:#15171A;color:#F5F3EE}
 h1{text-wrap:balance}
-#top pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.terminal{white-space:pre-wrap;overflow-wrap:anywhere}
 #install{container-type:inline-size}
 .caption{font-size:13px}
 .command{display:flex;align-items:center;gap:10px;background:#15171A;color:#E6E4DE;border-radius:10px;padding:10px 10px 10px 18px;font:13.5px/1.6 'JetBrains Mono',ui-monospace,monospace}
@@ -89,7 +89,7 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 <span style="width: 11px; height: 11px; border-radius: 6px; background: #3A3F45"></span><span style="width: 11px; height: 11px; border-radius: 6px; background: #3A3F45"></span><span style="width: 11px; height: 11px; border-radius: 6px; background: #3A3F45"></span>
 <span style="margin-left: 10px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8B9198">dev@web-1</span>
 </div>
-<pre style="padding: 22px 24px; color: #E6E4DE"><span class="p">$</span> tend plan -c config/ --host dev@web-1
+<pre class="terminal" style="padding: 22px 24px; color: #E6E4DE"><span class="p">$</span> tend plan -c config/ --host dev@web-1
 Changed outside tend since the last apply:
   <span class="t">~</span> file.caddyfile (/etc/caddy/Caddyfile)
       mode: <span class="s">"0644"</span> → <span class="s">"0666"</span>
@@ -500,8 +500,8 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.06; letter-spacing: -0.03em">Try a config without a server.</h2>
 <p style="margin: 0; font-size: 17px; line-height: 1.55; color: #B9BCC0">After you <a href="/docs/install/" style="color: #8FD3A6">install tend</a>, validate a config locally. The quickstart shows how to test it in Docker and apply it over SSH.</p>
 </div>
-<div style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
-<pre style="background: #0E1012; border: 1px solid #2A2E33; border-radius: 10px; padding: 18px 20px; color: #E6E4DE; font-size: 13px"><span class="p">$</span> mkdir tend-demo &amp;&amp; cd tend-demo
+<div style="min-width: 0; display: flex; flex-direction: column; gap: 14px">
+<pre class="terminal" style="background: #0E1012; border: 1px solid #2A2E33; border-radius: 10px; padding: 18px 20px; color: #E6E4DE; font-size: 13px"><span class="p">$</span> mkdir tend-demo &amp;&amp; cd tend-demo
 <span class="p">$</span> echo 'directory "app" { path = "/opt/app" }' &gt; main.hcl
 <span class="p">$</span> tend validate
 The config is valid.</pre>
