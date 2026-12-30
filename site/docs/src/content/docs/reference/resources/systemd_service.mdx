@@ -69,7 +69,7 @@ Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a u
 
 ### `enabled`
 
-Start at boot. Default true. A unit without an [Install] section, such as one that a timer starts, needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in `restarted_by` or `reloaded_by`: the same apply then moves the links.
+Start at boot. Default: the value of running. A unit without an [Install] section needs false. tend keeps the links that the [Install] sections of the unit's file and drop-ins name, also when someone else changes these. A link that only an earlier section named goes, but not an alias that the config has as the name of a service, unless there is another unit of that name. Any other stays, such as one made by hand, and so do all of them when no section names one. The units that Also= names are enabled when this one is, and when that line changes. When a file resource writes one of these files, list it in `restarted_by` or `reloaded_by`: the same apply then moves the links.
 
 </Attribute>
 
@@ -77,7 +77,7 @@ Start at boot. Default true. A unit without an [Install] section, such as one th
 
 ### `running`
 
-Keep it running. Default true. A job that ends by itself, such as one that a timer starts, needs false: otherwise every apply starts it again.
+Keep it running. false keeps it stopped. Required without `unit_file`, and otherwise default true. A job that ends by itself, such as one that a timer starts, needs false: otherwise every apply starts it again.
 
 </Attribute>
 
@@ -135,6 +135,7 @@ file "nginx_limits" {
 
 systemd_service "nginx" {
   name         = "nginx"
+  running      = true
   restarted_by = file.nginx_limits
 }
 ```

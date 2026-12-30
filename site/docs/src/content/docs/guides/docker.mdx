@@ -18,6 +18,7 @@ apt_package "docker" {
 
 systemd_service "docker" {
   name       = "docker"
+  running    = true
   depends_on = [apt_package.docker]
 }
 ```

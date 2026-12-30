@@ -420,8 +420,9 @@ exec "unless" {
 		// The user's unit is only planned: containers run no systemd.
 		p := h.plan(h.graph(src + `
 systemd_service "user_unit" {
-  name = "app.service"
-  user = "tend-app"
+  name    = "app.service"
+  running = true
+  user    = "tend-app"
 }
 `))
 		for _, c := range p.Changes {

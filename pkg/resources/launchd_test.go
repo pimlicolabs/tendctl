@@ -33,12 +33,13 @@ const sleepArgs = "<key>ProgramArguments</key><array><string>/bin/sleep</string>
 
 func TestLaunchdServiceNormalize(t *testing.T) {
 	const args = sleepArgs
+	yes := true
 	for _, k := range []struct {
 		name string
 		s    LaunchdServiceSpec
 		err  string
 	}{
-		{"a job of something else", LaunchdServiceSpec{Name: "com.openssh.sshd"}, ""},
+		{"a job of something else", LaunchdServiceSpec{Name: "com.openssh.sshd", Running: &yes}, ""},
 		{"a daemon", LaunchdServiceSpec{Name: "x.y", Plist: jobPlist("x.y", args)}, ""},
 		{"an agent", LaunchdServiceSpec{Name: "x.y", User: "ada", Plist: jobPlist("x.y", args)}, ""},
 		{"Program alone", LaunchdServiceSpec{Name: "x.y", Plist: jobPlist("x.y", "<key>Program</key><string>/bin/ls</string>")}, ""},
@@ -234,7 +235,7 @@ func normalized(t *testing.T, s LaunchdServiceSpec) *LaunchdServiceSpec {
 // TestLaunchdServiceConverges: from what is on the host, tend runs only what is
 // needed to have it as the spec says, and the next Read says that it is.
 func TestLaunchdServiceConverges(t *testing.T) {
-	no := false
+	yes, no := true, false
 	old, new := jobPlist("x", sleepArgs), jobPlist("x", sleepArgs+"<key>KeepAlive</key><true/>")
 	barring := jobPlist("x", sleepArgs+"<key>Disabled</key><true/>")
 	for _, k := range []struct {
@@ -256,11 +257,11 @@ func TestLaunchdServiceConverges(t *testing.T) {
 		{name: "its plist would disable it from the next boot on", file: barring, loaded: true, s: LaunchdServiceSpec{Plist: barring}, cmds: "enable", state: "loaded enabled"},
 		{name: "to run now only", s: LaunchdServiceSpec{Plist: new, Enabled: &no}, cmds: "bootstrap disable", state: "loaded disabled", started: true},
 		{name: "to run now only, with a new plist", file: old, loaded: true, disabled: true, s: LaunchdServiceSpec{Plist: new, Enabled: &no}, cmds: "enable bootout bootstrap disable", state: "loaded disabled", started: true},
-		{name: "from the next boot on", file: new, loaded: true, s: LaunchdServiceSpec{Plist: new, Running: &no}, cmds: "bootout", state: "unloaded"},
-		{name: "a new plist that is not to run", s: LaunchdServiceSpec{Plist: new, Running: &no}, state: "unloaded"},
-		{name: "not at all", file: new, loaded: true, s: LaunchdServiceSpec{Plist: new, Enabled: &no, Running: &no}, cmds: "bootout disable", state: "unloaded disabled"},
-		{name: "another's job", file: old, s: LaunchdServiceSpec{}, cmds: "bootstrap", state: "loaded", started: true},
-		{name: "another's job, that its plist disables", file: barring, s: LaunchdServiceSpec{}, cmds: "enable bootstrap", state: "loaded enabled", started: true},
+		{name: "from the next boot on", file: new, loaded: true, s: LaunchdServiceSpec{Plist: new, Enabled: &yes, Running: &no}, cmds: "bootout", state: "unloaded"},
+		{name: "a new plist for the next boot", s: LaunchdServiceSpec{Plist: new, Enabled: &yes, Running: &no}, state: "unloaded"},
+		{name: "not at all", file: new, loaded: true, s: LaunchdServiceSpec{Plist: new, Running: &no}, cmds: "bootout disable", state: "unloaded disabled"},
+		{name: "another's job", file: old, s: LaunchdServiceSpec{Running: &yes}, cmds: "bootstrap", state: "loaded", started: true},
+		{name: "another's job, that its plist disables", file: barring, s: LaunchdServiceSpec{Running: &yes}, cmds: "enable bootstrap", state: "loaded enabled", started: true},
 	} {
 		t.Run(k.name, func(t *testing.T) {
 			f := newFakeLaunchd(t)
@@ -621,7 +622,7 @@ func TestLaunchdServiceNotOurs(t *testing.T) {
 					t.Errorf("%s: %v, want %q", what, err, want)
 				}
 			}
-			c, s, before := f.ctx(), normalized(t, LaunchdServiceSpec{Name: "x"}), f.state()
+			c, s, before := f.ctx(), normalized(t, LaunchdServiceSpec{Name: "x", Running: new(true)}), f.state()
 			c.Ignored, c.Unsettled = map[string]any{k.ignored: nil}, !k.settled
 			want := k.err
 			if k.plans {
@@ -726,7 +727,7 @@ func TestLaunchdServiceDelete(t *testing.T) {
 			if k.forgotten {
 				c.Declared["file "+f.plist()] = &FileSpec{}
 			}
-			s := normalized(t, LaunchdServiceSpec{Name: "x", Plist: k.plist})
+			s := normalized(t, LaunchdServiceSpec{Name: "x", Plist: k.plist, Running: new(true)})
 			// Of a setting, the plan says what Delete then does.
 			if deletes, err := (launchdImpl{}).Deletes(c, s, k.d); err != nil || deletes != (k.plist != "" || !k.left) {
 				t.Errorf("deletes: %v, %v", deletes, err)
@@ -818,7 +819,7 @@ func TestFindPlist(t *testing.T) {
 // and Create says what is missing.
 func TestLaunchdServiceNoJob(t *testing.T) {
 	f := newFakeLaunchd(t)
-	s := normalized(t, LaunchdServiceSpec{Name: "x"})
+	s := normalized(t, LaunchdServiceSpec{Name: "x", Running: new(true)})
 	if _, exists, err := (launchdImpl{}).Read(f.ctx(), s); err != nil || exists {
 		t.Errorf("exists %v, %v", exists, err)
 	}

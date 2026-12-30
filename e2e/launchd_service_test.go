@@ -31,10 +31,12 @@ func jobPlist(label, sleep, keys string) string {
 const keepAlive = "<key>KeepAlive</key><true/>"
 
 // job is the resource launchd_service.j, with the plist when it has one, and
-// more arguments.
+// more arguments. Without a plist it is to run, unless these say otherwise.
 func job(label, plist, more string) string {
 	if plist != "" {
 		plist = "  plist = <<EOT\n" + plist + "EOT\n"
+	} else if !strings.Contains(more, "running = ") {
+		plist = "  running = true\n"
 	}
 	return "launchd_service \"j\" {\n  name = \"" + label + "\"\n" + plist + more + "\n}\n"
 }

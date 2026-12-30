@@ -581,7 +581,7 @@ func TestManagedPathsOfExistingTypes(t *testing.T) {
 	if err != nil || strings.Join(paths, " ") != "/etc/systemd/system/app.service" {
 		t.Fatalf("systemd_service: %v, %v", paths, err)
 	}
-	paths, err = SystemdService.ManagedPaths(nil, decode(SystemdService, `{"name":"ssh"}`))
+	paths, err = SystemdService.ManagedPaths(nil, decode(SystemdService, `{"name":"ssh","running":true}`))
 	if err != nil || paths != nil {
 		t.Fatalf("systemd_service without unit_file: %v, %v", paths, err)
 	}

@@ -35,6 +35,7 @@ const svc = `
 file "conf" { path = "/conf" }
 systemd_service "s" {
   name        = "s"
+  running     = true
   reloaded_by = file.conf
 }
 exec "run" {
@@ -63,6 +64,7 @@ file "each" {
 systemd_service "each" {
   for_each = ["a", "b"]
   name     = each.key
+  running  = true
 }
 exec "run" {
   command      = "true"
@@ -74,7 +76,9 @@ exec "run" {
 // What triggers a resource of a type that names its actions says which one it
 // fires, from both sides.
 func TestTriggerActions(t *testing.T) {
-	service := func(lists string) string { return "systemd_service \"s\" {\n name = \"s\"\n" + lists + "\n}\n" }
+	service := func(lists string) string {
+		return "systemd_service \"s\" {\n name = \"s\"\n running = true\n" + lists + "\n}\n"
+	}
 	from := func(triggers string) string { return "file \"f\" {\n path = \"/f\"\n triggers = " + triggers + "\n}\n" }
 	for name, c := range map[string]struct {
 		src  string
@@ -131,7 +135,7 @@ func TestTriggerActions(t *testing.T) {
 
 // One address needs no brackets, in every list: it means the same.
 func TestOneAddressWithoutBrackets(t *testing.T) {
-	const service = "systemd_service \"t\" {\n name = \"t\"\n %s\n}"
+	const service = "systemd_service \"t\" {\n name = \"t\"\n running = true\n %s\n}"
 	const file = "file \"t\" {\n path = \"/t\"\n %s\n}"
 	const call = "module \"t\" {\n source = \"./m\"\n %s\n}"
 	const run = "exec \"t\" {\n command = \"true\"\n creates = \"/t\"\n irreversible = true\n %s\n}"
@@ -193,16 +197,18 @@ func TestOneAddressWithoutBrackets(t *testing.T) {
 
 // Every error of a trigger says what to write.
 func TestTriggerActionErrors(t *testing.T) {
-	service := func(body string) string { return "systemd_service \"s\" {\n name = \"s\"\n " + body + "\n}\n" }
+	service := func(body string) string {
+		return "systemd_service \"s\" {\n name = \"s\"\n running = true\n " + body + "\n}\n"
+	}
 	file := func(body string) string { return "file \"f\" {\n path = \"/f\"\n " + body + "\n}\n" }
 	const program = "supervisor_program \"p\" {\n name = \"p\"\n command = \"true\"\n signal = \"HUP\"\n}\n"
 	for name, c := range map[string]struct{ src, want string }{
 		"triggered_by on a service": {service("triggered_by = [file.x]"),
-			"main.hcl:3,2-14: systemd_service resources name their trigger actions, and triggered_by does not say which one to run: list each resource in reloaded_by to reload, or in restarted_by to restart"},
+			"main.hcl:4,2-14: systemd_service resources name their trigger actions, and triggered_by does not say which one to run: list each resource in reloaded_by to reload, or in restarted_by to restart"},
 		"triggered_by on a program": {"supervisor_program \"p\" {\n name = \"p\"\n command = \"true\"\n triggered_by = file.x\n}\n",
 			"list each resource in signaled_by to signal, or in restarted_by to restart"},
 		"trigger_action": {service("trigger_action = \"reload\""),
-			"main.hcl:3,2-16: systemd_service no longer takes trigger_action: list what reloads the unit in reloaded_by, and what restarts it in restarted_by"},
+			"main.hcl:4,2-16: systemd_service no longer takes trigger_action: list what reloads the unit in reloaded_by, and what restarts it in restarted_by"},
 		"trigger_signal": {"supervisor_program \"p\" {\n name = \"p\"\n command = \"true\"\n trigger_signal = \"HUP\"\n}\n",
 			"main.hcl:4,2-16: supervisor_program no longer takes trigger_signal: name the signal in signal, and list what sends it in signaled_by"},
 		"no action": {file("triggers = [systemd_service.each]"),

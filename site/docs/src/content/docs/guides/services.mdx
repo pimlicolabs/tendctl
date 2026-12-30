@@ -39,10 +39,27 @@ systemd_service "hello" {
 }
 ```
 
-By default a `systemd_service` starts at boot and is kept running. A job that a timer
-starts and that ends by itself needs `enabled = false` and `running = false`; its
-`.timer` is a `systemd_service` of its own. The plan fails for a unit that is to start
-at boot but has no `[Install]` section that says when.
+A `systemd_service` with a `unit_file` is kept running and starts at boot, unless the
+config says otherwise. A job that a timer starts and that ends by itself needs
+`running = false`; its `.timer` is a `systemd_service` of its own. The plan fails for a
+unit that is to start at boot but has no `[Install]` section that says when.
+
+## A service that something else installs
+
+Without `unit_file`, tend manages only the state of a unit that something else provides,
+such as a package. Then `running` is required, since nothing else says what tend is to do
+with it. `true` keeps the service running and has it start at boot. `false` keeps it
+stopped, also after a boot:
+
+```hcl
+systemd_service "cups" {
+  name    = "cups"
+  running = false
+}
+```
+
+Set `enabled` where the two differ: with `running = true` and `enabled = false` the
+service runs now, and nothing starts it at the next boot.
 
 ## Restart or reload on changes
 
@@ -77,6 +94,7 @@ file_block "clients" {
 
 systemd_service "postgresql" {
   name         = "postgresql@16-main"
+  running      = true
   restarted_by = file.listen
   reloaded_by  = file_block.clients
 }
@@ -108,6 +126,7 @@ file "worker_conf" {
 
 systemd_service "worker" {
   name         = "worker"
+  running      = true
   restarted_by = file.worker_conf
 
   lifecycle {
@@ -146,6 +165,7 @@ file "caddyfile" {
 
 systemd_service "caddy" {
   name        = "caddy"
+  running     = true
   reloaded_by = file.caddyfile
   depends_on  = apt_package.caddy
 }

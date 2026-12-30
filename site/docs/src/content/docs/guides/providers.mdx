@@ -31,6 +31,7 @@ apt_package "postgresql" {
 
 systemd_service "postgresql" {
   name       = "postgresql"
+  running    = true
   depends_on = [apt_package.postgresql]
 }
 

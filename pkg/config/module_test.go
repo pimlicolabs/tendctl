@@ -105,6 +105,7 @@ file "caddyfile" {
 }
 systemd_service "caddy" {
   name        = "caddy"
+  running     = true
   reloaded_by = [file.caddyfile]
   depends_on  = [apt_package.caddy]
 }
@@ -231,6 +232,7 @@ dnf_package "chrony" {
 }
 systemd_service "chrony" {
   name       = local.unit
+  running    = true
   depends_on = [apt_package.chrony, dnf_package.chrony]
 }
 `,

@@ -24,6 +24,7 @@ file "caddyfile" {
 
 systemd_service "caddy" {
   name         = "caddy"
+  running      = true
   restarted_by = file.caddyfile # restart when the Caddyfile changes
 }
 ```

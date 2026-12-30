@@ -115,7 +115,7 @@ func TestAccountNameAttributes(t *testing.T) {
 			return &ExecSpec{Command: "true", Creates: "/x", Irreversible: true, User: u}
 		},
 		"systemd_service user": func(u string) interface{ Normalize() error } {
-			return &SystemdServiceSpec{Name: "x", User: u}
+			return &SystemdServiceSpec{Name: "x", User: u, Running: new(true)}
 		},
 	}
 	for name, spec := range specs {
@@ -141,7 +141,7 @@ func TestAccountNameAttributes(t *testing.T) {
 	if err := g.Normalize(); err != nil || g.User != "root" {
 		t.Errorf("git_repo without user: %q, %v", g.User, err)
 	}
-	if err := (&SystemdServiceSpec{Name: "x"}).Normalize(); err != nil {
+	if err := (&SystemdServiceSpec{Name: "x", Running: new(true)}).Normalize(); err != nil {
 		t.Errorf("systemd_service without user: %v", err)
 	}
 }

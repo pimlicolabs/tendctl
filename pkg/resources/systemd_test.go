@@ -91,6 +91,47 @@ func TestDaemonReload(t *testing.T) {
 	})
 }
 
+// TestServiceState: a service whose file is not the config's must say whether it runs,
+// and one starts at boot when it runs, unless the config says otherwise.
+func TestServiceState(t *testing.T) {
+	yes, no := true, false
+	for _, k := range []struct {
+		name             string
+		file             bool // the config has the service's file
+		running, enabled *bool
+		runs, boots      bool
+		err              bool
+	}{
+		{name: "its file alone", file: true, runs: true, boots: true},
+		{name: "its file, stopped", file: true, running: &no},
+		{name: "its file, from the next boot on", file: true, running: &no, enabled: &yes, boots: true},
+		{name: "its file, until the next boot", file: true, enabled: &no, runs: true},
+		{name: "a name alone", err: true},
+		{name: "enabled alone", enabled: &yes, err: true},
+		{name: "running", running: &yes, runs: true, boots: true},
+		{name: "stopped", running: &no},
+		{name: "running, and not at boot", running: &yes, enabled: &no, runs: true},
+	} {
+		unit := &SystemdServiceSpec{Name: "x", Running: k.running, Enabled: k.enabled}
+		job := &LaunchdServiceSpec{Name: "x", Running: k.running, Enabled: k.enabled}
+		if k.file {
+			unit.UnitFile, job.Plist = "[Service]\n", jobPlist("x", sleepArgs)
+		}
+		check := func(attr string, err error, running, enabled *bool) {
+			switch {
+			case k.err && (err == nil || !strings.Contains(err.Error(), "running is required without "+attr)):
+				t.Errorf("%s, %s: %v", k.name, attr, err)
+			case !k.err && (err != nil || *running != k.runs || *enabled != k.boots):
+				t.Errorf("%s, %s: running %v, enabled %v, %v", k.name, attr, *running, *enabled, err)
+			}
+		}
+		err := unit.Normalize()
+		check("unit_file", err, unit.Running, unit.Enabled)
+		err = job.Normalize()
+		check("plist", err, job.Running, job.Enabled)
+	}
+}
+
 // TestSystemdServiceDelete: with unit_file the unit goes. Without it the
 // unit stays as it is, unless its file is one tend wrote for the resource.
 func TestSystemdServiceDelete(t *testing.T) {
@@ -144,7 +185,7 @@ cat) [ `+k.hidden+` = static ] || echo '[Install]' ;;
 esac
 `)
 			s := k.s
-			s.Name = "x"
+			s.Name, s.Running = "x", new(true)
 			if err := s.Normalize(); err != nil {
 				t.Fatal(err)
 			}

@@ -26,8 +26,8 @@ type LaunchdServiceSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"The job's label, such as \"dev.example.sync\"."`
 	Plist   string `hcl:"plist,optional" json:"plist,omitempty" doc:"Content of the job's property list, as XML: /Library/LaunchDaemons/<name>.plist, or ~/Library/LaunchAgents/<name>.plist with user. Write it with plistencode, or read it with file. Its Label must be the name, and it must say what to run, in Program or ProgramArguments. Everyone on the host can read it: keep secrets out. Omit it to manage only the state of a job that something else provides: tend then leaves the file as it is, and refuses to load the job when launchd would not take the file, because another user owns it or others can write it. Taken out of the config, it leaves the file in place: when tend made the file, until the resource is removed, and when a file was there before tend, for good."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Whose job it is: a LaunchAgent of this user, which runs as them while they are logged in at the Mac. Their home directory must exist. While they are not logged in, tend writes the file, and launchd loads the job at their next login. Omit it for a LaunchDaemon, which runs as root, or as the plist's UserName, from boot on."`
-	Enabled *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Load the job at boot, or when the user logs in. It counts whatever the plist's Disabled key says. Default true."`
-	Running *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep the job loaded now. What launchd does with a loaded job is up to its plist: it keeps it running (KeepAlive), runs it once (RunAtLoad), or waits for its time, socket or path. So a job that waits for its schedule counts as running, and tend does not start it. false unloads the job, which stops it. Default true."`
+	Enabled *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Load the job at boot, or when the user logs in. It counts whatever the plist's Disabled key says. Default: the value of running."`
+	Running *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep the job loaded now. What launchd does with a loaded job is up to its plist: it keeps it running (KeepAlive), runs it once (RunAtLoad), or waits for its time, socket or path. So a job that waits for its schedule counts as running, and tend does not start it. false unloads the job, which stops it. Required without plist, and otherwise default true."`
 }
 
 func (s *LaunchdServiceSpec) Normalize() error {
@@ -45,12 +45,8 @@ func (s *LaunchdServiceSpec) Normalize() error {
 			return errors.New("user is root: omit it, for a LaunchDaemon, which runs as root")
 		}
 	}
-	t := true
-	if s.Enabled == nil {
-		s.Enabled = &t
-	}
-	if s.Running == nil {
-		s.Running = &t
+	if err := serviceState(&s.Running, &s.Enabled, "plist", s.Plist); err != nil {
+		return err
 	}
 	if s.Plist == "" {
 		return nil

@@ -19,6 +19,7 @@ file "nginx_limits" {
 
 systemd_service "nginx" {
   name         = "nginx"
+  running      = true
   restarted_by = file.nginx_limits
 }
 ```

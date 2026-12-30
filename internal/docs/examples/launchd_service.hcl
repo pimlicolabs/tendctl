@@ -24,3 +24,9 @@ launchd_service "notes" {
     StartCalendarInterval = { Hour = 9, Minute = 30 }
   })
 }
+
+# A job that an app installed: off, also after a boot.
+launchd_service "updater" {
+  name    = "com.example.updater"
+  running = false
+}

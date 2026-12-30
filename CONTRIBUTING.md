@@ -111,6 +111,9 @@ A complete list has `[]` for this (`groups = []`).
 - `doc` tags are the reference: what it is, what the default does, then "Default X." or
   "Omit it to ...". A type's doc says what removing it does.
 - An attribute the config omits, so tend does not manage it, is not observed.
+- A default is what the rest of the block makes a reader expect. Where nothing else says
+  what tend does with the thing, the attribute is required: `running` of a service without
+  its file.
 - An attribute whose desired value is not the config's alone, such as the latest commit
   of a branch or the version of an interpreter, goes in `Follows` (`Follower`), with the
   attributes that say what it follows. In `ignore_changes` it stays until one of those
