@@ -460,6 +460,11 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 		Registry: resources.Registry(),
 		Facts:    &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04", Codename: "noble", Family: "debian"}, Arch: "amd64", User: "dev", Home: "/home/dev", SELinux: "enforcing"},
 		Providers: func(p graph.Provider) (resource.Registry, error) {
+			// We supply the schema below, so a missing release pin would
+			// pass here but fail when a reader runs tend validate.
+			if p.Dir == "" && !strings.HasPrefix(file, "modules/") && (p.Version == "" || p.SHA256 == "") {
+				return nil, fmt.Errorf("pin the release with version and sha256")
+			}
 			if reg, ok := byProvider[p.Name]; ok {
 				return reg, nil
 			}

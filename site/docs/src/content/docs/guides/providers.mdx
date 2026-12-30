@@ -5,7 +5,7 @@ description: Add the resource types for Docker and PostgreSQL to a config.
 
 tend itself manages the operating system: files, packages, users, services. The
 types for software with an API or server of its own are in providers, separate
-programs that tend runs on the host. There are two:
+programs that tend runs on Linux hosts. tend publishes two providers.
 
 | Provider | Types |
 | --- | --- |
@@ -17,12 +17,14 @@ what is inside it.
 
 ## Use it in a config
 
-Declare the provider, then use its types like any other:
+This config installs PostgreSQL on Ubuntu and adds a role and a database.
+Set `APP_DB_PASSWORD` in your environment before you plan or apply it.
 
-```hcl
+```hcl title="config/main.hcl"
 provider "postgres" {
   source  = "github.com/pimlicolabs/tend-providers/postgres"
   version = "0.1.0"
+  sha256  = "e6e02b7cc1032803a8ead98b1d848a804ca45e066289021ede6fbaeac0297fcb"
 }
 
 apt_package "postgresql" {
@@ -47,24 +49,18 @@ postgres_database "app" {
 }
 ```
 
-A provider runs as root on your hosts, so the config also says which files it trusts: it
-needs the hash of the release. Without it, `tend validate` says what to add:
+A provider runs as root on your hosts. Copy its whole `provider` block from a
+[release you trust](https://github.com/pimlicolabs/tend-providers/releases).
+The `sha256` pins that release's `SHA256SUMS` file, which covers both providers
+and both Linux architectures. If you leave it out, `tend validate` stops and
+prints the hash it found.
 
-```text wrap
-Error: provider postgres: it has no sha256, which makes sure that tend always gets the same release. If you trust this one, add
-  sha256 = "3f1c…"
-```
+Run `tend validate -c config/` to check the config. The machine running tend
+downloads the schema and caches it. When you plan, tend fetches the binary for
+the host and copies it there. The host needs no access to GitHub.
 
-One hash is enough for every platform. The page of each
-[release](https://github.com/pimlicolabs/tend-providers/releases) has the whole blocks to
-copy. All of tend's own providers are in each of its releases, so those of one version
-have the same hash.
-To upgrade a provider, change `version` and `sha256` together. Upgrading tend leaves your
-providers as they are.
-
-There is nothing to install. The machine that you run tend on downloads the release once,
-keeps it in its cache, and copies the provider to the hosts, as it does with tend itself.
-The hosts need no access to GitHub.
+To upgrade a provider, change `version` and `sha256` together. Upgrading tend
+leaves your providers as they are.
 
 One apply can install the server and create the role and its database. While
 PostgreSQL or Docker is not running, the plan shows everything in it as new, and says
@@ -97,12 +93,13 @@ GH_TOKEN=$(gh auth token) tend plan -c config/ --host you@server
 The token stays on the machine that you run tend on. For a private release elsewhere,
 download its files, and name their directory as the source.
 
-**A provider that you build.** `--provider name=directory` uses a build of your own in
-place of the release that the config declares, for that one command:
+**A provider that you build.** `--provider name=directory` uses a local build for
+one command. With a [checkout of tend](https://github.com/pimlicolabs/tendctl)
+in `tendctl/` next to `config/`, try the PostgreSQL provider locally.
 
 ```sh
-tendctl/scripts/build-provider postgres ./tend-postgres
-tend plan -c config/ --provider postgres=./tend-postgres --host you@server
+tendctl/scripts/build-provider postgres "$PWD/tend-postgres"
+tend validate -c config/ --provider postgres=./tend-postgres
 ```
 
 [Write a provider](/docs/sdk/providers/) says how to make one.

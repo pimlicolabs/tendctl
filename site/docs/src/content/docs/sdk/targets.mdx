@@ -64,8 +64,8 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o bin/tend-darwin-arm64 github.
 ```
 
 The first line is needed once. It records the command in `go.mod`, where `go mod tidy`
-leaves it. [Releases](https://github.com/pimlicolabs/tendctl/releases) have
-`tend-linux-amd64` and `tend-linux-arm64` ready to download, and nothing for a Mac.
+leaves it. You can also [download binaries](/docs/install/) for the platforms
+your release includes.
 
 **The agent must be of the same version as the SDK in your `go.mod`.** The two exchange
 graphs and plans, and nothing checks that they agree: an older agent can miss a part of a

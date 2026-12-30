@@ -13,14 +13,44 @@ services — and runs on the host itself.
 
 Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
 9 and 10, AlmaLinux and Rocky Linux 8 to 10; and macOS, tested on version 27 on
-Apple silicon. The [guide for Macs](site/docs/src/content/docs/guides/macos.mdx)
+Apple silicon. The [guide for Macs](https://tendctl.dev/docs/guides/macos/)
 says what works there.
+
+## Install
+
+Install the `tend` CLI on your machine. It copies a binary to remote hosts
+over SSH.
+
+**Linux and macOS** (x86-64 or ARM64)
+
+```sh
+curl -fsSL https://tendctl.dev/docs/install.sh | sh
+```
+
+The [installer](site/docs/public/install.sh) detects your OS and CPU, verifies
+the release checksum and installs to `~/.local/bin`. If needed, add it to your
+shell's path with `export PATH="$HOME/.local/bin:$PATH"`.
+
+**Homebrew** (macOS or Linux)
+
+```sh
+brew install pimlicolabs/tap/tend
+```
+
+Run `tend --version`, then follow the [quickstart](https://tendctl.dev/docs/quickstart/)
+to validate your first config without a host. For manual downloads, pinned
+versions or a [different target platform](https://tendctl.dev/docs/install/#another-platform),
+see the [installation guide](https://tendctl.dev/docs/install/).
+
+## Use tend
+
+With a config and a test host of your own, preview the changes before applying.
 
 ```sh
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
 tend apply -c config/ --host dev@my-server     # plan, ask, apply
 tend apply -f fleet.hcl                        # the same for every host of a file, asking once
-sudo tend apply -c config/                     # the machine you are on
+sudo "$(command -v tend)" apply -c config/     # the machine you are on
 ```
 
 ## Configs
@@ -32,14 +62,20 @@ directory without any is an error: an empty config is an empty `main.hcl`.
 ```hcl
 variable "domain" {}
 
+apt_package "caddy" {
+  name = "caddy"
+}
+
 file "caddyfile" {
-  path    = "/etc/caddy/Caddyfile"
-  content = templatefile("Caddyfile.tmpl", { domain = var.domain })
+  path       = "/etc/caddy/Caddyfile"
+  content    = "${var.domain} {\n  reverse_proxy :8099\n}\n"
+  depends_on = apt_package.caddy
 }
 
 systemd_service "caddy" {
   name         = "caddy"
   running      = true
+  depends_on   = apt_package.caddy
   restarted_by = file.caddyfile # restart when the Caddyfile changes
 }
 
@@ -108,12 +144,14 @@ directory "data" {
 - A `provider` block adds the types of a provider, a separate program that tend
   downloads from the `source` in the block: a GitHub repository, any other server, or
   a directory. tend has two of its own, for Docker and PostgreSQL, released together
-  in `pimlicolabs/tend-providers` and built from this repository. `scripts/build-provider docker ./tend-docker` builds
+  in [tend-providers](https://github.com/pimlicolabs/tend-providers/releases)
+  and built from this repository. `scripts/build-provider docker ./tend-docker` builds
   one, and `--provider docker=./tend-docker` tries it in place of the release.
 
-The [documentation](site/docs/src/content/docs), served at `/docs/` on the
-site, has guides and a reference of every resource type, meta-argument, host
-fact, function and command. `tend schema` prints the resource types as JSON.
+The [documentation](https://tendctl.dev/docs/) covers every resource type,
+meta-argument, host fact, function and command. `tend schema` prints the
+resource types as JSON. See [tend-examples](https://github.com/pimlicolabs/tend-examples)
+for complete setups with Terraform, fleet files and verification scripts.
 
 ## Fleets
 
@@ -155,8 +193,8 @@ order, and nothing about a fleet is stored: the state of each host stays on it.
 
 ## How it works
 
-The controller (your machine, CI, or a program of yours) copies its own binary to
-the host, collects the host's facts with it, and evaluates the config into a JSON
+The controller (your machine, CI, or a program of yours) sends the host a binary
+for its platform, collects the host's facts, and evaluates the config into a JSON
 graph. Then it runs the binary on the host as an agent, as root (via `sudo`, with
 the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
@@ -277,9 +315,9 @@ scripts/       the runner of the e2e tests, and building providers
 The SDK is the product: everything the CLI does to a host is a call into
 `pkg/`. What is the CLI's own is in `internal/cli`: flags, how a plan is printed,
 reading a saved plan, `tend fmt` and `tend test`. The
-[guide of the Go SDK](site/docs/src/content/docs/sdk/index.mdx) shows how to
+[guide of the Go SDK](https://tendctl.dev/docs/sdk/) shows how to
 use the packages from a program, and
-[its reference](site/docs/src/content/docs/reference/go/index.mdx) has
+[its reference](https://tendctl.dev/docs/reference/go/) has
 everything that they export.
 
 ## Building
@@ -296,14 +334,14 @@ the binary, such as for a Mac with Apple silicon:
 
 ```sh
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
-tend plan --host user@mac --agent-binary darwin/arm64=./tend-darwin-arm64
+bin/tend plan -c config/ --host user@mac --agent-binary darwin/arm64=./tend-darwin-arm64
 ```
 
 ## Testing
 
 ```sh
 go test ./...                          # unit tests
-tend test -c examples/basic            # a config: apply in a container, then require an empty plan
+bin/tend test -c examples/basic        # a config: apply in a container, then require an empty plan
 go run ./scripts/e2e affected          # the e2e tests that your change needs: up to 12 minutes
 go run ./scripts/e2e                   # all of them: about 20 minutes and $2.50
 ```
@@ -333,8 +371,13 @@ description or example, or a config in the documentation does not load.
 Run the e2e tests on the commit first, with `go run ./scripts/e2e -on all`, which
 is red for a flaky test too, and with `TEND_E2E_MAC` set: nothing runs them for you.
 Then push a tag such as `v0.1.0`. GitHub runs the lint, the unit tests and the
-website's build, and publishes static binaries, `tend-linux-amd64` and
-`tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
+website's build, then publishes Linux and macOS binaries for amd64 and
+arm64 to the GitHub release. Each `tend-<os>-<arch>` has a matching
+`.sha256` file for the installer. `SHA256SUMS` lists all four checksums.
+
+After publishing, update the version and source archive checksum in
+[the Homebrew formula](https://github.com/pimlicolabs/homebrew-tap/blob/main/Formula/tend.rb).
+Check the new formula with `brew test pimlicolabs/tap/tend`.
 
 ## License
 

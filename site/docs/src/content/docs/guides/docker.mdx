@@ -3,8 +3,9 @@ title: Docker
 description: Run Compose projects and containers, and see in the plan what a change does to them.
 ---
 
-The types for Docker are in the `docker` [provider](/docs/guides/providers/), which a
-config declares with the `sha256` of its release: `tend validate` says what that is.
+The `docker` [provider](/docs/guides/providers/) manages Docker on Linux hosts.
+The Compose and container examples each declare the provider. If you use
+them together, keep just one `provider "docker"` block.
 
 ## Install Docker
 
@@ -28,12 +29,14 @@ apply installs Docker and starts them.
 
 ## Run a Compose project
 
-Write the compose file with a `file`, and refer to it:
+Put `compose.yaml` and `nginx.conf` next to your HCL file. These `file`
+resources copy them to the host for Compose to use.
 
 ```hcl
 provider "docker" {
   source  = "github.com/pimlicolabs/tend-providers/docker"
   version = "0.1.0"
+  sha256  = "e6e02b7cc1032803a8ead98b1d848a804ca45e066289021ede6fbaeac0297fcb"
 }
 
 directory "app" {
@@ -87,13 +90,14 @@ tend writes. Such a change makes all the project's containers again.
 
 ## Run a single container
 
-[`docker_container`](/docs/reference/resources/docker_container/) takes what
-`docker run` does:
+This [`docker_container`](/docs/reference/resources/docker_container/) runs
+PostgreSQL. Set `APP_DB_PASSWORD` in your environment before you plan or apply.
 
 ```hcl
 provider "docker" {
   source  = "github.com/pimlicolabs/tend-providers/docker"
   version = "0.1.0"
+  sha256  = "e6e02b7cc1032803a8ead98b1d848a804ca45e066289021ede6fbaeac0297fcb"
 }
 
 docker_volume "pgdata" {

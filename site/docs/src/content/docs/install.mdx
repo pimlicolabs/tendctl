@@ -1,0 +1,178 @@
+---
+title: Install tend
+description: Install the tend CLI on Linux or macOS, verify the download, and get a matching binary for Docker or SSH.
+---
+
+Install `tend` on the machine where you run commands. For a remote host you
+need SSH access and either root or `sudo` there. tend copies a binary over SSH
+when it needs one. There is no service to set up.
+
+## Linux and macOS
+
+Run this as your usual user. The same command works on Linux (x86-64 or
+ARM64) and Macs (Apple silicon or Intel). You need `curl`.
+
+```sh
+curl -fsSL https://tendctl.dev/docs/install.sh | sh
+```
+
+The [installer](/docs/install.sh) picks the latest binary for your OS and CPU,
+checks it against the release's matching `.sha256` file and installs it as
+`~/.local/bin/tend`. It leaves your shell settings alone. If the installer
+asks you to put that directory on `PATH`, run this now and add it to
+`~/.bashrc` or `~/.zshrc` for new terminals.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+For a specific release (v0.5.0 or later) or a different destination, set the
+variables on `sh`. In CI, download the script first so a failed download
+stops the install.
+
+```sh
+curl -fsSLo install.sh https://tendctl.dev/docs/install.sh &&
+  TEND_VERSION=v0.5.0 TEND_INSTALL_DIR="$HOME/.local/bin" sh install.sh
+```
+
+## Homebrew on macOS or Linux
+
+With [Homebrew](https://brew.sh/) installed, run
+
+```sh
+brew install pimlicolabs/tap/tend
+```
+
+Homebrew builds the tagged release from source and handles the Go dependency.
+
+## Check the installation
+
+```sh
+command -v tend
+tend --version
+tend --help
+```
+
+The first command shows which copy your shell finds. The second prints the
+release, for example `tend version v0.5.0`. You can now
+[validate your first config](/docs/quickstart/) without Docker, SSH or root.
+To manage a Linux host or run `tend test` from a Mac, also get a
+[Linux agent](#another-platform).
+
+## Supported hosts
+
+- Ubuntu 22.04 and later, or Debian 13
+- Fedora 44 and later, or CentOS Stream 9 and 10
+- AlmaLinux or Rocky Linux 8 to 10
+- [macOS](/docs/guides/macos/), tested on version 27 on Apple silicon
+
+## Another platform
+
+When your CLI and the target have the same OS and CPU architecture, tend copies
+itself. Otherwise, give it a binary for the **target**, built from the **same
+release**. This also applies to Docker containers.
+
+| Target | Platform | Binary |
+| --- | --- | --- |
+| Linux on x86-64 | `linux/amd64` | `tend-linux-amd64` |
+| Linux on 64-bit ARM | `linux/arm64` | `tend-linux-arm64` |
+| Apple silicon Mac | `darwin/arm64` | `tend-darwin-arm64` |
+| Intel Mac | `darwin/amd64` | `tend-darwin-amd64` |
+
+On your own machine, run the installer with `--agent`. It reads `tend --version`,
+verifies the matching download and writes it to the current directory.
+For example, to plan against an x86-64 Linux server from a Mac, run
+
+```sh
+curl -fsSL https://tendctl.dev/docs/install.sh | sh -s -- --agent linux/amd64
+tend plan -c config/ --host you@server --agent-binary linux/amd64=./tend-linux-amd64
+```
+
+Pass the same flag to `apply`. For [fleets](/docs/guides/fleets/), repeat
+`--agent-binary` once per additional platform. Fetch the binaries again when
+you upgrade the CLI.
+
+Docker on Apple silicon usually runs Linux ARM containers. To try the
+[quickstart](/docs/quickstart/) there, run
+
+```sh
+curl -fsSL https://tendctl.dev/docs/install.sh | sh -s -- --agent linux/arm64
+tend test -c config/ --agent-binary linux/arm64=./tend-linux-arm64
+```
+
+If you see `the host is linux/amd64`, use `amd64` in both commands instead.
+If `tend --version` says `dev`, build both the CLI and agent from the same
+checkout.
+
+## Manual install
+
+Choose a [release](https://github.com/pimlicolabs/tendctl/releases) from
+v0.5.0 onward. Start in an empty directory and use the commands for your OS.
+Each download has a matching `.sha256` file.
+
+**Linux** — for ARM64, change `file` to `tend-linux-arm64`.
+
+```sh
+version=v0.5.0
+file=tend-linux-amd64
+url="https://github.com/pimlicolabs/tendctl/releases/download/$version"
+curl -fsSLO "$url/$file" &&
+  curl -fsSLO "$url/$file.sha256" &&
+  sha256sum -c "$file.sha256" &&
+  install -Dm755 "$file" "$HOME/.local/bin/tend"
+```
+
+**macOS** — for an Intel Mac, change `file` to `tend-darwin-amd64`.
+
+```sh
+version=v0.5.0
+file=tend-darwin-arm64
+url="https://github.com/pimlicolabs/tendctl/releases/download/$version"
+curl -fsSLO "$url/$file" &&
+  curl -fsSLO "$url/$file.sha256" &&
+  shasum -a 256 -c "$file.sha256" &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 "$file" "$HOME/.local/bin/tend"
+```
+
+## Build from source
+
+With Git and [Go](https://go.dev/doc/install) installed, check out a release.
+Its `go.mod` lists the required Go version. Disable cgo so the binary also
+works on hosts with different system libraries.
+
+```sh
+version=v0.5.0
+git clone --depth 1 --branch "$version" https://github.com/pimlicolabs/tendctl.git
+cd tendctl
+mkdir -p "$HOME/.local/bin"
+CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$version" \
+  -o "$HOME/.local/bin/tend" ./cmd/tend
+"$HOME/.local/bin/tend" --version
+```
+
+Add `$HOME/.local/bin` to your [PATH](#linux-and-macos). To build a separate agent
+for an Apple silicon Mac from the same checkout, run
+
+```sh
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-X main.version=$version" \
+  -o tend-darwin-arm64 ./cmd/tend
+```
+
+Use `--agent-binary darwin/arm64=./tend-darwin-arm64` when
+[connecting to the Mac](/docs/guides/macos/#two-ways-in). For Intel, change
+`arm64` to `amd64` throughout.
+
+## Upgrade or uninstall
+
+tend is alpha software. Check the [release notes](https://github.com/pimlicolabs/tendctl/releases)
+for changes to the config language, state and CLI. Try the upgrade on a host you
+can rebuild, then update everyone who manages the same hosts, including CI.
+An older version may misinterpret newer state.
+
+- With Homebrew, run `brew upgrade pimlicolabs/tap/tend` or
+  `brew uninstall pimlicolabs/tap/tend`.
+- With the installer, rerun it to upgrade. To uninstall a default install,
+  remove `~/.local/bin/tend`.
+
+Removing the CLI leaves the hosts and [their state](/docs/how-it-works/) intact.

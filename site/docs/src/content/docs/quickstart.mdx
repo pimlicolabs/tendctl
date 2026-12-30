@@ -1,43 +1,22 @@
 ---
 title: Quickstart
-description: Install tend, then plan and apply a first config.
+description: Validate a config, try it in Docker, then plan and apply it on a test host.
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
-You need a Linux machine or a Mac to run tend on, and Docker to try a config without
-touching a real host. The hosts tend manages need SSH, and `sudo` unless you
-log in as root. They can run:
-
-- Ubuntu 22.04 and later, or Debian 13
-- Fedora 44 and later, or CentOS Stream 9 and 10
-- AlmaLinux or Rocky Linux 8 to 10
-- macOS, tested on version 27 on Apple silicon: [Macs](/docs/guides/macos/) has a guide of its own
-
 ## Install
 
-Every release has static binaries for `linux/amd64` and `linux/arm64`:
-
-```sh
-curl -fsSLo tend https://github.com/pimlicolabs/tendctl/releases/latest/download/tend-linux-amd64
-chmod +x tend
-sudo mv tend /usr/local/bin/
-```
-
-`SHA256SUMS`, next to the binaries in the release, has their checksums.
-
-:::note[Running tend on a Mac]
-Releases have no macOS binary. [Build one](/docs/guides/macos/#get-tend-for-a-mac), and
-for a Linux host pass the Linux binary to run there with
-`--agent-binary linux/amd64=./tend-linux-amd64`. `tend test` needs one too, for the
-platform of Docker's containers: `linux/arm64` on Apple silicon.
-:::
+[Install tend](/docs/install/) on your Linux machine or Mac. Start with
+`tend --version`. You can check the config below with just the CLI. Docker
+and an SSH host are optional.
 
 ## Apply a first config
 
 <Steps>
 
-1. Create a directory with one file:
+1. In a new working directory, run `mkdir config`. Save this as
+   `config/main.hcl`.
 
    ```hcl title="config/main.hcl"
    variable "greeting" {
@@ -45,11 +24,11 @@ platform of Docker's containers: `linux/arm64` on Apple silicon.
    }
 
    directory "app" {
-     path = "/opt/app"
+     path = "/opt/tend-demo"
    }
 
-   file "motd" {
-     path    = "/etc/motd"
+   file "greeting" {
+     path    = "${directory.app.path}/greeting.txt"
      content = "${var.greeting}\n"
    }
 
@@ -59,18 +38,39 @@ platform of Docker's containers: `linux/arm64` on Apple silicon.
    }
    ```
 
-   `file.config` uses `directory.app.path`, so tend creates the directory first.
+   Both files refer to `directory.app.path`, so tend creates the directory first.
 
-2. Test it in a throwaway container:
+2. Check the config without accessing a host.
+
+   ```sh
+   tend validate -c config/
+   ```
+
+   You should see `The config is valid.`
+
+3. If you have Docker, try it in a throwaway Ubuntu container. On macOS, use
+   [the command with a Linux agent](/docs/install/#another-platform). On Linux
+   with Docker running on the same architecture, run
 
    ```sh
    tend test -c config/
    ```
 
-   This applies the config in a new Ubuntu container, then checks that a second
-   plan is empty.
+   Look for `Pass: applied, and a second plan is empty.` The container is
+   removed automatically. You can stop here without changing any real host.
 
-3. See what it would do to a real host:
+4. To try SSH, pick a fresh host you can rebuild and replace `you@server` with
+   its SSH destination. The account needs root or `sudo` access. If the host
+   [runs on another platform](/docs/install/#another-platform), include
+   `--agent-binary` in both commands.
+
+   :::caution[Use a test host]
+   tend treats the config as the complete list of resources you want it to
+   manage. Applying this example alone to a host already managed by tend can
+   remove resources from a previous config.
+   :::
+
+   Preview the changes first.
 
    ```sh
    tend plan -c config/ --host you@server
@@ -78,9 +78,9 @@ platform of Docker's containers: `linux/arm64` on Apple silicon.
 
    ```text
    Changes:
-     + directory.app (/opt/app)
-     + file.motd (/etc/motd)
-     + file.config (/opt/app/config.txt)
+     + directory.app (/opt/tend-demo)
+     + file.greeting (/opt/tend-demo/greeting.txt)
+     + file.config (/opt/tend-demo/config.txt)
 
    Plan: 3 to create.
    ```
@@ -88,7 +88,8 @@ platform of Docker's containers: `linux/arm64` on Apple silicon.
    If `sudo` asks for a password on the host, put it in `TEND_SUDO_PASSWORD`.
    Without `--host`, tend manages [the machine it runs on](#manage-the-machine-you-are-on).
 
-4. Apply it. tend shows the plan again and asks before it changes anything:
+5. Check that the plan only adds the demo directory and its files. Apply the
+   config and confirm the plan when prompted.
 
    ```sh
    tend apply -c config/ --host you@server
@@ -98,16 +99,17 @@ platform of Docker's containers: `linux/arm64` on Apple silicon.
 
 ## Change something by hand
 
-Edit `/etc/motd` on the host, then plan again. tend lists the edit, and what it
-would do about it:
+On the host, replace the contents of `/opt/tend-demo/greeting.txt` with
+`Edited by hand.` followed by a newline. Plan again. tend shows the edit and
+what it would do about it.
 
 ```text
 Changed outside tend since the last apply:
-  ~ file.motd (/etc/motd)
+  ~ file.greeting (/opt/tend-demo/greeting.txt)
       sha256: "8cd1838f…" → "955722e1…"
 
 Changes:
-  ~ file.motd (/etc/motd)
+  ~ file.greeting (/opt/tend-demo/greeting.txt)
       sha256: "955722e1…" → "8cd1838f…"
         @@ -1 +1 @@
         -Edited by hand.
@@ -124,7 +126,7 @@ Delete the `file "config"` block and plan once more:
 
 ```text
 Changes:
-  - file.config (/opt/app/config.txt), owned: deleted
+  - file.config (/opt/tend-demo/config.txt), owned: deleted
 
 Plan: 1 to delete.
 ```
@@ -139,18 +141,14 @@ Leave out `--host`, and tend manages the machine it runs on, with no SSH. Run it
 with `sudo`, for a plan too:
 
 ```sh
-sudo tend plan -c config/
-sudo tend apply -c config/
+sudo "$(command -v tend)" plan -c config/
+sudo "$(command -v tend)" apply -c config/
 ```
 
-`host.user`, `host.group` and `host.home` are still yours, not root's. Two things depend on how
-`sudo` is set up:
-
-- It usually drops your environment variables, so a `TEND_VAR_<name>`, or one that
-  the config reads with `env`, does not reach tend. Pass a variable with `--var`,
-  or keep it with `sudo --preserve-env=TEND_VAR_greeting tend plan -c config/`.
-- On AlmaLinux and others of its family, it may not look in `/usr/local/bin`, and
-  says `tend: command not found`. Run `sudo "$(command -v tend)" plan -c config/`.
+`command -v tend` finds the binary before `sudo` changes your `PATH`.
+`host.user`, `host.group` and `host.home` still refer to you. Since `sudo` usually
+drops environment variables, pass inputs with `--var`, or preserve the variables
+your config needs with `sudo --preserve-env=TEND_VAR_greeting` on Linux.
 
 The state is in `/var/lib/tend`, as when tend comes over SSH, so you can apply on
 the machine itself one day and with `--host` from another the next.
@@ -160,6 +158,8 @@ runs on: each of its hosts is reached over SSH or is a container.
 
 ## Next steps
 
+- [Complete examples](https://github.com/pimlicolabs/tend-examples) include
+  working fleets for PostgreSQL replication, WireGuard and k3s.
 - [Writing configs](/docs/guides/writing-configs/) covers inputs, templates, and
   repeating or skipping resources.
 - [Existing hosts](/docs/guides/existing-hosts/) brings a server that is already

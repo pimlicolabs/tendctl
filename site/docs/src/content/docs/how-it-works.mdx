@@ -6,8 +6,9 @@ description: State, ownership and drift, and what happens when tend runs.
 ## A run, step by step
 
 1. **Copy itself over and read the facts.** tend connects to the host over SSH, or
-   enters a Docker container, and copies its binary there, unless an earlier run
-   did. The binary reads the [host's facts](/docs/reference/facts/). On the local
+   enters a Docker container, and copies a [binary for that
+   platform](/docs/install/#another-platform) there unless an earlier run did.
+   The binary reads the [host's facts](/docs/reference/facts/). On the local
    machine there is nothing to copy.
 2. **Evaluate the config.** The HCL becomes a graph of resources. This happens
    on your machine, so variables, templates and environment variables are read
