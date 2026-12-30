@@ -36,7 +36,7 @@ func SelfBinary(binaries map[string]string) AgentBinary
 
 `SelfBinary` returns an [`AgentBinary`](/docs/reference/go/target/#agentbinary) that gives the file that binaries has for a host, by `"<goos>/<goarch>"`, such as `"linux/arm64"`, and the running executable for a host of this machine's system and architecture that binaries does not have.
 
-The running executable must then be an agent itself, as tend is: Remote starts it on the host as `"<binary> agent facts"` and as `"<binary> agent <command> --input <file>"`, which package agent answers. Nothing checks that it is one.
+The running executable must then be an agent itself, as tend is: Remote starts it on the host as `"<binary> agent facts"` and as `"<binary> agent <command> --input <file> --state <name>"`, which package agent answers. Nothing checks that it is one.
 
 ## Types
 
@@ -95,6 +95,7 @@ String implements Transport: `"container <name>"`.
 
 ```go wrap
 type Local struct {
+	State     string
 	StateDir  string
 	Providers *provider.Releases
 	Reveal    bool
@@ -107,9 +108,17 @@ Plan, Apply and Import give this process the environment of a run ([`hostenv.Set
 
 <Attribute type="string">
 
+#### `Local.State`
+
+State selects a state on the host. Empty means `"default"`.
+
+</Attribute>
+
+<Attribute type="string">
+
 #### `Local.StateDir`
 
-`StateDir` defaults to [`state.DefaultDir`](/docs/reference/go/state/#defaultdir).
+`StateDir` is the root shared by all states. It defaults to [`state.DefaultDir`](/docs/reference/go/state/#defaultdir).
 
 </Attribute>
 
@@ -173,6 +182,7 @@ Plan implements Target.
 
 ```go wrap
 type Remote struct {
+	State        string
 	Transport    Transport
 	Binary       AgentBinary
 	SudoPassword string
@@ -186,6 +196,14 @@ type Remote struct {
 Remote manages a host through a transport: it copies the tend binary to the host and runs it there as an agent, as root.
 
 The first call connects, finds out what the host is and copies the binary, which stays on the host in `~/.cache/tend` of the login user, under a name made of its hash. Later calls use that, so one Remote serves all calls for its host.
+
+<Attribute type="string">
+
+#### `Remote.State`
+
+State selects a state on the host. Empty means `"default"`.
+
+</Attribute>
 
 <Attribute type="Transport">
 

@@ -860,6 +860,16 @@ func TestApplySavedHosts(t *testing.T) {
 	if want := "a, c:\n  No changes: the host matches the config.\n\nFleet: 2 hosts match their config.\n"; err != nil || out != want {
 		t.Errorf("%v: %s", err, out)
 	}
+	// Even a plan with nothing to do belongs to the state it was made for.
+	apps := save(`{"hosts": [{"name": "a", "plan": {"state": "apps", "drift": [], "changes": []}}]}`)
+	out, _, err = runTend(t, "apply", "-f", path, "--plan", apps)
+	if e, ok := errors.AsType[*exitError](err); !ok || e.code != exitPlanChanged || !strings.Contains(out, `plan is for state "apps"`) {
+		t.Errorf("%v: %s", err, out)
+	}
+	out, _, err = runTend(t, "apply", "-f", path, "--plan", apps, "--state", "apps")
+	if err != nil || !strings.Contains(out, "State: apps") {
+		t.Errorf("%v: %s", err, out)
+	}
 	out, _, err = runTend(t, "apply", "-f", path, "--plan", both, "--on", "a, b")
 	ee, ok := errors.AsType[*exitError](err)
 	if want := "a:\n  No changes: the host matches the config.\n\nb:\n  Error: it is not in the saved plan\n\nFleet: 1 host matches its config, 1 failed.\n"; !ok || ee.code != 1 || out != want {

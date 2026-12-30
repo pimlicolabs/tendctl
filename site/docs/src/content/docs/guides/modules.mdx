@@ -348,7 +348,8 @@ tend test -c config/modules/site \
 ```
 
 Use a container or a spare host for this. What `-c` names is all that tend should
-manage there, so on a host with another config, the plan removes the rest.
+manage in the [selected state](/docs/how-it-works/#named-states), so using
+another config's state can remove its resources.
 
 `tend validate -c config/` also checks the modules that the config calls. `tend
 fmt` formats only the directories that `-c` names, so name each module:

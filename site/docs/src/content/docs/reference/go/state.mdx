@@ -18,6 +18,14 @@ Package state stores what tend has done to a host: which resources it manages, w
 
 ## Constants
 
+### `DefaultName`
+
+```go wrap
+const DefaultName = "default"
+```
+
+`DefaultName` selects the state directly in the host's state directory.
+
 ### `Version`
 
 ```go wrap
@@ -34,7 +42,25 @@ Version is the state format version. A different version is refused.
 var DefaultDir = "/var/lib/tend"
 ```
 
-`DefaultDir` is where state, the lock and type data live on a host. Only the linker sets another: the e2e tests' tend for the Mac has one of its own (`e2e/mac.StateDir`).
+`DefaultDir` is the root of all states and their lock on a host. Only the linker sets another: the e2e tests' tend for the Mac has one of its own (`e2e/mac.StateDir`).
+
+## Functions
+
+### `NewStore`
+
+```go wrap
+func NewStore(root, name string) (Store, error)
+```
+
+`NewStore` selects a state under root. An empty root means [`DefaultDir`](/docs/reference/go/state/#defaultdir). The default state (name `""` or `"default"`) lives directly in root, and all states under root use its lock.
+
+### `ValidateName`
+
+```go wrap
+func ValidateName(name string) error
+```
+
+`ValidateName` checks an explicit state name, including one from `--state`.
 
 ## Types
 
@@ -236,7 +262,7 @@ type State struct {
 }
 ```
 
-State is the full state of one host.
+State is the full record of one state on a host.
 
 <Attribute type="int">
 
@@ -315,10 +341,19 @@ Settle notes that nothing is owed to a resource, `"<type> <id>"`, any more. The 
 ```go wrap
 type Store struct {
 	Dir string
+	// contains filtered or unexported fields
 }
 ```
 
 Store reads and writes the state in one directory: `state.json`, the whole state, and `state.journal`, the changes committed since `state.json` was written, one JSON line each.
+
+<Attribute type="string">
+
+#### `Store.Dir`
+
+Dir holds this state's records, provider binaries and resource data.
+
+</Attribute>
 
 #### `Store.Commit`
 
@@ -359,6 +394,14 @@ func (s Store) Lock() (unlock func(), err error)
 ```
 
 Lock takes the host-wide lock, so only one tend run changes a host at a time. It fails at once instead of waiting if another run holds it.
+
+#### `Store.Name`
+
+```go wrap
+func (s Store) Name() string
+```
+
+Name identifies the state in a saved plan. It is empty for the default state.
 
 #### `Store.Save`
 

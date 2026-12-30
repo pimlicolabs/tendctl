@@ -6,6 +6,7 @@ package state
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,16 +14,32 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"syscall"
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// DefaultDir is where state, the lock and type data live on a host. Only the
+// DefaultDir is the root of all states and their lock on a host. Only the
 // linker sets another: the e2e tests' tend for the Mac has one of its own
 // (e2e/mac.StateDir).
 var DefaultDir = "/var/lib/tend"
+
+// DefaultName selects the state directly in the host's state directory.
+const DefaultName = "default"
+
+// A name is one path component. Keep it lowercase so that names also refer
+// to distinct directories on case-insensitive filesystems.
+var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,254}$`)
+
+// ValidateName checks an explicit state name, including one from --state.
+func ValidateName(name string) error {
+	if !validName.MatchString(name) {
+		return fmt.Errorf("invalid state name %q: use 1 to 255 lowercase letters, digits, underscores or hyphens, starting with a letter or digit", name)
+	}
+	return nil
+}
 
 // Version is the state format version. A different version is refused.
 const Version = 1
@@ -96,7 +113,7 @@ type Owed struct {
 	Since time.Time `json:"since"`
 }
 
-// State is the full state of one host.
+// State is the full record of one state on a host.
 type State struct {
 	Version int `json:"version"`
 	// Serial increases with every save and every commit.
@@ -185,8 +202,28 @@ func (st *State) Settle(to string) {
 // state, and state.journal, the changes committed since state.json was
 // written, one JSON line each.
 type Store struct {
-	Dir string
+	// Dir holds this state's records, provider binaries and resource data.
+	Dir  string
+	root string
+	name string
 }
+
+// NewStore selects a state under root. An empty root means DefaultDir.
+// The default state (name "" or "default") lives directly in root, and all
+// states under root use its lock.
+func NewStore(root, name string) (Store, error) {
+	root = cmp.Or(root, DefaultDir)
+	if name == "" || name == DefaultName {
+		return Store{Dir: root}, nil
+	}
+	if err := ValidateName(name); err != nil {
+		return Store{}, err
+	}
+	return Store{Dir: filepath.Join(root, "states", name), root: root, name: name}, nil
+}
+
+// Name identifies the state in a saved plan. It is empty for the default state.
+func (s Store) Name() string { return s.name }
 
 func (s Store) path() string { return filepath.Join(s.Dir, "state.json") }
 
@@ -391,7 +428,7 @@ func (s Store) Lock() (unlock func(), err error) {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state dir: %w", needsRoot(err))
 	}
-	f, err := os.OpenFile(filepath.Join(s.Dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(cmp.Or(s.root, s.Dir), "lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock: %w", needsRoot(err))
 	}

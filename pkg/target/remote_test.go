@@ -81,6 +81,15 @@ func (s *shell) cached(t *testing.T) []string {
 
 var errStop = errors.New("stop now")
 
+// The state name becomes an argument of the remote shell command. Check it
+// before opening the transport, also for callers that don't use the CLI.
+func TestRemoteStateName(t *testing.T) {
+	r := &Remote{State: "not a name"}
+	if _, err := r.Plan(t.Context(), &graph.Graph{}); err == nil || !strings.Contains(err.Error(), "invalid state name") {
+		t.Fatalf("Plan: %v", err)
+	}
+}
+
 // TestAgentStopped ends the context of a run whose agent has started.
 func TestAgentStopped(t *testing.T) {
 	defer func(d time.Duration) { stopTimeout = d }(stopTimeout)

@@ -23,6 +23,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
@@ -98,6 +99,7 @@ type flags struct {
 	host      string
 	sshOpts   []string
 	container string
+	state     string
 	stateDir  string
 	agentBins []string
 	providers []string
@@ -129,8 +131,15 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.host, "host", "", "manage a host over SSH (an ssh destination: host, user@host or a config alias)")
 	cmd.Flags().StringArrayVar(&f.sshOpts, "ssh-option", nil, "extra ssh argument, such as --ssh-option=-p --ssh-option=2222 (with a fleet file, relative paths start in the directory of that file)")
 	cmd.Flags().StringVar(&f.container, "container", "", "manage a running Docker container")
-	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run, not one with --host, --container or a fleet file (default /var/lib/tend)")
+	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "root directory for all states and their lock on a local run only (default /var/lib/tend)")
 	f.addAgentBinary(cmd)
+}
+
+func addState(cmd *cobra.Command, name *string) {
+	cmd.Flags().StringVar(name, "state", state.DefaultName, "name of the state to use on each host")
+	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
+		return state.ValidateName(*name)
+	}
 }
 
 func (f *flags) addAgentBinary(cmd *cobra.Command) {
@@ -231,6 +240,7 @@ func (f *flags) target() (target.Target, error) {
 		return nil, errors.New("--host and --container cannot be used together")
 	case f.host != "":
 		return &target.Remote{
+			State:        f.state,
 			Transport:    &target.SSH{Destination: f.host, Options: f.sshOpts},
 			Binary:       binary,
 			SudoPassword: os.Getenv("TEND_SUDO_PASSWORD"),
@@ -238,7 +248,7 @@ func (f *flags) target() (target.Target, error) {
 			Reveal:       f.reveal,
 		}, nil
 	case f.container != "":
-		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: binary, Providers: providers, Reveal: f.reveal}, nil
+		return &target.Remote{State: f.state, Transport: &target.Docker{Container: f.container}, Binary: binary, Providers: providers, Reveal: f.reveal}, nil
 	case f.one != nil:
 		t, err := f.one.Target(f.fleetOptions(binary, providers))
 		if err != nil {
@@ -246,7 +256,7 @@ func (f *flags) target() (target.Target, error) {
 		}
 		return t, nil
 	}
-	return &target.Local{StateDir: f.stateDir, Providers: providers, Reveal: f.reveal}, nil
+	return &target.Local{State: f.state, StateDir: f.stateDir, Providers: providers, Reveal: f.reveal}, nil
 }
 
 // load evaluates the config; nil facts only checks it.

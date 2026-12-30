@@ -20,7 +20,7 @@ func main() {
 	defer stop()
 
 	// What target.Remote runs on the host: `selfagent agent facts`, or
-	// `selfagent agent plan --input <file>`. Look for it before anything else.
+	// `selfagent agent plan --input <file> --state <name>`. Check this first.
 	if len(os.Args) > 1 && os.Args[1] == "agent" {
 		if err := serve(ctx, os.Args[2:]); err != nil {
 			log.Fatal(err)
@@ -41,8 +41,8 @@ func serve(ctx context.Context, args []string) error {
 	switch {
 	case len(args) == 1 && args[0] == "facts":
 		return agent.Facts(os.Stdout)
-	case len(args) == 3 && args[1] == "--input":
-		return agent.Run(ctx, args[0], args[2], os.Stdin, os.Stdout)
+	case len(args) == 5 && args[1] == "--input" && args[3] == "--state":
+		return agent.Run(ctx, args[0], args[2], args[4], os.Stdin, os.Stdout)
 	}
 	return fmt.Errorf("agent: unexpected arguments %q", args)
 }

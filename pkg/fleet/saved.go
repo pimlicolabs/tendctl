@@ -80,6 +80,9 @@ func (r *Run) approve(ctx context.Context, res *Result, saved *SavedHost) error 
 	case saved.Plan == nil:
 		return fmt.Errorf("it has no saved plan, because planning it failed: %s", saved.Error)
 	}
+	if err := saved.Plan.CheckState(r.options.State); err != nil {
+		return err
+	}
 	if len(saved.Plan.Problems) == 0 && !saved.Plan.Done() {
 		if err := r.config(ctx, res); err != nil {
 			return err

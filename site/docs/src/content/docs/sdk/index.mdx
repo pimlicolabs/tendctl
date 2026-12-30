@@ -159,10 +159,10 @@ The [reference](/docs/reference/go/) has every package.
 
 ## Before you build on it
 
-- **A graph is all that tend manages on the host.** What an earlier apply made and the
-  graph no longer has is deleted. It doesn't matter who applied it: the CLI and every
-  program share the one state of the host. So give each host one owner, and don't let two
-  programs apply their own part to it.
+- **A graph describes everything in one state.** Omitting a resource can delete it.
+  The CLI and programs using the SDK share the default state. Give independent
+  configs [different state names](/docs/how-it-works/#named-states) and keep
+  their resources separate.
 - **The API changes between releases.** tend keeps no backward compatibility: a new
   release can rename or remove what your program uses. `go.mod` pins the version, so you
   choose when to move.

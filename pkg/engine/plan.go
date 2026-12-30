@@ -149,6 +149,8 @@ type Note struct {
 // Plan is what an apply would do. With Problems, an apply fails and changes
 // nothing.
 type Plan struct {
+	// State is the name of the state this plan applies to, empty for "default".
+	State string `json:"state,omitempty"`
 	// Drift lists what was changed outside tend since the last apply. It is
 	// for the reader: what an apply does about it is in Changes.
 	Drift []Drift `json:"drift"`
@@ -172,6 +174,16 @@ type Plan struct {
 	Clear *Plan `json:"-"`
 	// names is for the apply that made the plan: links can change during it.
 	names pathNames
+}
+
+// CheckState refuses a plan approved for another state, even when both
+// states would make the same changes. An empty name means "default".
+func (p *Plan) CheckState(name string) error {
+	want, got := cmp.Or(p.State, state.DefaultName), cmp.Or(name, state.DefaultName)
+	if want != got {
+		return fmt.Errorf("%w: the plan is for state %q, this run uses %q", ErrPlanChanged, want, got)
+	}
+	return nil
 }
 
 // Err returns ErrUndecided with every problem, or nil without any.
@@ -404,9 +416,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	if err != nil {
 		return nil, err
 	}
+	p := &Plan{State: e.Store.Name(), Drift: []Drift{}, Changes: []Change{}}
 	// With one, the rest is not planned: it may depend on what cannot be here.
 	if problems := e.misplaced(g, st); len(problems) > 0 {
-		return &planned{plan: &Plan{Drift: []Drift{}, Changes: []Change{}, Problems: problems}}, nil
+		p.Problems = problems
+		return &planned{plan: p}, nil
 	}
 
 	// Decode everything first: directories that purge need every managed
@@ -705,7 +719,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	if c.Reveal {
 		c.Secret = map[string]bool{}
 	}
-	p := &Plan{Drift: []Drift{}, Changes: []Change{}, names: names}
+	p.names = names
 	for _, it := range items {
 		if err := c.Err(); err != nil {
 			return nil, err
@@ -2473,6 +2487,7 @@ func diff(from, to map[string]any, skip func(string) bool) []FieldDiff {
 // samePlan reports whether two plans describe the same changes.
 func samePlan(a, b *Plan) bool {
 	text := func(p Plan) string {
+		p.State = cmp.Or(p.State, state.DefaultName)
 		p.Notes = nil
 		p.Drift = slices.Clone(p.Drift)
 		for i := range p.Drift {

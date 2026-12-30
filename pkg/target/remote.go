@@ -3,6 +3,7 @@ package target
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // AgentBinary returns the path of a tend binary built for a host's OS and
@@ -35,7 +37,7 @@ type AgentBinary func(goos, goarch string) (string, error)
 //
 // The running executable must then be an agent itself, as tend is: Remote
 // starts it on the host as "<binary> agent facts" and as "<binary> agent
-// <command> --input <file>", which package agent answers. Nothing checks
+// <command> --input <file> --state <name>", which package agent answers. Nothing checks
 // that it is one.
 func SelfBinary(binaries map[string]string) AgentBinary {
 	return func(goos, goarch string) (string, error) {
@@ -58,6 +60,8 @@ func SelfBinary(binaries map[string]string) AgentBinary {
 // of its hash. Later calls use that, so one Remote serves all calls for its
 // host.
 type Remote struct {
+	// State selects a state on the host. Empty means "default".
+	State string
 	// Transport reaches the host.
 	Transport Transport
 	// Binary finds the agent for the host. The agent must be built from the
@@ -250,6 +254,10 @@ func (r *Remote) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 
 // run executes an agent command as root and returns its final message.
 func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (_ *agent.Message, err error) {
+	name := cmp.Or(r.State, state.DefaultName)
+	if err := state.ValidateName(name); err != nil {
+		return nil, err
+	}
 	// The engine hides what is sensitive in what it says, but the agent can
 	// fail in other ways.
 	defer func() {
@@ -303,7 +311,10 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	if err := r.write(ctx, input, "600", raw); err != nil {
 		return nil, remove(fmt.Errorf("upload input to %s: %w", r.Transport, err))
 	}
-	cmd := fmt.Sprintf("%s agent %s --input %s", r.bin, command, input)
+	// An older agent would silently ignore a new JSON field and use the
+	// default state. It refuses a flag it does not know. ValidateName above
+	// restricts the name to a single shell word.
+	cmd := fmt.Sprintf("%s agent %s --input %s --state %s", r.bin, command, input, name)
 	switch {
 	case r.root:
 	case password != "":

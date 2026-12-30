@@ -620,6 +620,36 @@ func TestIgnoreChangesOfAnAttributeDesiredLeavesOut(t *testing.T) {
 	}
 }
 
+func TestIndependentStates(t *testing.T) {
+	f := newFixture(t)
+	base := f.engine.Store
+	app, err := state.NewStore(base.Dir, "apps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := res(t, "same", "file", "one")
+	approved := f.plan(file)
+	f.engine.Store = app
+	g := &graph.Graph{Resources: []graph.Resource{file}}
+	if _, err := f.engine.Apply(t.Context(), g, approved); !errors.Is(err, ErrPlanChanged) || len(f.host) != 0 {
+		t.Fatalf("applied a different state's plan: %v, host %v", err, f.host)
+	}
+	if got := f.engine.providerHost(); got.Dir != filepath.Join(app.Dir, "providers") || got.DataDir != filepath.Join(app.Dir, "data") {
+		t.Fatalf("provider files outside the named state: %+v", got)
+	}
+	f.apply(file)
+	f.engine.Store = base
+	if !f.plan().Done() {
+		t.Fatal("the default state saw a record from apps")
+	}
+	// Overlap is allowed. The next plan in apps sees the other writer's drift.
+	f.apply(res(t, "same", "file", "two"))
+	f.engine.Store = app
+	if p := f.plan(file); p.State != "apps" || !p.HasDrift() || actions(p) != "kv.same:update" {
+		t.Fatalf("expected drift in apps: %+v", p)
+	}
+}
+
 func TestRemoveOwnedDeletes(t *testing.T) {
 	f := newFixture(t)
 	f.apply(res(t, "a", "k1", "v1"))

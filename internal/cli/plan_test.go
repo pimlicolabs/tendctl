@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -145,6 +146,61 @@ func TestRenderListsAndNotes(t *testing.T) {
 	renderPlan(&out, p)
 	if want := "No changes: the host matches the config.\n" + notes; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+func TestLocalNamedState(t *testing.T) {
+	project(t)
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := tend(t, append(args, "-c", "config", "--state-dir", "root")...)
+		if err != nil {
+			t.Fatalf("%v: %s", args, out)
+		}
+		return out
+	}
+	for _, name := range []string{"", "apps", "other"} {
+		saved := run("plan", "--state", "apps", "--json")
+		if !strings.Contains(saved, `"state": "apps"`) {
+			t.Fatalf("saved plan: %s", saved)
+		}
+		if err := os.WriteFile("saved.json", []byte(saved), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"apply", "--plan", "saved.json", "-c", "config", "--state-dir", "root"}
+		if name != "" {
+			args = append(args, "--state", name)
+		}
+		out, err := tend(t, args...)
+		if name != "apps" {
+			if !errors.Is(err, engine.ErrPlanChanged) || !strings.Contains(out, `plan is for state "apps"`) {
+				t.Fatalf("state %q: %s", name, out)
+			}
+		} else if err != nil || !strings.Contains(out, "State: apps") {
+			t.Fatalf("applying the saved plan: %s", out)
+		}
+	}
+	run("plan", "--detailed-exitcode", "--state", "apps")
+	if _, err := os.Stat("root/states/apps/state.json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("root/state.json"); !os.IsNotExist(err) {
+		t.Fatalf("wrote to the default state: %v", err)
+	}
+	if a, b := run("plan", "--json"), run("plan", "--json", "--state", "default"); a != b || !strings.Contains(a, `"adopt": true`) {
+		t.Fatalf("default plans: %s vs %s", a, b)
+	}
+}
+
+func TestInvalidState(t *testing.T) {
+	for _, args := range [][]string{
+		{"plan", "--state="},
+		{"apply", "-f", "missing.hcl", "--state", "../apps"},
+		{"import", "--host", "example", "--state", "/tmp", "file.x"},
+	} {
+		if out, err := tend(t, args...); err == nil || !strings.Contains(out, "invalid state name") {
+			t.Errorf("%v: %s", args, out)
+		}
 	}
 }
 

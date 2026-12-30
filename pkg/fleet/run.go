@@ -18,6 +18,8 @@ import (
 // Options says how the hosts of a run are reached, and how many at a time.
 type Options struct {
 	Binary target.AgentBinary
+	// State selects the same state name on each host. Empty means "default".
+	State string
 	// Providers finds the providers that the configs declare.
 	Providers *provider.Releases
 	// SSHOptions are extra ssh options for every host that ssh reaches. They

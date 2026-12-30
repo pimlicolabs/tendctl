@@ -524,9 +524,14 @@ touch empty/main.hcl
 tend apply -c empty/ --host deploy@203.0.113.12
 ```
 
-tend keeps the state of a host on the host, under no name, so a new name or another
-way to reach it loses nothing. For the same reason two hosts of the file must not lead
-to one machine: each would delete what the other's config made.
+tend stores state on the host, independently of its name in the fleet file.
+Renaming the host or changing how you reach it keeps its records. Two entries in
+one run that lead to the same machine would use the same state.
+
+For an independent fleet of applications on those machines, pass
+`--state apps` on every plan, apply and import, including when you apply an
+empty config. This selects the [named state](/docs/how-it-works/#named-states)
+`apps` on each host.
 
 Configs that read `fleet` do follow the names in the file. When a host gets a new name
 or its block is deleted, the entries of `base/peers.hcl` change on every host.

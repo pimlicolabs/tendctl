@@ -133,6 +133,7 @@ func (f *flags) openFleet(saved *fleet.SavedPlan) (*fleet.Run, error) {
 
 func (f *flags) fleetOptions(binary target.AgentBinary, providers *provider.Releases) fleet.Options {
 	return fleet.Options{
+		State:        f.state,
 		Binary:       binary,
 		Providers:    providers,
 		SSHOptions:   f.sshOpts,

@@ -87,15 +87,15 @@ func whileOpen(ctx context.Context, in io.Reader) context.Context {
 	return ctx
 }
 
-// Run executes "plan", "apply" or "import" with the input file at inputPath,
-// which it deletes once read.
+// Run executes "plan", "apply" or "import" in the selected state with the
+// input file at inputPath, which it deletes once read.
 //
 // The controller keeps in open for as long as the run is to go on. It closes
 // it to stop the run, and in ends as well when the controller dies or the
 // connection breaks: a run nobody waits for does not go on, holding the
 // host's lock. This needs no process ID, which could name another process by
 // the time a signal arrives, and no second command on the host.
-func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writer) error {
+func Run(ctx context.Context, command, inputPath, stateName string, in io.Reader, w io.Writer) error {
 	ctx = whileOpen(ctx, in)
 	// Once the connection is broken, writing to it must fail, not kill the
 	// agent while it stops. Ignoring the signal instead would make every
@@ -116,9 +116,13 @@ func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writ
 	for i, b := range input.Providers {
 		input.Providers[i].Path = filepath.Join(filepath.Dir(inputPath), ProviderFile(b.SHA256))
 	}
+	store, err := state.NewStore(state.DefaultDir, stateName)
+	if err != nil {
+		return send(w, Message{Error: err.Error()})
+	}
 	e := &engine.Engine{
 		Registry:  resources.Registry(),
-		Store:     state.Store{Dir: state.DefaultDir},
+		Store:     store,
 		OnEvent:   func(ev engine.Event) { send(w, Message{Event: &ev}) },
 		Providers: input.Providers,
 		Reveal:    input.Reveal,

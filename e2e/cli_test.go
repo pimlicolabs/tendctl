@@ -109,6 +109,45 @@ file "` + name + `" {
 	})
 }
 
+// Independent configs can use the same resource address. An import and a
+// removal in the application state leave the administrator's file alone.
+func TestNamedStates(t *testing.T) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("named-states")
+		config := func(name string) string {
+			return h.config(`
+file "same" {
+  path    = "` + dir + `/` + name + `"
+  content = "x"
+}`)
+		}
+		base, app := config("base"), config("app")
+		r := h.route()
+		run := func(args ...string) string {
+			t.Helper()
+			out, stderr, code := tend(t, r.env, slices.Concat(args, r.flags)...)
+			if code != 0 {
+				t.Fatalf("%q: exit %d: %s%s", args, code, out, stderr)
+			}
+			return out
+		}
+		run("apply", "-y", "-c", base)
+		h.fixture("touch "+dir+"/app", "rm -f "+dir+"/app")
+		run("import", "--state", "apps", "-c", app, "file.same")
+		run("apply", "-y", "--state", "apps", "-c", app)
+		run("plan", "--detailed-exitcode", "--state", "default", "-c", base)
+		has(t, run("plan", "--json", "--detailed-exitcode", "--state", "apps", "-c", app), `"state": "apps"`)
+		if !h.exists(h.stateDir()+"/states/apps/state.json") || h.sh("cat "+dir+"/base "+dir+"/app") != "xx" {
+			t.Fatal("expected two files and a separate application state")
+		}
+		run("apply", "-y", "--state", "apps", "-c", h.config(""))
+		if h.exists(dir+"/app") || !h.exists(dir+"/base") {
+			t.Fatal("only the imported file should be gone")
+		}
+		run("plan", "--detailed-exitcode", "-c", base)
+	})
+}
+
 // A directory without a config, such as the wrong one, must not be applied as an
 // empty config: that would delete what the right one made. One with an empty file
 // is an empty config.
