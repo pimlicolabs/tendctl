@@ -1469,6 +1469,8 @@ type ExecSpec struct {
 	Irreversible bool              `hcl:"irreversible,optional" json:"irreversible,omitempty"`
 	User         string            `hcl:"user,optional" json:"user,omitempty"`
 	Env          map[string]string `hcl:"env,optional" json:"env,omitempty"`
+	Stdin        string            `hcl:"stdin,optional" json:"stdin,omitempty"`
+	Ephemeral    []string          `json:"ephemeral,omitempty"`
 }
 ```
 
@@ -1526,7 +1528,23 @@ Run as this user, in their home directory. Default `"root"`.
 
 #### `ExecSpec.Env`
 
-Extra environment variables.
+Extra environment variables for command, unless and undo. A value written as ephemeral(expression) goes only to command when it runs. Plans and state keep just its name.
+
+</Attribute>
+
+<Attribute type="string">
+
+#### `ExecSpec.Stdin`
+
+Standard input for command alone, as written, without an added newline. Use ephemeral(expression) to supply it only when command runs and keep it out of plans and state.
+
+</Attribute>
+
+<Attribute type="[]string">
+
+#### `ExecSpec.Ephemeral`
+
+Ephemeral names the inputs to fetch through [`graph.Resource.Ephemeral`](/docs/reference/go/graph/#resourceephemeral), in the form `"stdin"` or `"env.NAME"`. The names alone are in plans and state.
 
 </Attribute>
 
@@ -1535,6 +1553,14 @@ Extra environment variables.
 ```go wrap
 func (s *ExecSpec) Normalize() error
 ```
+
+#### `ExecSpec.SetEphemeral`
+
+```go wrap
+func (s *ExecSpec) SetEphemeral(names []string)
+```
+
+`SetEphemeral` records the inputs that a config has set aside until apply.
 
 ### `FileBlockSpec`
 

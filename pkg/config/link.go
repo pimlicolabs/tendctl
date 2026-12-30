@@ -91,7 +91,7 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 		d.uses = append(d.uses, u)
 		need(d, u.to)
 	}
-	l.failIn(s.path, UnknownFunctions(expr, d.source.functions)...)
+	l.failIn(s.path, checkFunctions(expr, d.source.functions, n)...)
 	_, isLocal := n.(*local)
 	for _, ref := range references(expr) {
 		root, name := ref.RootName(), ""
@@ -162,10 +162,21 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 // UnknownFunctions reports the calls in expr of what is not in fns, as evaluation
 // does.
 func UnknownFunctions(expr hcl.Expression, fns map[string]function.Function) hcl.Diagnostics {
+	return checkFunctions(expr, fns, nil)
+}
+
+func checkFunctions(expr hcl.Expression, fns map[string]function.Function, owner node) hcl.Diagnostics {
 	var diags hcl.Diagnostics
 	hclsyntax.VisitAll(expr.(hclsyntax.Node), func(n hclsyntax.Node) hcl.Diagnostics {
 		if call, ok := n.(*hclsyntax.FunctionCallExpr); ok {
-			if _, ok := fns[call.Name]; !ok {
+			if call.Name == "ephemeral" {
+				b, ok := owner.(*block)
+				if !ok || !b.acceptsEphemeral(expr, call) {
+					diags = append(diags, errDiag("ephemeral(expression) must be the entire stdin of an exec or the value of a statically named entry in its env map", call.Range().Ptr()))
+				} else if call.ExpandFinal || len(call.Args) != 1 {
+					diags = append(diags, errDiag("ephemeral takes one expression", call.Range().Ptr()))
+				}
+			} else if _, ok := fns[call.Name]; !ok {
 				_, unknown := call.Value(&hcl.EvalContext{Functions: fns}) // looks no further than the name
 				diags = append(diags, unknown...)
 			}

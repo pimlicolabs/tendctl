@@ -76,6 +76,20 @@ func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 		Context:    resource.WithInterrupt(ctx),
 		DataDir:    e.Store.DataDir(),
 		ShowOutput: e.Reveal,
+		Ephemeral: func() (map[string]string, error) {
+			resolve := e.given[*current].Ephemeral
+			if resolve == nil {
+				return nil, errors.New("missing ephemeral inputs for command")
+			}
+			values, err := resolve()
+			if err != nil {
+				return nil, err
+			}
+			for _, text := range values {
+				e.texts.Add(text)
+			}
+			return values, nil
+		},
 		Log: func(msg string) {
 			e.emit(Event{Kind: "log", Address: *current, Message: msg})
 		},

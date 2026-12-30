@@ -12,6 +12,10 @@ number of arguments.
 What a [module](/docs/guides/modules/#what-a-module-can-see) can call is less: it
 has no `env`, and the functions that take a path read only the module's own
 directory.
+
+An [`exec`](/docs/reference/resources/exec/) also accepts
+[`ephemeral(expression)`](/docs/guides/secrets-and-data/#ephemeral-command-inputs)
+for its standard input or the value of an environment variable.
 {{range .}}
 ### `{{.Name}}`
 

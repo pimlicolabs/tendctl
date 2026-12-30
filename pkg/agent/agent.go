@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -45,8 +46,11 @@ func ProviderFile(sum string) string { return "provider-" + sum }
 // Message is one line of agent output. Exactly one field is set, but for those
 // that go with another; the last line carries Plan, Facts, Imported or Error.
 type Message struct {
-	Event *engine.Event `json:"event,omitempty"`
-	Plan  *engine.Plan  `json:"plan,omitempty"`
+	// Request asks the controller for the ephemeral inputs of this exec
+	// address. It answers on the agent's standard input.
+	Request string        `json:"request,omitempty"`
+	Event   *engine.Event `json:"event,omitempty"`
+	Plan    *engine.Plan  `json:"plan,omitempty"`
 	// Clear is the Clear of Plan, which its own JSON leaves out.
 	Clear *engine.Plan `json:"clear,omitempty"`
 	Facts *facts.Facts `json:"facts,omitempty"`
@@ -76,15 +80,70 @@ func Facts(w io.Writer) error {
 // error of a Message with Stopped starts with it.
 var ErrInputEnded = errors.New("the agent's input ended")
 
-// whileOpen returns a context that ends when in does.
-func whileOpen(ctx context.Context, in io.Reader) context.Context {
+// Reply is the controller's answer to a request for command inputs.
+type Reply struct {
+	Address string            `json:"address"`
+	Values  map[string]string `json:"values,omitempty"`
+	Error   string            `json:"error,omitempty"`
+}
+
+// Write sends a reply on a line of its own. A password left unread by sudo
+// can be a line of JSON too, but cannot start with a NUL.
+func (r Reply) Write(w io.Writer) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(append([]byte{0}, raw...), '\n'))
+	return err
+}
+
+// whileOpen reads replies and ends the run when the controller disconnects,
+// including while the engine is waiting for an input. It asks one at a time.
+func whileOpen(ctx context.Context, in io.Reader) (context.Context, <-chan Reply) {
 	ctx, cancel := context.WithCancelCause(ctx)
+	replies := make(chan Reply)
 	go func() {
-		// All it can hold is the sudo password, when sudo asked for none.
-		io.Copy(io.Discard, in)
-		cancel(ErrInputEnded)
+		defer cancel(ErrInputEnded)
+		reader := bufio.NewReader(in)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			if line[0] != 0 {
+				continue // the sudo password
+			}
+			var reply Reply
+			if json.Unmarshal(line[1:], &reply) != nil {
+				return
+			}
+			select {
+			case replies <- reply:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}()
-	return ctx
+	return ctx, replies
+}
+
+func request(ctx context.Context, w io.Writer, replies <-chan Reply, address string) (map[string]string, error) {
+	if err := send(w, Message{Request: address}); err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case reply := <-replies:
+		if reply.Address != address {
+			return nil, errors.New("unexpected reply to command input request")
+		}
+		if reply.Error != "" {
+			return nil, errors.New(reply.Error)
+		}
+		return reply.Values, nil
+	}
 }
 
 // Run executes "plan", "apply" or "import" in the selected state with the
@@ -96,7 +155,7 @@ func whileOpen(ctx context.Context, in io.Reader) context.Context {
 // host's lock. This needs no process ID, which could name another process by
 // the time a signal arrives, and no second command on the host.
 func Run(ctx context.Context, command, inputPath, stateName string, in io.Reader, w io.Writer) error {
-	ctx = whileOpen(ctx, in)
+	ctx, replies := whileOpen(ctx, in)
 	// Once the connection is broken, writing to it must fail, not kill the
 	// agent while it stops. Ignoring the signal instead would make every
 	// command the agent runs ignore it.
@@ -142,6 +201,14 @@ func Run(ctx context.Context, command, inputPath, stateName string, in io.Reader
 	case "plan":
 		p, err = e.Plan(ctx, input.Graph)
 	case "apply":
+		for i, r := range input.Graph.Resources {
+			if r.Type == "exec" {
+				address := r.Address()
+				input.Graph.Resources[i].Ephemeral = func() (map[string]string, error) {
+					return request(ctx, w, replies, address)
+				}
+			}
+		}
 		p, err = e.Apply(ctx, input.Graph, input.Approved)
 	default:
 		return fmt.Errorf("unknown agent command %q", command)

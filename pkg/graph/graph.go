@@ -128,6 +128,11 @@ type Resource struct {
 	Type   string          `json:"type"`
 	Name   string          `json:"name"`
 	Spec   json.RawMessage `json:"spec"`
+	// Ephemeral evaluates the inputs of an exec's forward command on the
+	// controller, only when it runs. Spec has just their names. A graph
+	// read back from JSON needs this function supplied again. Its errors
+	// must be safe to display, even when evaluation failed on a secret.
+	Ephemeral func() (map[string]string, error) `json:"-"`
 	// Sensitive names the attributes of Spec that hold a sensitive value, and
 	// Secrets has the sensitive texts that are a part of one, such as a password
 	// in a command. Neither is ever printed.

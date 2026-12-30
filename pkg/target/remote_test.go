@@ -134,6 +134,42 @@ func (r *Remote) apply(ctx context.Context, onEvent func(engine.Event)) (*engine
 	return r.Apply(ctx, &graph.Graph{}, nil, onEvent)
 }
 
+// An agent can ask for inputs only for an exec in the graph being applied.
+// A failing transport can echo a reply, even if the command never starts.
+func TestRemoteEphemeral(t *testing.T) {
+	calls := 0
+	g := &graph.Graph{Resources: []graph.Resource{{
+		Type: "exec", Name: "login",
+		Spec: []byte(`{"command":"login","ephemeral":["stdin"]}`),
+		Ephemeral: func() (map[string]string, error) {
+			calls++
+			return map[string]string{"stdin": "test-secret-key"}, nil
+		},
+	}}}
+	r, _ := fakeRemote(t, `
+set -eu
+if grep -q test-secret-key "$4"; then echo "key in upload" >&2; exit 1; fi
+echo '{"request":"exec.other"}'
+IFS= read -r denied
+case "$denied" in *"no ephemeral inputs"*) ;; *) exit 1;; esac
+echo '{"request":"exec.login"}'
+IFS= read -r reply
+if [ "$2" = plan ]; then
+  case "$reply" in *"no ephemeral inputs"*) ;; *) exit 1;; esac
+  echo '{"plan":{"drift":[],"changes":[]}}'
+else
+  case "$reply" in *"test-secret-key"*) echo "echoed: $reply" >&2;; esac
+  exit 1
+fi`)
+	if _, err := r.Plan(t.Context(), g); err != nil || calls != 0 {
+		t.Fatalf("plan: calls=%d, err=%v", calls, err)
+	}
+	_, err := r.Apply(t.Context(), g, nil, nil)
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "echoed:") || strings.Contains(err.Error(), "test-secret-key") {
+		t.Fatalf("apply: calls=%d, err=%v", calls, err)
+	}
+}
+
 // TestAgentAnswerCounts: the final answer counts, however the client ends.
 func TestAgentAnswerCounts(t *testing.T) {
 	r, _ := fakeRemote(t, `echo '{"plan":{"drift":[],"changes":[]}}'; exit 1`)

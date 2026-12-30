@@ -371,6 +371,7 @@ type Ctx struct {
 	Ignored     map[string]any
 	Unsettled   bool
 	Ignoring    map[string]map[string]any
+	Ephemeral   func() (map[string]string, error)
 	Log         func(msg string)
 	// contains filtered or unexported fields
 }
@@ -575,6 +576,14 @@ Unsettled is set while a change is previewed when the plan also changes somethin
 #### `Ctx.Ignoring`
 
 Ignoring has, by `"<type> <id>"`, what Ignored holds while each resource in the config is updated, once the plan has read that resource: a type that counts on what an earlier resource of the run puts right looks here whether it will. One that is created ignores nothing, and is not in it.
+
+</Attribute>
+
+<Attribute type="func() (map[string]string, error)">
+
+#### `Ctx.Ephemeral`
+
+Ephemeral fetches the current resource's command inputs at apply time. Only the forward command of an exec calls it, after its check.
 
 </Attribute>
 

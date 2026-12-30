@@ -106,6 +106,7 @@ Reveal is [`engine.Engine.Reveal`](/docs/reference/go/engine/#enginereveal): a p
 
 ```go wrap
 type Message struct {
+	Request     string            `json:"request,omitempty"`
 	Event       *engine.Event     `json:"event,omitempty"`
 	Plan        *engine.Plan      `json:"plan,omitempty"`
 	Clear       *engine.Plan      `json:"clear,omitempty"`
@@ -118,6 +119,14 @@ type Message struct {
 ```
 
 Message is one line of agent output. Exactly one field is set, but for those that go with another; the last line carries Plan, Facts, Imported or Error.
+
+<Attribute type="string">
+
+#### `Message.Request`
+
+Request asks the controller for the ephemeral inputs of this exec address. It answers on the agent's standard input.
+
+</Attribute>
 
 <Attribute type="*engine.Plan">
 
@@ -150,3 +159,23 @@ Imported answers the import command.
 Stopped is set with Error when the end of the agent's input stopped the run. Error says how far it came.
 
 </Attribute>
+
+### `Reply`
+
+```go wrap
+type Reply struct {
+	Address string            `json:"address"`
+	Values  map[string]string `json:"values,omitempty"`
+	Error   string            `json:"error,omitempty"`
+}
+```
+
+Reply is the controller's answer to a request for command inputs.
+
+#### `Reply.Write`
+
+```go wrap
+func (r Reply) Write(w io.Writer) error
+```
+
+Write sends a reply on a line of its own. A password left unread by sudo can be a line of JSON too, but cannot start with a NUL.

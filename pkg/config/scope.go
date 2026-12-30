@@ -197,6 +197,12 @@ func (l *loader) declareBlock(s *scope, f *source, def *hcl.Block) {
 			l.fail(errDiag(fmt.Sprintf("%s is already declared at %s", d.name, prev.rng), &def.DefRange))
 			return
 		}
+		if def.Type == "exec" {
+			src := *f
+			src.functions = maps.Clone(f.functions)
+			src.functions["ephemeral"] = ephemeralFunc
+			d.source = &src
+		}
 		b := &block{decl: d, typ: s.module.types[def.Type], label: name}
 		var diags hcl.Diagnostics
 		b.meta, b.body, diags = def.Body.PartialContent(metaSchema(b.typ))

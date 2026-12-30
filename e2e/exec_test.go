@@ -1,11 +1,74 @@
 package e2e
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
+
+// A plan without the key, applied over both transports, including sudo
+// reading its password from the same pipe. A subsequent apply and removal
+// need neither input.
+func TestExecEphemeral(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("exec-ephemeral")
+		cfg := h.config(`
+exec "login" {
+  command = "cat > $OUT && printf %s \"$PASS\" >> $OUT"
+  stdin   = ephemeral(file("key"))
+  env     = { PASS = ephemeral(env("TEND_TEST_PASSWORD")), OUT = "` + dir + `/out" }
+  unless  = "test -z \"$PASS\" && ! read line && test -s $OUT"
+  undo    = "test -z \"$PASS\" && ! read line && rm $OUT"
+}`)
+		key, saved := filepath.Join(cfg, "key"), filepath.Join(cfg, "plan.json")
+		for name, r := range h.routes() {
+			t.Run(name, func(t *testing.T) {
+				run := func(code int, input, command, config string, flags ...string) string {
+					t.Helper()
+					env := r.env
+					if input != "" {
+						env = append(env, "TEND_TEST_PASSWORD="+input)
+					}
+					out, stderr, got := tend(t, env, slices.Concat([]string{command, "-c", config}, flags, r.flags)...)
+					if got != code || strings.Contains(out+stderr, "hunter2") {
+						t.Fatalf("exit %d, want %d: %s%s", got, code, out, stderr)
+					}
+					return out
+				}
+				doc := run(0, "", "plan", cfg, "--json")
+				if err := os.WriteFile(saved, []byte(doc), 0600); err != nil {
+					t.Fatal(err)
+				}
+				run(1, firstSecret, "apply", cfg, "--plan", saved) // still no key
+				// More than the size of a pipe or the default buffer of a scanner.
+				text := strings.Repeat(firstSecret+"\n", 8000)
+				if err := os.WriteFile(key, []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+				run(0, secondSecret, "apply", cfg, "--plan", saved)
+				if err := os.Remove(key); err != nil {
+					t.Fatal(err)
+				}
+				if h.sh("cat "+dir+"/out") != text+secondSecret {
+					t.Fatal("command got the wrong inputs")
+				}
+				if strings.Contains(h.sh("cat "+h.stateDir()+"/state.*"), "hunter2") {
+					t.Fatal("input in state")
+				}
+				run(0, "", "plan", cfg, "--detailed-exitcode")
+				run(0, "", "apply", cfg, "--yes")
+				run(0, "", "apply", h.config(""), "--yes")
+				if h.exists(dir + "/out") {
+					t.Fatal("undo did not run")
+				}
+			})
+		}
+	})
+}
 
 // TestExecAdopted: a command whose guard says it has run already is adopted:
 // it does not run again, and undo runs only when the config decides so. One

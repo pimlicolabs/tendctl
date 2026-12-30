@@ -162,6 +162,9 @@ type Ctx struct {
 	// counts on what an earlier resource of the run puts right looks here
 	// whether it will. One that is created ignores nothing, and is not in it.
 	Ignoring map[string]map[string]any
+	// Ephemeral fetches the current resource's command inputs at apply time.
+	// Only the forward command of an exec calls it, after its check.
+	Ephemeral func() (map[string]string, error)
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error

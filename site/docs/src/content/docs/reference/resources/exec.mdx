@@ -32,6 +32,14 @@ exec "app_setup" {
   command = file("setup.sh")
   creates = "/var/lib/app/ready"
   undo    = "rm -rf /var/lib/app"
+  env     = { APP_TOKEN = ephemeral(env("APP_TOKEN")) }
+}
+
+exec "login" {
+  unless  = "tailscale status --peers=false"
+  command = "tailscale up --auth-key=file:/dev/stdin --timeout=60s"
+  stdin   = ephemeral(env("TS_AUTHKEY"))
+  undo    = "tailscale logout"
 }
 ```
 
@@ -91,7 +99,15 @@ Run as this user, in their home directory. Default `"root"`.
 
 ### `env`
 
-Extra environment variables.
+Extra environment variables for command, unless and undo. A value written as ephemeral(expression) goes only to command when it runs. Plans and state keep just its name.
+
+</Attribute>
+
+<Attribute type="string">
+
+### `stdin`
+
+Standard input for command alone, as written, without an added newline. Use ephemeral(expression) to supply it only when command runs and keep it out of plans and state.
 
 </Attribute>
 
