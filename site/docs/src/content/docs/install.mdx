@@ -3,23 +3,21 @@ title: Install tend
 description: Install the tend CLI on Linux or macOS, verify the download, and get a matching binary for Docker or SSH.
 ---
 
-Install `tend` on the machine where you run commands. Choose the
-[Linux installer](#linux), [Homebrew](#homebrew-on-macos-or-linux) or a
-[source build](#build-from-source).
+Install `tend` on the machine where you run commands. For a remote host you
+need SSH access and either root or `sudo` there. tend copies a binary over SSH
+when it needs one. There is no service to set up.
 
-For a remote host you need SSH access and either root or `sudo` there. tend
-copies a binary over SSH when it needs one. There is no service to set up.
+## Linux and macOS
 
-## Linux
-
-For x86-64 and 64-bit ARM, run this as your usual user with `curl` installed.
+Run this as your usual user. The same command works on Linux (x86-64 or
+ARM64) and Macs (Apple silicon or Intel). You need `curl`.
 
 ```sh
 curl -fsSL https://tendctl.dev/docs/install.sh | sh
 ```
 
-The [installer](/docs/install.sh) picks the latest Linux binary for your CPU,
-checks it against the release's `SHA256SUMS` and installs it as
+The [installer](/docs/install.sh) picks the latest binary for your OS and CPU,
+checks it against the release's matching `.sha256` file and installs it as
 `~/.local/bin/tend`. It leaves your shell settings alone. If the installer
 asks you to put that directory on `PATH`, run this now and add it to
 `~/.bashrc` or `~/.zshrc` for new terminals.
@@ -28,8 +26,9 @@ asks you to put that directory on `PATH`, run this now and add it to
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-For a specific release or a different destination, set the variables on `sh`.
-In CI, download the script first so a failed download stops the install.
+For a specific release (v0.5.0 or later) or a different destination, set the
+variables on `sh`. In CI, download the script first so a failed download
+stops the install.
 
 ```sh
 curl -fsSLo install.sh https://tendctl.dev/docs/install.sh &&
@@ -45,8 +44,6 @@ brew install pimlicolabs/tap/tend
 ```
 
 Homebrew builds the tagged release from source and handles the Go dependency.
-To manage a Linux host or run `tend test` from a Mac, also get a
-[Linux agent](#another-platform).
 
 ## Check the installation
 
@@ -59,6 +56,8 @@ tend --help
 The first command shows which copy your shell finds. The second prints the
 release, for example `tend version v0.5.0`. You can now
 [validate your first config](/docs/quickstart/) without Docker, SSH or root.
+To manage a Linux host or run `tend test` from a Mac, also get a
+[Linux agent](#another-platform).
 
 ## Supported hosts
 
@@ -77,11 +76,11 @@ release**. This also applies to Docker containers.
 | --- | --- | --- |
 | Linux on x86-64 | `linux/amd64` | `tend-linux-amd64` |
 | Linux on 64-bit ARM | `linux/arm64` | `tend-linux-arm64` |
-| Apple silicon Mac | `darwin/arm64` | [Build from source](#build-from-source) |
-| Intel Mac | `darwin/amd64` | [Build from source](#build-from-source) |
+| Apple silicon Mac | `darwin/arm64` | `tend-darwin-arm64` |
+| Intel Mac | `darwin/amd64` | `tend-darwin-amd64` |
 
 On your own machine, run the installer with `--agent`. It reads `tend --version`,
-verifies the matching Linux download and writes it to the current directory.
+verifies the matching download and writes it to the current directory.
 For example, to plan against an x86-64 Linux server from a Mac, run
 
 ```sh
@@ -105,22 +104,35 @@ If you see `the host is linux/amd64`, use `amd64` in both commands instead.
 If `tend --version` says `dev`, build both the CLI and agent from the same
 checkout.
 
-## Manual Linux install
+## Manual install
 
-[GitHub releases](https://github.com/pimlicolabs/tendctl/releases) include both
-Linux binaries and their SHA-256 checksums. In an empty directory, choose a
-tag and set `arch` to `amd64` or `arm64`. This installs only after the check
-succeeds.
+Choose a [release](https://github.com/pimlicolabs/tendctl/releases) from
+v0.5.0 onward. Start in an empty directory and use the commands for your OS.
+Each download has a matching `.sha256` file.
+
+**Linux** — for ARM64, change `file` to `tend-linux-arm64`.
 
 ```sh
 version=v0.5.0
-arch=amd64
+file=tend-linux-amd64
 url="https://github.com/pimlicolabs/tendctl/releases/download/$version"
-file="tend-linux-$arch"
 curl -fsSLO "$url/$file" &&
-  curl -fsSLO "$url/SHA256SUMS" &&
-  grep "  $file$" SHA256SUMS | sha256sum --check - &&
+  curl -fsSLO "$url/$file.sha256" &&
+  sha256sum -c "$file.sha256" &&
   install -Dm755 "$file" "$HOME/.local/bin/tend"
+```
+
+**macOS** — for an Intel Mac, change `file` to `tend-darwin-amd64`.
+
+```sh
+version=v0.5.0
+file=tend-darwin-arm64
+url="https://github.com/pimlicolabs/tendctl/releases/download/$version"
+curl -fsSLO "$url/$file" &&
+  curl -fsSLO "$url/$file.sha256" &&
+  shasum -a 256 -c "$file.sha256" &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 "$file" "$HOME/.local/bin/tend"
 ```
 
 ## Build from source
@@ -139,7 +151,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$version" \
 "$HOME/.local/bin/tend" --version
 ```
 
-Add `$HOME/.local/bin` to your [PATH](#linux). To build a separate agent
+Add `$HOME/.local/bin` to your [PATH](#linux-and-macos). To build a separate agent
 for an Apple silicon Mac from the same checkout, run
 
 ```sh
@@ -160,7 +172,7 @@ An older version may misinterpret newer state.
 
 - With Homebrew, run `brew upgrade pimlicolabs/tap/tend` or
   `brew uninstall pimlicolabs/tap/tend`.
-- With the Linux installer, rerun it to upgrade. To uninstall a default install,
+- With the installer, rerun it to upgrade. To uninstall a default install,
   remove `~/.local/bin/tend`.
 
 Removing the CLI leaves the hosts and [their state](/docs/how-it-works/) intact.

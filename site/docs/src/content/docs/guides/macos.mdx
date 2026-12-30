@@ -4,19 +4,21 @@ description: Manage a Mac, your own or one you reach over SSH, with its files, H
 ---
 
 tend manages a Mac as it manages a Linux host: you plan, you apply, and what leaves
-the config leaves the Mac. It is tested on macOS 27 on Apple silicon. It can be built
-for Intel Macs too, but is not tested there.
+the config leaves the Mac. It is tested on macOS 27 on Apple silicon. Releases also
+include a binary for Intel Macs.
 
 ## Get tend for a Mac
 
-With [Homebrew](https://brew.sh/), run
+Run the [installer](/docs/install/#linux-and-macos) as your usual user.
 
 ```sh
-brew install pimlicolabs/tap/tend
-tend --version
+curl -fsSL https://tendctl.dev/docs/install.sh | sh
 ```
 
-You can also [build the CLI from source](/docs/install/#build-from-source).
+Follow any instructions to add `~/.local/bin` to your `PATH`, then check
+`tend --version`. You can also use [Homebrew](/docs/install/#homebrew-on-macos-or-linux)
+or [build from source](/docs/install/#build-from-source).
+
 To run `tend test` or manage Linux hosts from your Mac, get
 [a matching Linux binary](/docs/install/#another-platform).
 
@@ -35,10 +37,11 @@ variable then.
 
 **From another machine,** tend comes over SSH. Turn on Remote Login on the Mac, in
 System Settings under General, Sharing. From Linux or a Mac with a different
-CPU architecture, [build an agent](/docs/install/#build-from-source) for the
-target Mac. For Apple silicon, use
+CPU architecture, [download the agent](/docs/install/#another-platform) for
+the target Mac. Use `arm64` for Apple silicon or `amd64` for Intel.
 
 ```sh
+curl -fsSL https://tendctl.dev/docs/install.sh | sh -s -- --agent darwin/arm64
 tend apply -c dotfiles/ --host you@mac --agent-binary darwin/arm64=./tend-darwin-arm64
 ```
 

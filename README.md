@@ -21,15 +21,15 @@ says what works there.
 Install the `tend` CLI on your machine. It copies a binary to remote hosts
 over SSH.
 
-**Linux** (x86-64 or ARM64)
+**Linux and macOS** (x86-64 or ARM64)
 
 ```sh
 curl -fsSL https://tendctl.dev/docs/install.sh | sh
 ```
 
-The [installer](site/docs/public/install.sh) verifies the release checksum
-and installs to `~/.local/bin`. If needed, add it to your shell's path with
-`export PATH="$HOME/.local/bin:$PATH"`.
+The [installer](site/docs/public/install.sh) detects your OS and CPU, verifies
+the release checksum and installs to `~/.local/bin`. If needed, add it to your
+shell's path with `export PATH="$HOME/.local/bin:$PATH"`.
 
 **Homebrew** (macOS or Linux)
 
@@ -371,8 +371,9 @@ description or example, or a config in the documentation does not load.
 Run the e2e tests on the commit first, with `go run ./scripts/e2e -on all`, which
 is red for a flaky test too, and with `TEND_E2E_MAC` set: nothing runs them for you.
 Then push a tag such as `v0.1.0`. GitHub runs the lint, the unit tests and the
-website's build, and publishes static binaries, `tend-linux-amd64` and
-`tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
+website's build, then publishes Linux and macOS binaries for amd64 and
+arm64 to the GitHub release. Each `tend-<os>-<arch>` has a matching
+`.sha256` file for the installer. `SHA256SUMS` lists all four checksums.
 
 After publishing, update the version and source archive checksum in
 [the Homebrew formula](https://github.com/pimlicolabs/homebrew-tap/blob/main/Formula/tend.rb).

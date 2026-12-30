@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the Linux CLI, or fetch the matching Linux agent for an existing CLI.
+# Install tend on Linux or macOS, or fetch a matching agent for another platform.
 set -eu
 
 fail() {
@@ -11,29 +11,33 @@ main() {
     releases=https://github.com/pimlicolabs/tendctl/releases
     if [ "$#" = 0 ]; then
         case $(uname -s) in
-            Linux) ;;
-            Darwin) fail "On a Mac, run: brew install pimlicolabs/tap/tend" ;;
-            *) fail "The installer supports Linux. See https://tendctl.dev/docs/install/" ;;
+            Linux) os=linux ;;
+            Darwin) os=darwin ;;
+            *) fail "The installer supports Linux and macOS. See https://tendctl.dev/docs/install/" ;;
         esac
         case $(uname -m) in
             x86_64|amd64) arch=amd64 ;;
             aarch64|arm64) arch=arm64 ;;
-            *) fail "No Linux release for $(uname -m). See https://tendctl.dev/docs/install/#build-from-source" ;;
+            *) fail "No $os release for $(uname -m). See https://tendctl.dev/docs/install/#build-from-source" ;;
         esac
+        # A shell running under Rosetta reports x86_64 on Apple silicon.
+        if [ "$os/$arch" = darwin/amd64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+            arch=arm64
+        fi
         version=${TEND_VERSION:-latest}
         dir=${TEND_INSTALL_DIR:-"$HOME/.local/bin"}
         name=tend
     elif [ "$#" = 2 ] && [ "$1" = --agent ]; then
         case $2 in
-            linux/amd64|linux/arm64) arch=${2#linux/} ;;
-            *) fail "Expected linux/amd64 or linux/arm64 after --agent" ;;
+            linux/amd64|linux/arm64|darwin/amd64|darwin/arm64) os=${2%/*}; arch=${2#*/} ;;
+            *) fail "Expected linux/amd64, linux/arm64, darwin/amd64 or darwin/arm64 after --agent" ;;
         esac
         version=$(tend --version) || fail "Install tend and add it to PATH first"
         version=${version#tend version }
         dir=.
-        name=tend-linux-$arch
+        name=tend-$os-$arch
     else
-        fail "Usage: sh install.sh [--agent linux/amd64|linux/arm64]"
+        fail "Usage: sh install.sh [--agent os/arch]"
     fi
 
     if [ "$version" = latest ]; then
@@ -53,12 +57,12 @@ main() {
     tmp=$(mktemp -d "$dir/.tend.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    asset=tend-linux-$arch
+    asset=tend-$os-$arch
     echo "Downloading $asset ($version)"
-    curl -qfsSL --proto '=https' -o "$tmp/SHA256SUMS" "$url/SHA256SUMS"
+    curl -qfsSL --proto '=https' -o "$tmp/$asset.sha256" "$url/$asset.sha256"
     curl -qfsSL --proto '=https' -o "$tmp/$asset" "$url/$asset"
 
-    expected=$(awk -v file="$asset" '$2 == file {print $1}' "$tmp/SHA256SUMS")
+    expected=$(awk -v file="$asset" '$2 == file {print $1}' "$tmp/$asset.sha256")
     if command -v sha256sum >/dev/null; then
         actual=$(sha256sum < "$tmp/$asset")
     else
@@ -76,7 +80,7 @@ main() {
         fi
         echo "Next: tend --version"
     else
-        echo "Use --agent-binary linux/$arch=$dest"
+        echo "Use --agent-binary $os/$arch=$dest"
     fi
 }
 
