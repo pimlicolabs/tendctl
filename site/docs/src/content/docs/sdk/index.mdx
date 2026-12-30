@@ -97,7 +97,10 @@ func agentBinary(goos, goarch string) (string, error) {
 }
 ```
 
-It needs a module, the SDK, and a `tend` binary to copy to the host:
+You'll need Go and Docker. Create a module, add the SDK and build the `tend`
+binary that your program will copy to the container. For ARM64 containers
+(the default on Apple silicon), replace both occurrences of `amd64` with
+`arm64` in the build command.
 
 ```sh
 mkdir provision && cd provision
@@ -108,11 +111,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/tend-linux-amd64 \
   github.com/pimlicolabs/tendctl/cmd/tend
 ```
 
-Write `GOARCH=arm64` and `bin/tend-linux-arm64` where Docker runs `arm64` containers, as
-on a Mac with Apple silicon. Save the program as `main.go`, and run it twice:
+Save the program as `main.go` in `provision/` and run it twice.
 
 ```sh
-docker run -d --name web ubuntu:24.04 sleep infinity
+docker run -d --rm --name web ubuntu:24.04 sleep infinity
 go run . web
 go run . web
 ```
@@ -177,10 +179,13 @@ The [reference](/docs/reference/go/) has every package.
 All code in this guide is from programs in
 [`examples/sdk`](https://github.com/pimlicolabs/tendctl/tree/main/examples/sdk). The other
 pages run them from a clone of the repository, with the container from above and an agent
-binary for it:
+binary for it. As above, replace both occurrences of `amd64` with `arm64` for
+ARM64 containers.
 
 ```sh
 git clone https://github.com/pimlicolabs/tendctl
 cd tendctl
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/tend-linux-amd64 ./cmd/tend
 ```
+
+After the examples, `docker stop web` stops and removes the container you started above.

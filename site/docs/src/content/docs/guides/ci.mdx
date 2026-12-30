@@ -15,12 +15,15 @@ tend test -c config/
 ```
 
 `tend validate` needs no host, variables or secrets. `tend test` needs Docker.
+If the container's OS or architecture differs from the runner's, pass
+[`--agent-binary`](/docs/install/#another-platform) to `tend test`.
 It refuses a config with resources that need systemd, such as a `systemd_service`:
 [check that one on a real host](/docs/guides/writing-configs/#check-your-work).
 Both commands cover the [modules](/docs/guides/modules/) that the config calls. `tend fmt`
 checks only the directories that `-c` names, so repeat it for each module.
-When the config declares a [provider](/docs/guides/providers/), every command but
-`tend fmt` downloads it when it is not in `~/.cache/tend/providers`. For one in a private
+When the config declares a [provider](/docs/guides/providers/), `tend validate`
+downloads its schema and `tend test` downloads its binary. Both use the same
+cache (`~/.cache/tend/providers` on Linux by default). For one in a private
 repository, set `GH_TOKEN`: the token that GitHub Actions gives a workflow reads only the
 workflow's own repository.
 

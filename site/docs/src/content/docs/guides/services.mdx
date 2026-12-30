@@ -41,25 +41,27 @@ systemd_service "hello" {
 
 A `systemd_service` with a `unit_file` is kept running and starts at boot, unless the
 config says otherwise. A job that a timer starts and that ends by itself needs
-`running = false`; its `.timer` is a `systemd_service` of its own. The plan fails for a
-unit that is to start at boot but has no `[Install]` section that says when.
+`running = false` and `enabled = false`. Its `.timer` is a `systemd_service` of its
+own. The plan fails for a unit that is to start at boot but has no `[Install]`
+section that says when.
 
 ## A service that something else installs
 
 Without `unit_file`, tend manages only the state of a unit that something else provides,
-such as a package. Then `running` is required, since nothing else says what tend is to do
-with it. `true` keeps the service running and has it start at boot. `false` keeps it
-stopped, also after a boot:
+such as a package. Set `running` to control whether it runs now and `enabled` to
+control whether it starts at boot. To stop a service and keep it off after a reboot,
+set both to `false`.
 
 ```hcl
 systemd_service "cups" {
   name    = "cups"
   running = false
+  enabled = false
 }
 ```
 
-Set `enabled` where the two differ: with `running = true` and `enabled = false` the
-service runs now, and nothing starts it at the next boot.
+In v0.5.0, `running` and `enabled` both default to `true`. On `main`,
+`running` is required without `unit_file` and `enabled` defaults to `running`.
 
 ## Restart or reload on changes
 

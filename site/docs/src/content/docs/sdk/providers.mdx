@@ -30,17 +30,18 @@ software what it has. Providers work on Linux hosts only.
 
 ## Try the example
 
-The code on this page is from `examples/sdk/provider-redis` in tend's repository. It
+The code on this page is from
+[`examples/sdk/provider-redis`](https://github.com/pimlicolabs/tendctl/tree/main/examples/sdk/provider-redis). It
 has two types: `redis_user`, with a password, and `redis_library`, which loads a file
 of functions into the server.
 
-Make it a module of your own, with the version of tend that you run, and build it for
-your hosts. The first line takes the version from what `tend --version` prints, such as
-`tend version v0.4.0`:
+Use Go and an [installed release of tend](/docs/install/). The first line reads
+its tag, for example `v0.5.0`, so the example and the SDK match your CLI.
+If `tend --version` says `dev`, start with a [tagged build](/docs/install/#build-from-source).
 
 ```sh
 version=$(tend --version | cut -d ' ' -f 3)
-git clone --branch "$version" https://github.com/pimlicolabs/tendctl
+git clone --depth 1 --branch "$version" https://github.com/pimlicolabs/tendctl
 cp -r tendctl/examples/sdk/provider-redis tend-redis
 cd tend-redis
 
@@ -50,7 +51,10 @@ go mod tidy
 
 mkdir dist
 go run . schema > dist/tend-redis-schema.json
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/tend-redis-linux-amd64 .
+for arch in amd64 arm64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o "dist/tend-redis-linux-$arch" .
+done
+tend validate -c config/
 ```
 
 Its config installs Redis, and makes a user and a library in it:
@@ -91,8 +95,11 @@ redis_user "app" {
 }
 ```
 
+Set `APP_REDIS_PASSWORD` in the environment. Replace `you@server` with a
+disposable Ubuntu host. If your computer runs a different OS or architecture,
+include [`--agent-binary`](/docs/install/#another-platform).
+
 ```sh
-export APP_REDIS_PASSWORD=...
 tend apply -c config/ --host you@server
 ```
 

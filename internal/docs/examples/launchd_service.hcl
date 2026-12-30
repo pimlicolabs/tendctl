@@ -29,4 +29,5 @@ launchd_service "notes" {
 launchd_service "updater" {
   name    = "com.example.updater"
   running = false
+  enabled = false
 }
