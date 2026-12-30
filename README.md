@@ -193,8 +193,8 @@ order, and nothing about a fleet is stored: the state of each host stays on it.
 
 ## How it works
 
-The controller (your machine, CI, or a program of yours) copies a binary for the
-host's platform to it, collects the host's facts, and evaluates the config into a JSON
+The controller (your machine, CI, or a program of yours) sends the host a binary
+for its platform, collects the host's facts, and evaluates the config into a JSON
 graph. Then it runs the binary on the host as an agent, as root (via `sudo`, with
 the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and

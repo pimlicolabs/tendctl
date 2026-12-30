@@ -16,7 +16,7 @@ and an SSH host are optional.
 <Steps>
 
 1. In a new working directory, run `mkdir config`. Save this as
-   `config/main.hcl`. Both files go under a directory of their own.
+   `config/main.hcl`.
 
    ```hcl title="config/main.hcl"
    variable "greeting" {
@@ -99,8 +99,9 @@ and an SSH host are optional.
 
 ## Change something by hand
 
-Edit `/opt/tend-demo/greeting.txt` on the host, then plan again. tend lists the edit, and what it
-would do about it:
+On the host, replace the contents of `/opt/tend-demo/greeting.txt` with
+`Edited by hand.` followed by a newline. Plan again. tend shows the edit and
+what it would do about it.
 
 ```text
 Changed outside tend since the last apply:

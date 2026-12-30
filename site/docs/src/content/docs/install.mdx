@@ -3,9 +3,12 @@ title: Install tend
 description: Install the tend CLI on Linux or macOS, verify the download, and get a matching binary for Docker or SSH.
 ---
 
-Install `tend` on the machine where you run commands. For a remote host you need
-SSH access and either root or `sudo` there. tend copies a binary over SSH when it
-needs one. There is no service to set up.
+Install `tend` on the machine where you run commands. Choose the
+[Linux installer](#linux), [Homebrew](#homebrew-on-macos-or-linux) or a
+[source build](#build-from-source).
+
+For a remote host you need SSH access and either root or `sudo` there. tend
+copies a binary over SSH when it needs one. There is no service to set up.
 
 ## Linux
 
@@ -15,11 +18,11 @@ For x86-64 and 64-bit ARM, run this as your usual user with `curl` installed.
 curl -fsSL https://tendctl.dev/docs/install.sh | sh
 ```
 
-The [installer](https://github.com/pimlicolabs/tendctl/blob/main/site/docs/public/install.sh)
-picks the latest Linux binary for your CPU, checks it against the release's
-`SHA256SUMS` and installs it as `~/.local/bin/tend`. It leaves your shell settings
-alone. If the installer asks you to put that directory on `PATH`, run this now
-and add it to `~/.bashrc` or `~/.zshrc` for new terminals.
+The [installer](/docs/install.sh) picks the latest Linux binary for your CPU,
+checks it against the release's `SHA256SUMS` and installs it as
+`~/.local/bin/tend`. It leaves your shell settings alone. If the installer
+asks you to put that directory on `PATH`, run this now and add it to
+`~/.bashrc` or `~/.zshrc` for new terminals.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -99,6 +102,8 @@ tend test -c config/ --agent-binary linux/arm64=./tend-linux-arm64
 ```
 
 If you see `the host is linux/amd64`, use `amd64` in both commands instead.
+If `tend --version` says `dev`, build both the CLI and agent from the same
+checkout.
 
 ## Manual Linux install
 
