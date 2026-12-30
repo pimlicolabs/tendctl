@@ -9,28 +9,24 @@ for Intel Macs too, but is not tested there.
 
 ## Get tend for a Mac
 
-Releases have no macOS binary yet, so build one from
-[tend's source](https://github.com/pimlicolabs/tendctl). You need Go, and can do
-it on the Mac or on another machine. Take the latest release, and use the same one on
-your other machines:
+With [Homebrew](https://brew.sh/), run
 
 ```sh
-git clone https://github.com/pimlicolabs/tendctl.git
-cd tendctl
-git checkout "$(git describe --tags --abbrev=0)" # the latest release
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
+brew install pimlicolabs/tap/tend
+tend --version
 ```
 
-For an Intel Mac, write `amd64` in place of `arm64`.
+You can also [build the CLI from source](/docs/install/#build-from-source).
+To run `tend test` or manage Linux hosts from your Mac, get
+[a matching Linux binary](/docs/install/#another-platform).
 
 ## Two ways in
 
-**On the Mac itself,** put the file on your `PATH` as `tend` and run it with `sudo`,
-for a plan too:
+**On the Mac itself,** run tend with `sudo`, for a plan too.
 
 ```sh
-sudo tend plan  -c dotfiles/
-sudo tend apply -c dotfiles/
+sudo "$(command -v tend)" plan  -c dotfiles/
+sudo "$(command -v tend)" apply -c dotfiles/
 ```
 
 `sudo` does not pass on your environment variables:
@@ -38,8 +34,9 @@ sudo tend apply -c dotfiles/
 variable then.
 
 **From another machine,** tend comes over SSH. Turn on Remote Login on the Mac, in
-System Settings under General, Sharing. tend copies itself to the host, and a Linux
-machine's tend does not run on a Mac, so say where the Mac's is:
+System Settings under General, Sharing. From Linux or a Mac with a different
+CPU architecture, [build an agent](/docs/install/#build-from-source) for the
+target Mac. For Apple silicon, use
 
 ```sh
 tend apply -c dotfiles/ --host you@mac --agent-binary darwin/arm64=./tend-darwin-arm64
@@ -261,13 +258,14 @@ launchd_service "notes" {
 launchd reads. `man launchd.plist` lists its keys.
 
 Leave `plist` out for a job that something else installs, such as an app. tend then
-manages only whether it runs, and `running` is required. This keeps an updater off, also
-after a boot:
+manages only its state. Set both flags to keep an updater off now and after a
+reboot. In v0.5.0, `enabled` defaults to true even when `running` is false.
 
 ```hcl
 launchd_service "updater" {
   name    = "com.example.updater"
   running = false
+  enabled = false
 }
 ```
 

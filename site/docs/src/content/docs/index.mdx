@@ -9,6 +9,9 @@ tend configures Linux hosts and Macs from files that describe them. You declare
 the files, packages, users and services a host should have, in HCL; tend shows
 what it would change, then changes it.
 
+[Install tend](/docs/install/) and [try your first config](/docs/quickstart/).
+Here is a web server on Debian with Caddy available from apt.
+
 ```hcl title="config/main.hcl"
 variable "domain" {}
 
@@ -18,13 +21,14 @@ apt_package "caddy" {
 
 file "caddyfile" {
   path       = "/etc/caddy/Caddyfile"
-  content    = templatefile("Caddyfile.tmpl", { domain = var.domain })
+  content    = "${var.domain} {\n  reverse_proxy :8099\n}\n"
   depends_on = apt_package.caddy
 }
 
 systemd_service "caddy" {
   name         = "caddy"
   running      = true
+  depends_on   = apt_package.caddy
   restarted_by = file.caddyfile # restart when the Caddyfile changes
 }
 ```
@@ -44,8 +48,8 @@ run a list of steps:
 - **What was there is not deleted unasked.** tend knows what it created and what
   it found. To remove something it found, you say whether to delete or keep it.
 
-There is nothing to install on the host. tend is one static binary that copies
-itself over SSH and runs there as root.
+tend copies a binary over SSH and runs it as root. If the host has a different
+OS or CPU architecture, [provide a matching binary](/docs/install/#another-platform).
 
 It grows with what you manage. A [module](/docs/guides/modules/) describes a part
 of a host once, for any config to call. A [fleet file](/docs/guides/fleets/) lists
@@ -62,7 +66,8 @@ migration path. Try it on hosts you can rebuild before you rely on it.
 ## Where to go next
 
 <CardGrid>
-	<LinkCard title="Quickstart" description="Install tend, then plan and apply a first config." href="/docs/quickstart/" />
+	<LinkCard title="Install tend" description="Get tend for Linux or macOS, then check your installation." href="/docs/install/" />
+	<LinkCard title="Quickstart" description="Validate, test and apply a first config." href="/docs/quickstart/" />
 	<LinkCard title="How it works" description="State, ownership and drift: what tend remembers and why." href="/docs/how-it-works/" />
 	<LinkCard title="Modules" description="Describe a part of a host once, then use it in any config." href="/docs/guides/modules/" />
 	<LinkCard title="Fleets" description="List your hosts in one file, and plan or apply them together." href="/docs/guides/fleets/" />

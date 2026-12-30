@@ -10,7 +10,7 @@ const fonts =
 	'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;700&family=Space+Grotesk:wght@500;600;700&display=swap';
 
 export default defineConfig({
-	site: 'https://tend.dev',
+	site: 'https://tendctl.dev',
 	base: '/docs',
 	trailingSlash: 'always',
 	integrations: [
@@ -49,7 +49,7 @@ export default defineConfig({
 			},
 			plugins: [starlightLinksValidator()],
 			sidebar: [
-				{ label: 'Start here', items: ['index', 'quickstart', 'how-it-works'] },
+				{ label: 'Start here', items: ['index', 'install', 'quickstart', 'how-it-works'] },
 				{
 					label: 'Guides',
 					items: [

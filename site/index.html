@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tend — declarative configuration for Linux hosts and Macs</title>
 <meta name="description" content="Declarative, stateful configuration for Linux hosts and Macs in HCL. Remove a resource from the config and tend removes it from the host; hand edits show up as drift.">
+<link rel="canonical" href="https://tendctl.dev/">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet">
@@ -17,9 +18,18 @@ pre{margin:0;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:13.5p
 .cmp th,.cmp td{border-bottom:1px solid #DDD8CD;padding:16px 20px;text-align:left;vertical-align:top}
 .cmp tbody tr:last-child th,.cmp tbody tr:last-child td{border-bottom:none}
 .tab{background:transparent;color:#15171A}.tab[aria-selected=true]{background:#15171A;color:#F5F3EE}
+h1{text-wrap:balance}
+#top pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.commands{background:#15171A;color:#E6E4DE;border-radius:10px;padding:0 18px}
+.command{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 12px;padding:12px 0}
+.command+.command{border-top:1px solid #363A40}
+.command span{color:#8FD3A6;font-size:13px;font-weight:600}
+.command code{grid-column:1 / -1;font:13.5px/1.6 'JetBrains Mono',ui-monospace,monospace;white-space:normal;text-wrap:balance;overflow-wrap:anywhere;user-select:all}
+.command button{border:1px solid #52575F;border-radius:6px;background:transparent;color:inherit;font:500 13px Inter,sans-serif;cursor:pointer;min-width:66px;padding:6px 10px}
+.command button:hover,.command button:focus-visible{color:#8FD3A6;border-color:currentColor}
 [hidden]{display:none!important}
 code,pre{font-variant-ligatures:none}code{white-space:nowrap}
-@media (max-width:640px){h1{font-size:44px!important}h2[style*="font-size: 44px"],h2[style*="font-size: 40px"]{font-size:32px!important}.navlink{display:none}}
+@media (max-width:640px){.command code{font-size:12px}#top{padding:44px 20px!important;gap:32px!important}header>div{padding:14px 20px!important}nav{gap:16px!important}h1{font-size:clamp(36px,10vw,44px)!important}h2[style*="font-size: 44px"],h2[style*="font-size: 40px"]{font-size:32px!important}.navlink{display:none}}
 </style>
 </head>
 <body>
@@ -39,25 +49,33 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 <a href="#compare" class="navlink" style="color: #15171A; text-decoration: none">Compare</a>
 <a href="/docs/" style="color: #15171A; text-decoration: none">Docs</a>
 <a href="https://github.com/pimlicolabs/tendctl" style="color: #15171A; text-decoration: none">GitHub</a>
-<a href="#install" style="background: #15171A; color: #F5F3EE; text-decoration: none; padding: 11px 18px; border-radius: 8px; min-height: 22px">Install</a>
+<a href="/docs/install/" style="background: #15171A; color: #F5F3EE; text-decoration: none; padding: 11px 18px; border-radius: 8px; min-height: 22px">Install</a>
 </nav>
 </div>
 </header>
 
 <!-- HERO -->
-<section id="top" style="max-width: 1200px; margin: 0 auto; padding: 88px 32px 96px; display: flex; flex-wrap: wrap; gap: 56px; align-items: center">
+<section id="top" style="max-width: 1200px; margin: 0 auto; padding: 64px 32px 72px; display: flex; flex-wrap: wrap; gap: 56px; align-items: center">
 <div style="flex: 1 1 440px; min-width: 0; display: flex; flex-direction: column; gap: 28px">
-<h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 64px; line-height: 1.02; letter-spacing: -0.035em">Declare the host.<br>tend keeps it that way.</h1>
-<p style="margin: 0; font-size: 19px; line-height: 1.55; color: #4A4E54; max-width: 520px">Files, packages, users and services in plain HCL. Like Terraform, tend keeps state — so a resource you delete from the config is removed from the host, and anything changed by hand shows up in the next plan.</p>
+<h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 64px; line-height: 1.02; letter-spacing: -0.035em">Declare the host.<br>tend keeps it that&nbsp;way.</h1>
+<p style="margin: 0; font-size: 19px; line-height: 1.55; color: #4A4E54; max-width: 520px">Manage Linux hosts and Macs in HCL. Preview changes to files, packages, users and services. See hand edits in the next plan and remove resources by taking them out of your config.</p>
 <div id="install" style="display: flex; flex-direction: column; gap: 12px">
-<div style="background: #15171A; color: #E6E4DE; border-radius: 10px; padding: 16px 20px; display: flex; align-items: flex-start; gap: 14px">
-<span style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px; line-height: 1.6; color: #8FD3A6" aria-hidden="true">$</span>
-<code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px; line-height: 1.6; white-space: normal; overflow-wrap: anywhere; flex: 1 1 auto; min-width: 0">curl -fsSLo tend https://github.com/pimlicolabs/tendctl/releases/latest/download/tend-linux-amd64</code>
+<div class="commands">
+<div class="command">
+<span>Linux · x86-64 &amp; ARM64</span>
+<button type="button" aria-label="Copy Linux install command" hidden>Copy</button>
+<code>curl -fsSL https://tendctl.dev/docs/install.sh | sh</code>
 </div>
-<p style="margin: 0; font-size: 14px; line-height: 1.5; color: #55595F; max-width: 520px">Alpha: the config language, state format and CLI can change in any release. No warranty and no bug bounty; see the <a href="https://github.com/pimlicolabs/tendctl/security/policy">security policy</a>.</p>
+<div class="command">
+<span>Homebrew · macOS &amp; Linux</span>
+<button type="button" aria-label="Copy Homebrew install command" hidden>Copy</button>
+<code>brew install pimlicolabs/tap/tend</code>
+</div>
+</div>
+<p style="margin: 0; font-size: 14px; line-height: 1.5; color: #55595F; max-width: 520px">tend is in alpha. The config language, state and CLI can change in any release. No warranty or bug bounty. See the <a href="https://github.com/pimlicolabs/tendctl/security/policy">security policy</a>.</p>
 <div style="display: flex; flex-wrap: wrap; gap: 12px">
-<a href="/docs/" style="background: #2E6B45; color: #FFFFFF; text-decoration: none; padding: 13px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Read the docs</a>
-<a href="#examples" style="border: 1px solid #15171A; color: #15171A; text-decoration: none; padding: 12px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">See a config</a>
+<a href="/docs/quickstart/" style="background: #2E6B45; color: #FFFFFF; text-decoration: none; padding: 13px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Quickstart</a>
+<a href="/docs/install/" style="border: 1px solid #15171A; color: #15171A; text-decoration: none; padding: 12px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Installation guide</a>
 </div>
 </div>
 </div>
@@ -77,7 +95,7 @@ Changes:
       mode: <span class="s">"0666"</span> → <span class="s">"0644"</span>
       sha256: <span class="s">"6b56e39c…"</span> → <span class="s">"3d21319e…"</span>
         @@ -1,3 +1,3 @@
-         tend.dev {
+         example.com {
 <span class="m">        -  reverse_proxy :8080</span>
 <span class="k">        +  reverse_proxy :8099</span>
          }
@@ -89,7 +107,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 
 <!-- PILLARS -->
 <section style="border-top: 1px solid #DDD8CD; border-bottom: 1px solid #DDD8CD; background: #EFECE4">
-<div style="max-width: 1200px; margin: 0 auto; padding: 56px 32px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 40px">
+<div style="max-width: 1200px; margin: 0 auto; padding: 56px 32px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 40px">
 <div style="display: flex; flex-direction: column; gap: 10px">
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Delete means delete</h2>
 <p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">State lives in <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">/var/lib/tend</code>. Take a package or a file out of the config and the next apply takes it off the host. No cleanup tasks.</p>
@@ -112,7 +130,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">Wherever a host should match its config.</h2>
 <p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">Production servers, CI runners, developer machines. Any host where the config should be the whole truth, and every change should show up in a plan first.</p>
 </div>
-<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px">
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 20px">
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4M7 9l2 2-2 2M12 13h4"></path></svg>
 <h3 style="margin: 0; font-size: 19px; font-weight: 600">Developer machines</h3>
@@ -163,7 +181,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 
 <div style="display: flex; flex-wrap: wrap; gap: 24px; align-items: stretch">
 <div style="flex: 999 1 560px; min-width: 0; background: #15171A; border-radius: 14px; overflow: hidden">
-<div style="padding: 12px 20px; border-bottom: 1px solid #2A2E33; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8B9198"><span data-panel="service dev data">config/main.hcl</span><span data-panel="fleet" hidden>fleet.hcl</span></div>
+<div style="padding: 12px 20px; border-bottom: 1px solid #2A2E33; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8B9198"><span data-panel="service data">config/main.hcl</span><span data-panel="dev" hidden>base/main.hcl</span><span data-panel="fleet" hidden>fleet.hcl</span></div>
 <div data-panel="service">
 <pre style="padding: 22px 24px; color: #E6E4DE"><span class="k">variable</span> <span class="s">"domain"</span> {}
 
@@ -173,7 +191,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 
 <span class="k">file</span> <span class="s">"caddyfile"</span> {
   <span class="a">path</span>       = <span class="s">"/etc/caddy/Caddyfile"</span>
-  <span class="a">content</span>    = templatefile(<span class="s">"Caddyfile.tmpl"</span>, { domain = var.domain })
+  <span class="a">content</span>    = <span class="s">"${var.domain} {\n  reverse_proxy :8099\n}\n"</span>
   <span class="a">depends_on</span> = apt_package.caddy
 }
 
@@ -185,7 +203,11 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 }</pre>
 </div>
 <div data-panel="dev" hidden>
-<pre style="padding: 22px 24px; color: #E6E4DE"><span class="c"># tend apply -c base/ -c people/ada/ --host ada@devbox</span>
+<pre style="padding: 22px 24px; color: #E6E4DE"><span class="c"># tend apply -c base/ --host ada@devbox</span>
+
+<span class="k">variable</span> <span class="s">"full_name"</span> {
+  <span class="a">default</span> = <span class="s">"Ada Lovelace"</span>
+}
 
 <span class="k">git_config</span> <span class="s">"name"</span> {
   <span class="a">user</span>  = host.user
@@ -194,9 +216,9 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 }
 
 <span class="k">git_repo</span> <span class="s">"app"</span> {
-  <span class="a">for_each</span> = toset([<span class="s">"api"</span>, <span class="s">"web"</span>])
-  <span class="a">url</span>      = <span class="s">"git@github.com:acme/${each.key}.git"</span>
-  <span class="a">path</span>     = <span class="s">"/home/${host.user}/code/${each.key}"</span>
+  <span class="a">for_each</span> = toset([<span class="s">"tendctl"</span>, <span class="s">"tend-examples"</span>])
+  <span class="a">url</span>      = <span class="s">"https://github.com/pimlicolabs/${each.key}.git"</span>
+  <span class="a">path</span>     = <span class="s">"${host.home}/${each.key}"</span>
   <span class="a">user</span>     = host.user
 }
 
@@ -213,7 +235,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 }
 
 <span class="k">file</span> <span class="s">"env"</span> {
-  <span class="a">path</span>    = <span class="s">"/etc/app/env"</span>
+  <span class="a">path</span>    = <span class="s">"/etc/app.env"</span>
   <span class="a">content</span> = <span class="s">"DATABASE_URL=${var.database_url}\n"</span>
   <span class="a">mode</span>    = <span class="s">"0600"</span>
 }
@@ -257,8 +279,8 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div data-panel="service">
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">A service and its config, wired together</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference or <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">depends_on</code> orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">restarted_by</code> restarts Caddy only when its file actually changed, and <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">reloaded_by</code> would reload it. Templates use the same HCL syntax as the config.</p>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Delete the three blocks and apply: the package, the file and the unit are gone.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference or <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">depends_on</code> orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">restarted_by</code> restarts Caddy only when its file actually changed, and <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">reloaded_by</code> would reload it.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">On a Debian server with Caddy available from apt, set <code style="white-space: normal">--var domain=example.com</code> to point a domain at the app listening on port 8099. See the <a href="/docs/guides/services/">service guide</a>.</p>
 </div>
 </div>
 <div data-panel="dev" hidden>
@@ -279,7 +301,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">One file, every host</h3>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A <a href="/docs/guides/fleets/">fleet file</a> says which config directories and which values each host gets. tend plans the hosts side by side, shows the plans together and asks once. A <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">hosts</code> block makes hosts from data, such as a JSON file that Terraform writes.</p>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">--on web</code> picks a group. After a host fails, no other is started. Each host keeps its own state, so there is none to share.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">--on web</code> picks a group. Each host keeps its own state. Explore <a href="https://github.com/pimlicolabs/tend-examples">complete examples</a> including WireGuard and PostgreSQL replication.</p>
 </div>
 </div>
 </div>
@@ -296,7 +318,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
 <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #2E6B45">01 · controller</span>
 <h3 style="margin: 0; font-size: 18px; font-weight: 600">Copy over, read the facts</h3>
-<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #4A4E54">Your laptop or CI connects over SSH or to a Docker container and copies its own static binary there, which reads the host's facts.</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #4A4E54">Your laptop or CI connects over SSH or to a Docker container. It copies a <a href="/docs/install/#another-platform">binary for that platform</a> to read the host’s facts.</p>
 </li>
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
 <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #2E6B45">02 · controller</span>
@@ -468,18 +490,19 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 
 <!-- CTA -->
 <section style="max-width: 1200px; margin: 0 auto; padding: 72px 32px 96px">
-<div style="background: #15171A; color: #F5F3EE; border-radius: 18px; padding: 64px 56px; display: flex; flex-wrap: wrap; gap: 40px; align-items: center; justify-content: space-between">
+<div style="background: #15171A; color: #F5F3EE; border-radius: 18px; padding: clamp(24px, 5vw, 64px) clamp(18px, 4vw, 56px); display: flex; flex-wrap: wrap; gap: 40px; align-items: center; justify-content: space-between">
 <div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
-<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.06; letter-spacing: -0.03em">Plan your first host in five minutes.</h2>
-<p style="margin: 0; font-size: 17px; line-height: 1.55; color: #B9BCC0">Static binaries for linux/amd64 and linux/arm64, with SHA256SUMS on every release. For a Mac, <a href="/docs/guides/macos/#get-tend-for-a-mac" style="color: #8FD3A6">build one</a>.</p>
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.06; letter-spacing: -0.03em">Try a config without a server.</h2>
+<p style="margin: 0; font-size: 17px; line-height: 1.55; color: #B9BCC0">After you <a href="/docs/install/" style="color: #8FD3A6">install tend</a>, validate a config locally. The quickstart shows how to test it in Docker and apply it over SSH.</p>
 </div>
 <div style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
-<pre style="background: #0E1012; border: 1px solid #2A2E33; border-radius: 10px; padding: 18px 20px; color: #E6E4DE; font-size: 13px"><span class="p">$</span> chmod +x tend &amp;&amp; sudo mv tend /usr/local/bin/
-<span class="p">$</span> tend test -c config/
-<span class="p">$</span> tend apply -c config/ --host you@server</pre>
+<pre style="background: #0E1012; border: 1px solid #2A2E33; border-radius: 10px; padding: 18px 20px; color: #E6E4DE; font-size: 13px"><span class="p">$</span> mkdir tend-demo &amp;&amp; cd tend-demo
+<span class="p">$</span> echo 'directory "app" { path = "/opt/app" }' &gt; main.hcl
+<span class="p">$</span> tend validate
+The config is valid.</pre>
 <div style="display: flex; flex-wrap: wrap; gap: 12px">
-<a href="https://github.com/pimlicolabs/tendctl/releases" style="background: #8FD3A6; color: #15171A; text-decoration: none; padding: 13px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Download</a>
-<a href="https://github.com/pimlicolabs/tendctl" style="border: 1px solid #5A5F66; color: #F5F3EE; text-decoration: none; padding: 12px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Star on GitHub</a>
+<a href="/docs/quickstart/" style="background: #8FD3A6; color: #15171A; text-decoration: none; padding: 13px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">Quickstart</a>
+<a href="https://github.com/pimlicolabs/tendctl" style="border: 1px solid #5A5F66; color: #F5F3EE; text-decoration: none; padding: 12px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">View on GitHub</a>
 </div>
 </div>
 </div>
@@ -488,12 +511,29 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <footer style="border-top: 1px solid #DDD8CD">
 <div style="max-width: 1200px; margin: 0 auto; padding: 28px 32px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; font-size: 14px; color: #55595F">
 <span>tend · published as <code style="font-family: 'JetBrains Mono', monospace; font-size: 13px">tendctl</code> · alpha · by Pimlico</span>
-<span style="display: flex; flex-wrap: wrap; gap: 10px 24px"><a href="/docs/" style="color: #55595F">Docs</a><a href="https://github.com/pimlicolabs/tendctl/releases" style="color: #55595F">Releases</a><a href="https://github.com/pimlicolabs/tendctl/blob/main/LICENSE" style="color: #55595F">MIT License</a><a href="https://github.com/pimlicolabs/tendctl/security/policy" style="color: #55595F">Security</a><a href="https://github.com/pimlicolabs/tendctl" style="color: #55595F">GitHub</a></span>
+<span style="display: flex; flex-wrap: wrap; gap: 10px 24px"><a href="/docs/" style="color: #55595F">Docs</a><a href="https://github.com/pimlicolabs/tend-examples" style="color: #55595F">Examples</a><a href="https://github.com/pimlicolabs/tend-providers" style="color: #55595F">Providers</a><a href="https://github.com/pimlicolabs/tendctl/releases" style="color: #55595F">Releases</a><a href="https://github.com/pimlicolabs/tendctl/blob/main/LICENSE" style="color: #55595F">MIT License</a><a href="https://github.com/pimlicolabs/tendctl/security/policy" style="color: #55595F">Security</a><a href="https://github.com/pimlicolabs/tendctl" style="color: #55595F">GitHub</a></span>
 </div>
 </footer>
 
 </div>
 <script>
+document.querySelectorAll('.command').forEach(function (row) {
+  var code = row.querySelector('code');
+  var button = row.querySelector('button');
+  if (!navigator.clipboard) return;
+  button.hidden = false;
+  button.addEventListener('click', async function () {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent = 'Copied';
+    } catch {
+      window.getSelection().selectAllChildren(code);
+      button.textContent = 'Selected';
+    }
+    setTimeout(function () { button.textContent = 'Copy'; }, 2000);
+  });
+});
+
 document.querySelectorAll('.tab').forEach(function (tab) {
   tab.addEventListener('click', function () {
     var key = tab.dataset.tab;
