@@ -16,7 +16,11 @@ The Docker build runs the same steps and serves the result with Caddy.
 
 The [benchmark repository](https://github.com/pimlicolabs/tend-benchmarks)
 owns the cases, results and viewer. It publishes a four-file archive for each
-site release. `benchmarks.json` pins the release tag and SHA-256. Until the
+site release. The build inserts the homepage header and footer into the
+viewer's `<!-- site header -->` and `<!-- site footer -->` slots. Links to
+homepage sections still point to the homepage from `/benchmarks/`.
+
+`benchmarks.json` pins the release tag and SHA-256. Until the
 first public release is approved the pin is `null` and the site omits the
 viewer and its links. A failed download or checksum stops the build.
 

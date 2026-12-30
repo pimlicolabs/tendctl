@@ -15,14 +15,26 @@ async function download({ tag, sha256 }) {
   return archive
 }
 
-function install(archive) {
+// Navigation belongs to the host site. Resolve homepage anchors from /benchmarks/.
+function withNavigation(viewer, home) {
+  const header = home.match(/<header\b.*?<\/header>/s)[0]
+    .replace('href="#top"', 'href="/"')
+    .replaceAll('href="#', 'href="/#')
+    .replace('href="/benchmarks/"', 'href="/benchmarks/" aria-current="page"')
+  const footer = home.match(/<footer\b.*?<\/footer>/s)[0]
+  return viewer.replace('<!-- site header -->', () => header)
+    .replace('<!-- site footer -->', () => footer)
+}
+
+function install(archive, home) {
   mkdirSync('dist/benchmarks')
   // Only write these four files. Never let the archive choose output paths.
   for (const file of ['index.html', 'style.css', 'app.js', 'data.json']) {
     const body = execFileSync('tar', ['-xzOf', '-', file], { input: archive, maxBuffer: 64 * 1024 * 1024 })
     if (!body.length) throw new Error(`Missing or empty benchmark file: ${file}`)
     if (file === 'data.json' && !JSON.parse(body).runs?.length) throw new Error('No benchmark runs')
-    writeFileSync(`dist/benchmarks/${file}`, body)
+    const output = file === 'index.html' ? withNavigation(body.toString(), home) : body
+    writeFileSync(`dist/benchmarks/${file}`, output)
   }
 }
 
@@ -32,7 +44,7 @@ rmSync('dist', { recursive: true, force: true })
 mkdirSync('dist')
 if (process.argv[2] || pin !== null) {
   // An explicit local archive lets authors preview the next release before publishing it.
-  install(process.argv[2] ? readFileSync(process.argv[2]) : await download(pin))
+  install(process.argv[2] ? readFileSync(process.argv[2]) : await download(pin), home)
 } else {
   // The first pin goes through review once a public archive exists.
   home = home.replace(/<!-- benchmarks -->[\s\S]*?<!-- \/benchmarks -->\n/g, '')
