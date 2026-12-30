@@ -34,10 +34,10 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 @container (max-width:510px){.command{font-size:12px;gap:7px;padding:9px 7px 9px 12px}}
 @container (max-width:435px){.command::before{display:none}}
 @container (max-width:310px){#install .caption{font-size:12px}}
-@media (max-width:640px){#top{padding:44px 20px!important;gap:32px!important}header>div{padding:14px 20px!important}nav{gap:16px!important}h1{font-size:clamp(36px,10vw,44px)!important}h2[style*="font-size: 44px"],h2[style*="font-size: 40px"]{font-size:32px!important}.navlink{display:none}}
+@media (max-width:640px){#hero{padding:44px 20px!important;gap:32px!important}header>div{padding:14px 20px!important}nav{gap:16px!important}h1{font-size:clamp(36px,10vw,44px)!important}h2[style*="font-size: 44px"],h2[style*="font-size: 40px"]{font-size:32px!important}.navlink{display:none}}
 </style>
 </head>
-<body>
+<body id="top">
 <div style="font-family: Inter, system-ui, sans-serif; color: #15171A; background: #F5F3EE; min-height: 100vh">
 
 <!-- NAV -->
@@ -63,7 +63,7 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 </header>
 
 <!-- HERO -->
-<section id="top" style="max-width: 1200px; margin: 0 auto; padding: 64px 32px 72px; display: flex; flex-wrap: wrap; gap: 56px; align-items: center">
+<section id="hero" style="max-width: 1200px; margin: 0 auto; padding: 64px 32px 72px; display: flex; flex-wrap: wrap; gap: 56px; align-items: center">
 <div style="flex: 1 1 440px; min-width: 0; display: flex; flex-direction: column; gap: 28px">
 <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 64px; line-height: 1.02; letter-spacing: -0.035em">Declare the host.<br>tend keeps it that&nbsp;way.</h1>
 <p style="margin: 0; font-size: 19px; line-height: 1.55; color: #4A4E54; max-width: 520px">Manage Linux hosts and Macs in HCL. Preview changes to files, packages, users and services. See hand edits in the next plan and remove resources by taking them out of your config.</p>
