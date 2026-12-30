@@ -52,6 +52,9 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 <a href="#examples" class="navlink" style="color: #15171A; text-decoration: none">Examples</a>
 <a href="#sdk" class="navlink" style="color: #15171A; text-decoration: none">Go SDK</a>
 <a href="#compare" class="navlink" style="color: #15171A; text-decoration: none">Compare</a>
+<!-- benchmarks -->
+<a href="/benchmarks/" class="navlink" style="color: #15171A; text-decoration: none">Benchmarks</a>
+<!-- /benchmarks -->
 <a href="/docs/" style="color: #15171A; text-decoration: none">Docs</a>
 <a href="https://github.com/pimlicolabs/tendctl" style="color: #15171A; text-decoration: none">GitHub</a>
 <a href="/docs/install/" style="background: #15171A; color: #F5F3EE; text-decoration: none; padding: 11px 18px; border-radius: 8px; min-height: 22px">Install</a>
@@ -475,6 +478,15 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 </tbody>
 </table>
 </div>
+<!-- benchmarks -->
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 18px 36px; padding: 24px; background: #ECE8DF; border-radius: 12px">
+<div style="flex: 1 1 420px">
+<h3 style="margin: 0 0 8px; font: 600 24px/1.15 'Space Grotesk', sans-serif">How do they compare on a real server?</h3>
+<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">We ran all three tools on fresh Ubuntu hosts. Compare deployment times, see which hand edits each tool detected and <a href="/benchmarks/#configs">read the configs side by side</a>.</p>
+</div>
+<a href="/benchmarks/" style="background: #2E6B45; color: #FFFFFF; text-decoration: none; padding: 13px 22px; border-radius: 8px; font-weight: 600; font-size: 15px">View benchmarks</a>
+</div>
+<!-- /benchmarks -->
 </section>
 
 <!-- CI / EXIT CODES -->

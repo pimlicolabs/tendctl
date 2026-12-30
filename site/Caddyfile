@@ -1,4 +1,4 @@
-# Coolify's proxy terminates TLS for the domain and forwards plain HTTP here.
+# Local container preview of the static site built for Vercel.
 :80 {
 	root * /srv
 	encode zstd gzip

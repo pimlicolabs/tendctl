@@ -1,0 +1,40 @@
+# tendctl.dev
+
+Vercel uses `site/` as its project root. From this directory, build and serve
+the landing page, documentation and benchmark viewer together.
+
+```sh
+npm ci --prefix docs
+npm run build --prefix docs
+node build.mjs
+python3 -m http.server -d dist 8000
+```
+
+The Docker build runs the same steps and serves the result with Caddy.
+
+## Benchmarks
+
+The [benchmark repository](https://github.com/pimlicolabs/tend-benchmarks)
+owns the cases, results and viewer. It publishes a four-file archive for each
+site release. `benchmarks.json` pins the release tag and SHA-256. Until the
+first public release is approved the pin is `null` and the site omits the
+viewer and its links. A failed download or checksum stops the build.
+
+The **Update benchmark site** workflow checks daily for a new public archive.
+Run `gh workflow run update-benchmarks.yml --ref main` to check immediately.
+Enable **Allow GitHub Actions to create and approve pull requests** in
+tendctl's Actions settings for the bot to open a PR. It only proposes the pin.
+Review the release and check `/benchmarks/` in the Vercel preview before
+merging. Revert the pin PR to roll back.
+
+To preview an unpublished archive locally, run the following from a full
+benchmark checkout with tend's tags available.
+
+```sh
+./bench site --release
+tar -czf /tmp/benchmarks.tar.gz -C web/dist index.html app.js style.css data.json
+```
+
+Back in `tendctl/site`, after building the docs, run
+`node build.mjs /tmp/benchmarks.tar.gz` and serve `dist/` as above.
+The explicit local archive bypasses the release download and pin check.

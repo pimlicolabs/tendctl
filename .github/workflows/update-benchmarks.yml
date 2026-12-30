@@ -1,0 +1,55 @@
+name: Update benchmark site
+
+# Pull from the public release so neither repository needs a token for the other.
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency: update-benchmarks
+
+jobs:
+  update:
+    if: github.repository == 'pimlicolabs/tendctl' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Propose the latest public archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo=pimlicolabs/tend-benchmarks
+          release="$RUNNER_TEMP/release.json"
+          code=$(curl -sS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -o "$release" -w '%{http_code}' "https://api.github.com/repos/$repo/releases/latest")
+          if [[ "$code" == 404 ]]; then
+            echo "No public benchmark release yet."
+            exit 0
+          fi
+          [[ "$code" == 200 ]] || { echo "GitHub returned $code"; exit 1; }
+          tag=$(jq -er '.tag_name' "$release")
+          [[ "$tag" =~ ^site-[0-9a-f]{40}$ ]]
+          digest=$(jq -er '.assets[] | select(.name == "benchmarks.tar.gz") | .digest' "$release")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          pin=site/benchmarks.json
+          jq -n --arg tag "$tag" --arg sha256 "${digest#sha256:}" '{tag: $tag, sha256: $sha256}' > "$pin"
+          if git diff --quiet -- "$pin"; then exit 0; fi
+
+          # Don't reopen a declined update or silently replace a reviewed archive.
+          branch="tend/benchmarks-$tag"
+          existing=$(gh pr list --state all --head "$branch" --json number --jq length)
+          if [[ "$existing" != 0 ]]; then exit 0; fi
+          # Retry PR creation if an earlier job already pushed the pin.
+          if ! git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            git switch -c "$branch"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add "$pin"
+            git commit -m "Use benchmark site ${tag:5:12}"
+            git push origin "$branch"
+          fi
+          gh pr create --base main --head "$branch" --title "Update benchmarks to ${tag:5:12}" \
+            --body "Review [the benchmark release](https://github.com/$repo/releases/tag/$tag) and /benchmarks/ in the Vercel preview before merging."
