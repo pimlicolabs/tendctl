@@ -24,10 +24,29 @@ type ExecSpec struct {
 	Undo         string            `hcl:"undo,optional" json:"undo,omitempty" doc:"Shell command that undoes the command, run when the resource leaves the config, whatever creates or unless says then, and not when it is changed: write it to succeed when nothing is left to undo, as rm -f does. Set undo or irreversible = true."`
 	Irreversible bool              `hcl:"irreversible,optional" json:"irreversible,omitempty" doc:"The command cannot be undone: removing the resource leaves the host as it is."`
 	User         string            `hcl:"user,optional" json:"user,omitempty" doc:"Run as this user, in their home directory. Default \"root\"."`
-	Env          map[string]string `hcl:"env,optional" json:"env,omitempty" doc:"Extra environment variables."`
+	Env          map[string]string `hcl:"env,optional" json:"env,omitempty" doc:"Extra environment variables for command, unless and undo. A value written as ephemeral(expression) goes only to command when it runs. Plans and state keep just its name."`
+	Stdin        string            `hcl:"stdin,optional" json:"stdin,omitempty" doc:"Standard input for command alone, as written, without an added newline. Use ephemeral(expression) to supply it only when command runs and keep it out of plans and state."`
+	// Ephemeral names the inputs to fetch through graph.Resource.Ephemeral,
+	// in the form "stdin" or "env.NAME". The names alone are in plans and state.
+	Ephemeral []string `json:"ephemeral,omitempty"`
 }
 
+// SetEphemeral records the inputs that a config has set aside until apply.
+func (s *ExecSpec) SetEphemeral(names []string) { s.Ephemeral = names }
+
 func (s *ExecSpec) Normalize() error {
+	for _, input := range s.Ephemeral {
+		if input == "stdin" && s.Stdin == "" {
+			continue
+		}
+		key, ok := strings.CutPrefix(input, "env.")
+		if !ok || key == "" || strings.ContainsAny(key, "=\x00") {
+			return errors.New("an ephemeral input must be stdin or an environment variable with a valid name")
+		}
+		if _, exists := s.Env[key]; exists {
+			return errors.New("an environment variable cannot have both a regular and an ephemeral value")
+		}
+	}
 	if strings.TrimSpace(s.Command) == "" {
 		return errors.New("command must not be empty")
 	}
@@ -93,7 +112,7 @@ func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 		}
 		return execObserved{}, err == nil, err
 	}
-	err := run(c, s, s.Unless)
+	err := run(c, s.User, s.Unless, s.Env, "")
 	var exit *exec.ExitError
 	switch {
 	case errors.As(err, &exit):
@@ -116,7 +135,7 @@ func (execImpl) Create(c *resource.Ctx, s *ExecSpec, existing *execObserved) (st
 	if existing != nil {
 		return struct{}{}, nil // done before tend managed it
 	}
-	return struct{}{}, run(c, s, s.Command)
+	return struct{}{}, runCommand(c, s)
 }
 
 func (execImpl) Update(c *resource.Ctx, s *ExecSpec, _ execObserved, _ struct{}) error { return nil }
@@ -125,7 +144,7 @@ func (execImpl) Delete(c *resource.Ctx, s *ExecSpec, _ struct{}) error {
 	if s.Irreversible {
 		return nil
 	}
-	err := run(c, s, s.Undo)
+	err := run(c, s.User, s.Undo, s.Env, "")
 	if resource.UserMissing(err) {
 		// As in Read, nothing of a user who is gone exists.
 		c.Logf("undo not run: user %s does not exist", s.User)
@@ -135,22 +154,57 @@ func (execImpl) Delete(c *resource.Ctx, s *ExecSpec, _ struct{}) error {
 }
 
 func (execImpl) Trigger(c *resource.Ctx, s *ExecSpec) error {
-	return run(c, s, s.Command)
+	return runCommand(c, s)
 }
 
-// run runs command, a shell command or a script, as s's user with its
-// variables.
-func run(c *resource.Ctx, s *ExecSpec, command string) error {
-	cmd := resource.Command{Name: "sh", Args: []string{"-c", command}, User: s.User}
-	for _, k := range slices.Sorted(maps.Keys(s.Env)) {
-		cmd.Env = append(cmd.Env, k+"="+s.Env[k])
+// runCommand is only for the forward command. A guard or undo can run from
+// state alone and must never get the inputs meant for the command.
+func runCommand(c *resource.Ctx, s *ExecSpec) error {
+	stdin := s.Stdin
+	env := s.Env
+	if len(s.Ephemeral) > 0 {
+		if c.Ephemeral == nil {
+			return errors.New("missing ephemeral inputs for command")
+		}
+		values, err := c.Ephemeral()
+		if err != nil {
+			return err
+		}
+		env = make(map[string]string, len(s.Env)+len(values))
+		maps.Copy(env, s.Env)
+		for _, k := range s.Ephemeral {
+			text, ok := values[k]
+			if !ok {
+				return fmt.Errorf("missing ephemeral input for %s", k)
+			}
+			if k == "stdin" {
+				stdin = text
+			} else {
+				if strings.ContainsRune(text, 0) {
+					return fmt.Errorf("ephemeral input for %s contains a NUL byte", k)
+				}
+				env[strings.TrimPrefix(k, "env.")] = text
+			}
+		}
+		was := c.HideOutput
+		c.HideOutput = true
+		defer func() { c.HideOutput = was }()
+	}
+	return run(c, s.User, s.Command, env, stdin)
+}
+
+// run runs a shell command or a script.
+func run(c *resource.Ctx, user, command string, env map[string]string, stdin string) error {
+	cmd := resource.Command{Name: "sh", Args: []string{"-c", command}, User: user, Stdin: stdin}
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		cmd.Env = append(cmd.Env, k+"="+env[k])
 	}
 	name, args, err := shebang(command)
 	if err != nil {
 		return err
 	}
 	if name != "" {
-		script, err := writeScript(c, command, s.User)
+		script, err := writeScript(c, command, user)
 		if err != nil {
 			return err
 		}

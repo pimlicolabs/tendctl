@@ -44,6 +44,45 @@ func TestExecDelete(t *testing.T) {
 	}
 }
 
+func TestExecInputs(t *testing.T) {
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Context: t.Context()}
+	s := &ExecSpec{
+		User:    me.Username,
+		Command: `[ "$(cat; printf !)" = "hello!" ]`,
+		Stdin:   "hello",
+	}
+	if err := runCommand(c, s); err != nil {
+		t.Fatal(err)
+	}
+	s.Command = "#!/bin/sh\n" + `[ "$(cat /dev/stdin)" = "$PASSWORD" ] && [ "$PUBLIC" = ok ]`
+	s.Stdin = ""
+	s.Env = map[string]string{"PUBLIC": "ok"}
+	s.Ephemeral = []string{"env.PASSWORD", "stdin"}
+	if err := runCommand(c, s); err == nil {
+		t.Fatal("ran without an input resolver")
+	}
+	values := map[string]string{"stdin": "text with $ and ' and \""}
+	c.Ephemeral = func() (map[string]string, error) { return values, nil }
+	if err := runCommand(c, s); err == nil || !strings.Contains(err.Error(), "env.PASSWORD") {
+		t.Fatalf("missing password: %v", err)
+	}
+	values["env.PASSWORD"] = "not\x00allowed"
+	if err := runCommand(c, s); err == nil || !strings.Contains(err.Error(), "NUL") || strings.Contains(err.Error(), "allowed") {
+		t.Fatalf("invalid password: %v", err)
+	}
+	values["env.PASSWORD"] = values["stdin"]
+	if err := runCommand(c, s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Env) != 1 || s.Stdin != "" || c.HideOutput {
+		t.Fatal("command left inputs or output hiding behind")
+	}
+}
+
 func TestShebang(t *testing.T) {
 	for _, tc := range []struct {
 		command, name string

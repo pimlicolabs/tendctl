@@ -213,7 +213,7 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 	}
 	// Facts are gathered as the login user, not root: host.user is the
 	// person's account.
-	m, err := r.agent(ctx, r.bin+" agent facts", "", func(m *agent.Message) bool { return m.Facts != nil }, nil)
+	m, err := r.agent(ctx, r.bin+" agent facts", "", func(m *agent.Message) bool { return m.Facts != nil }, nil, nil)
 	if err != nil {
 		return facts.Facts{}, err
 	}
@@ -260,9 +260,12 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	}
 	// The engine hides what is sensitive in what it says, but the agent can
 	// fail in other ways.
+	var sent []string
 	defer func() {
 		if err != nil && !r.Reveal {
-			err = engine.SecretTexts(in.Graph).Error(err)
+			texts := engine.SecretTexts(in.Graph)
+			texts.Add(sent...)
+			err = texts.Error(err)
 		}
 	}()
 	if err := r.prepare(ctx); err != nil {
@@ -326,7 +329,31 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	if command == "import" {
 		answers = func(m *agent.Message) bool { return m.Imported != nil }
 	}
-	m, err := r.agent(ctx, cmd, password, answers, onEvent)
+	// The agent can ask only for this host's configured command inputs.
+	// It never supplies an expression, file name or environment lookup.
+	inputs := make(map[string]graph.Resource)
+	if command == "apply" {
+		for _, res := range in.Graph.Resources {
+			if res.Ephemeral != nil {
+				inputs[res.Address()] = res
+			}
+		}
+	}
+	reply := func(address string) agent.Reply {
+		resolve := inputs[address].Ephemeral
+		if resolve == nil {
+			return agent.Reply{Address: address, Error: "no ephemeral inputs for this command"}
+		}
+		values, err := resolve()
+		if err != nil {
+			return agent.Reply{Address: address, Error: err.Error()}
+		}
+		for _, v := range values {
+			sent = append(sent, v)
+		}
+		return agent.Reply{Address: address, Values: values}
+	}
+	m, err := r.agent(ctx, cmd, password, answers, onEvent, reply)
 	if err != nil {
 		if command == "apply" && errors.Is(err, ErrUnreachable) {
 			err = fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
@@ -357,7 +384,7 @@ var stopTimeout = 30 * time.Second
 // When ctx ends, the agent is told to stop by the end of its input, and its
 // answer says how far it came. The answer also counts when it is that the
 // command was done.
-func (r *Remote) agent(ctx context.Context, command, password string, answers func(*agent.Message) bool, onEvent func(engine.Event)) (*agent.Message, error) {
+func (r *Remote) agent(ctx context.Context, command, password string, answers func(*agent.Message) bool, onEvent func(engine.Event), reply func(string) agent.Reply) (*agent.Message, error) {
 	// Pipes of the operating system, which the client gets as they are: with
 	// a reader or a writer in between, the client would be waited for until
 	// that ends too, and the end of tend itself would not close them.
@@ -401,6 +428,12 @@ func (r *Remote) agent(ctx context.Context, command, password string, answers fu
 		var m agent.Message
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
 			continue // not protocol output
+		}
+		if m.Request != "" && reply != nil && ctx.Err() == nil {
+			if err := reply(m.Request).Write(input); err != nil {
+				input.Close() // stop the agent if the reply was cut short
+			}
+			continue
 		}
 		if m.Event != nil {
 			if onEvent != nil {

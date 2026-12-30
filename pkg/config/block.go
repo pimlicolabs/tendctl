@@ -206,6 +206,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 	known := true
 	// hidden has the marks of each attribute that holds a sensitive value.
 	hidden := map[string]cty.ValueMarks{}
+	inputs := ephemeralInputs{}
 	for _, field := range fields {
 		a, ok := content.Attributes[field.Name]
 		if !ok {
@@ -216,6 +217,9 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		diags = append(diags, d...)
 		if d.HasErrors() {
 			return nil, none, diags
+		}
+		if b.typ.Name == "exec" && v.ContainsMarked() {
+			v = inputs.take(field.Name, v)
 		}
 		given := v
 		v, err := convert.Convert(v, field.Type)
@@ -247,6 +251,14 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		return res, cty.ObjectVal(attrs), diags
 	}
 
+	if len(inputs) > 0 {
+		cmd, ok := spec.Interface().(interface{ SetEphemeral([]string) })
+		if !ok {
+			return nil, none, append(diags, errDiag("this resource does not accept ephemeral inputs", &b.rng))
+		}
+		cmd.SetEphemeral(slices.Sorted(maps.Keys(inputs)))
+		res.Ephemeral = inputs.resolve
+	}
 	if d, ok := spec.Interface().(resource.HostDefaulter); ok && l.Facts != nil {
 		d.HostDefaults(l.Facts.OS.Family)
 	}
@@ -271,6 +283,10 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 	secrets := secret.New(texts...)
 	// References see the normalized spec, defaults included.
 	for _, f := range fields {
+		if inputs[f.Name] != nil {
+			delete(attrs, f.Name) // there is no value for another resource to read
+			continue
+		}
 		v, err := fromField(reflect.ValueOf(norm).Elem().Field(f.Index), f.Type)
 		if err != nil {
 			return nil, none, append(diags, errDiag(err.Error(), &b.rng))

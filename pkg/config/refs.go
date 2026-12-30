@@ -45,9 +45,15 @@ type referenceWalker struct {
 	at map[hclsyntax.Node]*reference
 	// names are the variables of the for expressions that the walk is in.
 	names []map[string]struct{}
+	// A computed index in an ephemeral input cannot be read to pick a
+	// dependency at plan time. As for a loop variable, count all copies.
+	ephemeral bool
 }
 
 func (w *referenceWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
+	if call, ok := n.(*hclsyntax.FunctionCallExpr); ok && call.Name == "ephemeral" {
+		w.ephemeral = true
+	}
 	if s, ok := n.(hclsyntax.ChildScope); ok {
 		w.names = append(w.names, s.LocalNames)
 	}
@@ -61,6 +67,10 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 		n = all.Expression
 	}
 	switch n := n.(type) {
+	case *hclsyntax.FunctionCallExpr:
+		if n.Name == "ephemeral" {
+			w.ephemeral = false
+		}
 	case hclsyntax.ChildScope:
 		w.names = w.names[:len(w.names)-1]
 	case *hclsyntax.ScopeTraversalExpr:
@@ -78,7 +88,7 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 		w.extend(n, n.Source, literalSteps(n.Traversal)...)
 	case *hclsyntax.IndexExpr:
 		key := hcl.Expression(n.Key)
-		if slices.ContainsFunc(key.Variables(), w.isLocal) {
+		if w.ephemeral || slices.ContainsFunc(key.Variables(), w.isLocal) {
 			// Outside the for expression the name can mean something else.
 			key = hcl.StaticExpr(cty.DynamicVal, key.Range())
 		}

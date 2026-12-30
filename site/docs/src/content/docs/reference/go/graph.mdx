@@ -367,16 +367,17 @@ Declared is set for what the lifecycle of a block in a module says, which is in 
 
 ```go wrap
 type Resource struct {
-	Module         string            `json:"module,omitempty"`
-	Type           string            `json:"type"`
-	Name           string            `json:"name"`
-	Spec           json.RawMessage   `json:"spec"`
-	Sensitive      []string          `json:"sensitive,omitempty"`
-	Secrets        []string          `json:"secrets,omitempty"`
-	DependsOn      []string          `json:"depends_on,omitempty"`
-	TriggeredBy    []string          `json:"triggered_by,omitempty"`
-	TriggerActions map[string]string `json:"trigger_actions,omitempty"`
-	Lifecycle      Lifecycle         `json:"lifecycle"`
+	Module         string                            `json:"module,omitempty"`
+	Type           string                            `json:"type"`
+	Name           string                            `json:"name"`
+	Spec           json.RawMessage                   `json:"spec"`
+	Ephemeral      func() (map[string]string, error) `json:"-"`
+	Sensitive      []string                          `json:"sensitive,omitempty"`
+	Secrets        []string                          `json:"secrets,omitempty"`
+	DependsOn      []string                          `json:"depends_on,omitempty"`
+	TriggeredBy    []string                          `json:"triggered_by,omitempty"`
+	TriggerActions map[string]string                 `json:"trigger_actions,omitempty"`
+	Lifecycle      Lifecycle                         `json:"lifecycle"`
 }
 ```
 
@@ -387,6 +388,14 @@ Resource is one managed thing.
 #### `Resource.Module`
 
 Module is the address of the module the resource is in, such as `module.site["blog"]`, or empty for one of the config that is run.
+
+</Attribute>
+
+<Attribute type="func() (map[string]string, error)">
+
+#### `Resource.Ephemeral`
+
+Ephemeral evaluates the inputs of an exec's forward command on the controller, only when it runs. Spec has just their names. A graph read back from JSON needs this function supplied again. Its errors must be safe to display, even when evaluation failed on a secret.
 
 </Attribute>
 

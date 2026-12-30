@@ -481,7 +481,7 @@ func readsSensitive(expr hcl.Expression, ctx *hcl.EvalContext) bool {
 	}
 	calls := false
 	hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics {
-		if call, ok := n.(*hclsyntax.FunctionCallExpr); ok && call.Name == "sensitive" {
+		if call, ok := n.(*hclsyntax.FunctionCallExpr); ok && (call.Name == "sensitive" || call.Name == "ephemeral") {
 			calls = true
 		}
 		return nil
@@ -538,7 +538,7 @@ func maskSource(src []byte, filename string, ranges []hcl.Range) []byte {
 		case hclsyntax.TokenOParen:
 			if is(i-1, hclsyntax.TokenIdent) {
 				name := string(tokens[i-1].Bytes)
-				if name == "sensitive" {
+				if name == "sensitive" || name == "ephemeral" {
 					in, line = place{inner: true}, tok.Range.Start.Line
 				} else if readers[name] {
 					in = place{reader: true}
