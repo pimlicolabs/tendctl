@@ -299,9 +299,11 @@ systemd_service "s" {
 	})
 }
 
-// readerProgram writes the program of a reader.
+// Create the log before launchd starts the reader. The first poll can
+// otherwise fail to open it before the reader gets to append anything.
 func readerProgram(dir string) string {
-	return "printf '#!/bin/sh\\ncat " + dir + "/conf >> " + dir + "/reads\\nexec sleep $1\\n' > " + dir + "/prog && chmod 755 " + dir + "/prog"
+	return "touch " + dir + "/reads && " +
+		"printf '#!/bin/sh\\ncat " + dir + "/conf >> " + dir + "/reads\\nexec sleep $1\\n' > " + dir + "/prog && chmod 755 " + dir + "/prog"
 }
 
 // reader is systemd_service.s, or launchd_service.j on a Mac: at each start it adds

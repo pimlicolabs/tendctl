@@ -979,7 +979,10 @@ func fwLive(h *host, port string) bool { return fwLiveFrom(h, port, "tcp", "") }
 // unless that is empty.
 func fwLiveFrom(h *host, port, proto, source string) bool {
 	if h.family != "debian" {
-		return h.root("firewall-cmd --query-rich-rule='"+rich(port, proto, source)+"'").Run() == nil
+		// A failed SSH connection must fail the check even when we expect
+		// the rule to be absent.
+		live := h.sh("firewall-cmd --list-rich-rules")
+		return slices.Contains(strings.Split(live, "\n"), rich(port, proto, source))
 	}
 	rule := "iptables -C ufw-user-input"
 	if strings.Contains(source, ":") {
