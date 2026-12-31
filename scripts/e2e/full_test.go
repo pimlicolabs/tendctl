@@ -12,6 +12,21 @@ import (
 	"time"
 )
 
+func TestRepeatFlakyJob(t *testing.T) {
+	var out bytes.Buffer
+	r := &run{out: &out, jobs: []*job{
+		{test: "TestCancel", image: "debian-13", result: passed, tries: 1},
+		{test: "TestCancel", image: "rockylinux/rockylinux:10", result: flaky, tries: 2},
+	}}
+	if r.report([]test{{name: "TestCancel"}}, false, nil, "tend/base", 0) {
+		t.Error("a focused run passed with a flaky test")
+	}
+	const want = "go run ./scripts/e2e -run '^TestCancel$' -on 'rockylinux/rockylinux:10' -base 'tend/base'\n"
+	if !strings.Contains(out.String(), want) || strings.Count(out.String(), "go run") != 1 {
+		t.Fatalf("want a command for just the flaky job, got\n%s", out.String())
+	}
+}
+
 // A failure is known when the last full run before the change had it too.
 func TestReportNamesFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -37,7 +52,7 @@ func TestReportNamesFailures(t *testing.T) {
 		}}
 		var named bytes.Buffer
 		r.out = &named
-		if r.report(testsNamed(6), false, last, 0) {
+		if r.report(testsNamed(6), false, last, defaultBase, 0) {
 			t.Error("a run is green with a failure that was there before")
 		}
 		for _, want := range []string{
@@ -161,7 +176,7 @@ func TestReportNamesNoFailureWithoutTwoResults(t *testing.T) {
 		t.Helper()
 		var out bytes.Buffer
 		r.out = &out
-		if r.report(testsNamed(3), true, last, 0) {
+		if r.report(testsNamed(3), true, last, defaultBase, 0) {
 			t.Errorf("the run is green:\n%s", out.String())
 		}
 		return out.String()
@@ -190,7 +205,7 @@ func TestReportNamesNoFailureWithoutTwoResults(t *testing.T) {
 				"FAILED   Test1 debian-13 (passed in the last full run): because\n         it failed once, and has no second result\n",
 				"1 passed, 2 failed (0 new, 0 known), 0 flaky",
 				"0 ran nowhere",
-				"-run '^(Test0|Test1)$' -on debian-13",
+				"-run '^(Test0|Test1)$' -on 'debian-13'",
 			} {
 				if !strings.Contains(out, want) {
 					t.Errorf("no %q in\n%s", want, out)

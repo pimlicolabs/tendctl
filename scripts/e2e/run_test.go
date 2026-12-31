@@ -26,6 +26,7 @@ type farm struct {
 	// silent is set when the Mac does not answer, from macAfter on.
 	silent   bool
 	macAfter time.Duration
+	macWait  time.Duration // waiting for the lock before each test
 	// found is set when the hosts were there before the run.
 	found bool
 	// run is what a test does on a host; nil passes in a minute.
@@ -102,6 +103,11 @@ func (h *fakeHost) test(ctx context.Context, j *job, log string) verdict {
 	start := time.Now()
 	h.ran = append(h.ran, name)
 	h.farm.mu.Unlock()
+	var waited time.Duration
+	if h.pool == macImage {
+		waited = h.farm.macWait
+		time.Sleep(waited)
+	}
 	how := passed
 	if h.farm.run != nil {
 		how = h.farm.run(ctx, h, name)
@@ -111,7 +117,7 @@ func (h *fakeHost) test(ctx context.Context, j *job, log string) verdict {
 	h.farm.mu.Lock()
 	h.busy--
 	h.farm.mu.Unlock()
-	v := verdict{how: how, took: time.Since(start)}
+	v := verdict{how: how, took: time.Since(start) - waited, waited: waited}
 	if how != passed {
 		v.why = "because"
 	}
@@ -157,7 +163,7 @@ func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string,
 	var printed, results bytes.Buffer
 	r = newRun(f, jobsFor(tests, on, test.runsOn, map[string]float64{}), limit, t.TempDir(), &printed, &results)
 	stopped = r.run(ctx)
-	green = r.report(tests, true, nil, time.Since(r.start))
+	green = r.report(tests, true, nil, defaultBase, time.Since(r.start))
 	tries := 0
 	for _, j := range r.jobs {
 		tries += j.tries
@@ -283,7 +289,7 @@ func TestRunRetriesOnAFreshDroplet(t *testing.T) {
 				}
 			}
 			if !strings.Contains(out, "FAILED   Test3 debian-13: because") || !strings.Contains(out, "FLAKY    Test4 debian-13: because") ||
-				!strings.Contains(out, "-run '^(Test3)$' -on debian-13") {
+				!strings.Contains(out, "-run '^(Test3)$' -on 'debian-13'") {
 				t.Errorf("report:\n%s", out)
 			}
 		})
@@ -316,6 +322,22 @@ func TestRunOnTheMac(t *testing.T) {
 		}
 		if _, ok := r.timings()["boot mac"]; ok {
 			t.Error("the Mac does not boot for a run")
+		}
+	})
+}
+
+// Waiting for the Mac counts towards the run time, but an uncontested
+// run tomorrow still needs just a minute for each test.
+func TestFinishTimesWithMac(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{macWait: 30 * time.Second}
+		tests := []test{{name: "Test0", mac: true}, {name: "Test1", mac: true}}
+		r, err, green, out := play(t, t.Context(), f, tests, []string{"mac", "debian-13"}, 2)
+		if err != nil || !green || !strings.Contains(out, "Linux finished in 3:32, Mac in 4:32 (including 1:00 waiting for the Mac)") {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		if seconds := r.timings()["Test0 mac"]; seconds != 60 {
+			t.Errorf("got %.0fs per test, want 60s", seconds)
 		}
 	})
 }
@@ -678,14 +700,14 @@ func TestReportATestThatRanNowhere(t *testing.T) {
 			t.Fatalf("green %t\n%s", green, out)
 		}
 		// A run of some tests need not cover them all.
-		if !r.report(tests, false, nil, 0) {
+		if !r.report(tests, false, nil, defaultBase, 0) {
 			t.Error("a run of some tests is red for a test that skipped itself")
 		}
 		// A test that skips itself now and did not before is listed.
 		var again bytes.Buffer
 		r.out = &again
 		last := &fullRun{Results: map[string]result{"Test1 debian-13": {Outcome: skipped}, "Test1 fedora-45": {Outcome: skipped}, "Test2 debian-13": {Outcome: passed}}}
-		r.report(tests, true, last, 0)
+		r.report(tests, true, last, defaultBase, 0)
 		if out := again.String(); !strings.Contains(out, "SKIPPED  Test2 debian-13 (passed in the last full run): because") ||
 			strings.Contains(out, "SKIPPED  Test1") || !strings.Contains(out, "3 skipped (1 that ran in the last full run)") {
 			t.Errorf("against the last full run:\n%s", out)

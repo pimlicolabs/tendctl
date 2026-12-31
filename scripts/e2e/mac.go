@@ -23,8 +23,9 @@ func renews(pool string) bool { return pool == containers || pool == macImage }
 // theMac is the host in TEND_E2E_MAC, an ssh destination. The run did not make
 // it, and leaves it.
 type theMac struct {
-	dest  string
-	build *build
+	dest   string
+	build  *build
+	socket string // the fixture connection, separate from tend's
 }
 
 func (m *theMac) name() string { return m.dest }
@@ -51,7 +52,8 @@ func (m *theMac) test(ctx context.Context, j *job, log string) verdict {
 	defer lock.Close()
 	// The test has the lock too: it goes on for a moment when this process is
 	// killed.
-	how, why := m.build.process(ctx, j.test, log, []*os.File{lock}, "TEND_E2E_MAC="+m.dest, "TEND_E2E_MAC_LOCKED=1")
+	how, why := m.build.process(ctx, j.test, log, []*os.File{lock},
+		"TEND_E2E_MAC="+m.dest, "TEND_E2E_MAC_LOCKED=1", "TEND_E2E_MAC_SOCKET="+m.socket)
 	return verdict{how: how, why: why, took: time.Since(start) - waited, waited: waited}
 }
 

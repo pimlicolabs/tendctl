@@ -173,7 +173,7 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 		have[pool]++
 		total++
 	}
-	var longest, sum time.Duration
+	var linux, mac, sum time.Duration
 	cost := 0.0
 	for pool, jobs := range perPool {
 		boot := 100 * time.Second
@@ -190,7 +190,11 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 			i := slices.Index(busy, slices.Min(busy))
 			busy[i] += j.takes
 		}
-		longest = max(longest, slices.Max(busy))
+		if pool == macImage {
+			mac = slices.Max(busy)
+		} else {
+			linux = max(linux, slices.Max(busy))
+		}
 		for slot := range slices.Chunk(busy, slots(pool)) {
 			lived := slices.Max(slot)
 			cost += price(pool, lived)
@@ -198,8 +202,14 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 		}
 	}
 	// With fewer machines than pools, one pool waits for another.
-	longest = max(longest, sum/time.Duration(max(1, total)))
-	text := fmt.Sprintf("%d jobs, %s, about %d min, about $%.2f", len(jobs), machineCount(have), int(math.Ceil(longest.Minutes())), cost)
+	longest := max(linux, mac, sum/time.Duration(max(1, total)))
+	minutes := func(d time.Duration) int { return int(math.Ceil(d.Minutes())) }
+	text := fmt.Sprintf("%d jobs, %s, about %d min", len(jobs), machineCount(have), minutes(longest))
+	// Only split the estimate when all pools can start together.
+	if linux > 0 && mac > 0 && len(have) == len(perPool) {
+		text += fmt.Sprintf(" (Linux %d min, Mac %d min)", minutes(linux), minutes(mac))
+	}
+	text += fmt.Sprintf(", about $%.2f", cost)
 	if n := min(warm, have[containers]); n > 0 {
 		text += fmt.Sprintf(", and up to $%.2f for %d builders that wait for the next run", float64(n)*price(containers, idleAfter+reapEvery), n)
 	}

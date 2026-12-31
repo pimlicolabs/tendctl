@@ -60,6 +60,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/e2e"
 	"github.com/pimlicolabs/tendctl/e2e/mac"
 )
 
@@ -171,16 +172,18 @@ func imagesNamed(on string) ([]string, error) {
 	return chosen, nil
 }
 
+const defaultBase = "origin/main"
+
 // runTests is the command without a name: it runs tests and reports them. With
 // affected set they are those that the change since -base needs.
 func runTests(ctx context.Context, args []string, affected bool) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
 	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, mac is the Mac in TEND_E2E_MAC, and all alone is what a release needs (default each test where it belongs)")
-	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
+	most := flags.Int("max", 88, "the most machines at a time, including builders and the Mac")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
-	base := flags.String("base", "origin/main", "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
+	base := flags.String("base", defaultBase, "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -310,6 +313,12 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		if err := mac.Build(ctx, top, machines.mac.dest, b.bin()); err != nil {
 			return err
 		}
+		socket, closeFixtures, err := e2e.FixtureSocket(machines.mac.dest)
+		if err != nil {
+			return err
+		}
+		defer closeFixtures()
+		machines.mac.socket = socket
 	}
 	fmt.Println("results:", filepath.Join(dir, "results.jsonl"))
 	results, err := os.Create(filepath.Join(dir, "results.jsonl"))
@@ -332,7 +341,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		swept = sweep(id)
 	}
 	save(timingsFile, r.timings())
-	ok := r.report(tests, full, last, time.Since(start))
+	ok := r.report(tests, full, last, *base, time.Since(start))
 	if full && stopped == nil {
 		kept.Ended = time.Now()
 		if err := kept.keep(id, r, last, picked); err != nil {

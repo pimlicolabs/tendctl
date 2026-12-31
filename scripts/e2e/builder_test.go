@@ -151,7 +151,7 @@ func TestRunsShareABuilder(t *testing.T) {
 			err := r.run(t.Context())
 			stop()
 			c.leaveBuilders()
-			if green := r.report(testsNamed(10), true, nil, 0); err != nil || !green {
+			if green := r.report(testsNamed(10), true, nil, defaultBase, 0); err != nil || !green {
 				t.Errorf("err %v, green %t\n%s", err, green, out.String())
 			}
 		})

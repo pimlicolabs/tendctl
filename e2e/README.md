@@ -57,7 +57,12 @@ in any order, and before a release those of the first two rows do too. So in eve
 - Use names and paths of your own, with `tend` in them. Do not count on what another
   test left, or on a package being there: `h.install` installs it, and it stays.
   A test that needs a host without a package removes it with `h.absent`.
-- Each test is a process of its own, and has 25 minutes.
+- Each test is a process of its own, and has 25 minutes. `h.graph` uses the host facts
+  from the start of the test or the last `h.reboot`. Call `h.readFacts()` after changing
+  a fact that the next config needs, such as the hostname.
+- Fixture commands share an SSH connection for one test on a droplet and one run on the
+  Mac. Tests that change firewall rules set `h.freshSSH = true` to check that each new
+  connection still gets in. Each test makes its own connections through tend.
 
 ## The Mac
 
@@ -141,7 +146,10 @@ are without the Mac, whose tests take more than an hour in all.
   change is what the tree has since it left the base, `origin/main` by default, and a
   failure is compared with the last full run from before that.
 - `-n` only prints how many tests and machines, the time and the cost. `-max 8` keeps to 8
-  machines.
+  machines, counting the Mac as one. When Linux and the Mac can start together, the
+  estimate shows how long each needs. Extra droplets only speed up the Linux work.
+  Avoid running another suite on the Mac during a release. The final times include
+  how long the run waited for other tests to leave the Mac.
 - `-on debian:13,fedora-45` picks a container (`:`) and a droplet (`-`); `-on containers`
   and `-on droplets` all of a kind. Every distribution has both, as listed at the top of
   `scripts/e2e/main.go`: `centos-stream-10` and `quay.io/centos/centos:stream10`. A name
@@ -175,11 +183,15 @@ tries and the last full run before your change:
 | `NOWHERE` | no host ran the test; a full run is red | its `onHosts`, or a skip |
 | `SKIPPED` | skipped itself, and did not in that run | see that it is meant to |
 
-The line under it names the test's log, in `~/.cache/tend-e2e/runs`. Full runs are kept in
-`~/.cache/tend-e2e/full`; one is before your change when a commit of the base, no later than
-where your branch left it, has the same files. So a branch's run counts for main once it is
-squashed into main as it was. A full run also prints the new failures that `affected` would have
-missed in the last five: more than one means that the rule in `e2e/pick` has to change.
+The line under it names the test's log, in `~/.cache/tend-e2e/runs`. Under `FLAKY` the runner
+also prints a command to repeat just that test on the same image. A focused run leaves the
+release result unchanged.
+
+Full runs are kept in `~/.cache/tend-e2e/full`. A run is before your change when a commit of
+the base, no later than where your branch left it, has the same files. So a branch's run
+counts for main once it is squashed into main as it was. A full run also prints the new failures
+that `affected` would have missed in the last five runs. More than one means that the rule in
+`e2e/pick` has to change.
 
 A run leaves up to two builders, which run the containers, for the next one, at $0.50 an hour
 each. Install the timer that deletes them after half an hour without a run, and what killed runs

@@ -107,7 +107,7 @@ func newMacHost(t *testing.T) *host {
 	t.Cleanup(func() { h.target.Close() })
 	h.beginMac()
 	t.Cleanup(h.leaveMac)
-	h.readOS()
+	h.readFacts()
 	return h
 }
 
@@ -143,23 +143,14 @@ func lockMac(t *testing.T) {
 }
 
 // macSSH returns a function that builds a command which runs a shell command as
-// the login user of the Mac, over one connection for the whole test. It is run by
+// the login user of the Mac, over one connection for the run. It is run by
 // sh, whatever the user's shell. How it ended comes back as text, as the exit
 // code does not arrive through Tailscale SSH.
 func macSSH(t *testing.T) func(command string) *exec.Cmd {
 	t.Helper()
 	dest := os.Getenv("TEND_E2E_MAC")
-	// In /tmp, as a socket's path has at most 104 bytes.
-	dir, err := os.MkdirTemp("/tmp", "tend-e2e-mac-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	options := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-		"-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=" + filepath.Join(dir, "s")}
-	t.Cleanup(func() {
-		exec.Command("ssh", slices.Concat(options, []string{"-O", "exit", dest})...).Run()
-		os.RemoveAll(dir)
-	})
+	options := append(fixtureSSH(t, dest, os.Getenv("TEND_E2E_MAC_SOCKET")),
+		"-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15")
 	const script = `exec 3>&1
 said=$(ssh "$@" 2>&1 >&3)
 code=$?
@@ -175,15 +166,15 @@ exit $code`
 	}
 }
 
-// keepUndo keeps the undo of a fixture on the Mac itself, where the next test
-// finds it when this one is killed.
-func (h *host) keepUndo(undo string) {
+// macFixture saves the undo on the Mac before running the fixture, in
+// the same SSH session. The next test needs it if this one is killed.
+func (h *host) macFixture(cmd, undo string) string {
 	h.t.Helper()
 	if err := mac.Careful(undo); err != nil {
 		h.t.Fatal(err)
 	}
 	h.undo = append(h.undo, undo)
-	h.sh(fmt.Sprintf("printf '%%s\\n' %s > %s/%03d", quote("cd / && "+undo), macTest, len(h.undo)))
+	return fmt.Sprintf("printf '%%s\\n' %s > %s/%03d || exit 1\n", quote("cd / && "+undo), macTest, len(h.undo)) + cmd
 }
 
 // leaveMac removes what a test applied on the Mac, then its fixtures and its

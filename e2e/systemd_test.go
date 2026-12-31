@@ -1063,6 +1063,7 @@ systemd_service "mine" {
 // tend-ignored it restarts, whose lifecycle ignores attrs, with a unit file
 // that sleeps for the given time. extra holds more attributes; with reloads
 // first, the file reloads the service instead.
+// The test can start this unit more than five times in ten seconds.
 func ignoredService(h *host, attrs, conf, sleep, extra string) *graph.Graph {
 	argument := "restarted_by"
 	if rest, ok := strings.CutPrefix(extra, reloads); ok {
@@ -1077,6 +1078,9 @@ file "conf" {
 systemd_service "s" {
   name      = "tend-ignored"
   unit_file = <<-EOT
+    [Unit]
+    StartLimitIntervalSec=0
+
     [Service]
     ExecStart=/usr/bin/sleep ` + sleep + `
     ExecReload=/usr/bin/touch /run/tend-ignored-reloaded
@@ -1136,6 +1140,9 @@ file "restarts" {
 systemd_service "s" {
   name      = "tend-triggers"
   unit_file = <<-EOT
+    [Unit]
+    StartLimitIntervalSec=0
+
     [Service]
     ExecStartPre=/bin/sh -c 'echo start >> ` + log + `'
     ExecStart=/usr/bin/sleep ` + sleep + `
@@ -1281,6 +1288,9 @@ func installService(h *host, sleep, extra string, install ...string) *graph.Grap
 systemd_service "s" {
   name      = "tend-install"
   unit_file = <<-EOT
+    [Unit]
+    StartLimitIntervalSec=0
+
     [Service]
     ExecStart=/usr/bin/sleep ` + sleep + `
 
@@ -1910,7 +1920,7 @@ func otherInstall(h *host) func(how, install, dropIn string) *graph.Graph {
 		return h.graph(`
 file "unit" {
   path    = "` + unit + `"
-  content = "[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\n` + install + `\n"
+  content = "[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\n` + install + `\n"
 }
 
 directory "drop_ins" {

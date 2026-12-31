@@ -14,9 +14,10 @@ import (
 )
 
 // rpmRepo puts the packages of testdata/rpm (see its build.sh) on the host,
-// as the repository tend-test in /var/tmp/tend-test-repo. Its undo removes
-// every tend-test package, the repository and dnf's cache of it.
-func (h *host) rpmRepo() {
+// as the repository tend-test in /var/tmp/tend-test-repo. It returns the
+// path of the .repo file. Its undo removes every tend-test package, the
+// repository and dnf's cache of it.
+func (h *host) rpmRepo() string {
 	h.t.Helper()
 	h.fixture("mkdir -p /var/tmp/tend-test-repo/repodata",
 		`p=$(rpm -qa 'tend-test*'); [ -z "$p" ] || rpm -e --nodeps $p; rm -rf /var/tmp/tend-test-repo /etc/yum.repos.d/tend-test.repo /var/cache/dnf/tend-test-* /var/cache/libdnf5/tend-test-*`)
@@ -41,7 +42,20 @@ func (h *host) rpmRepo() {
 			cmd.Reset()
 		}
 	}
-	h.sh(`printf '[tend-test]\nname=tend test packages\nbaseurl=file:///var/tmp/tend-test-repo\nenabled=1\ngpgcheck=0\n' > /etc/yum.repos.d/tend-test.repo`)
+	dir := "/etc/yum.repos.d"
+	if !h.shared {
+		// These packages need only their own repository. A container lives
+		// for this test alone, so dnf can skip refreshing the distribution's
+		// metadata, which can take minutes when a mirror is down.
+		dir = "/var/tmp/tend-test-repo"
+		h.sh(`set -e
+conf=/etc/dnf/dnf.conf
+grep -qx '\[main\]' "$conf" || printf '\n[main]\n' >> "$conf"
+sed -i '/^\[main\]/a reposdir=` + dir + `' "$conf"`)
+	}
+	file := dir + "/tend-test.repo"
+	h.sh(`printf '[tend-test]\nname=tend test packages\nbaseurl=file:///var/tmp/tend-test-repo\nenabled=1\ngpgcheck=0\n' > ` + file)
+	return file
 }
 
 // rpmEVR returns the installed EVRs of a package as rpm prints them, or ""
@@ -164,9 +178,9 @@ dnf_package "app" {
 
 func TestDnfPackageFromFile(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
-		h.rpmRepo()
+		repo := h.rpmRepo()
 		// The files alone, without their repository.
-		h.sh("sed -i 's/^enabled=1/enabled=0/' /etc/yum.repos.d/tend-test.repo")
+		h.sh("sed -i 's/^enabled=1/enabled=0/' " + repo)
 		cfg := func(name, file, version string) *graph.Graph {
 			return h.graph(`
 dnf_package "test" {

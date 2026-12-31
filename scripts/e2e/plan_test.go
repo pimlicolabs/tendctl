@@ -38,6 +38,22 @@ func TestEstimate(t *testing.T) {
 	}
 }
 
+// Changing the droplet budget cannot shorten the Mac's part of a run.
+func TestEstimateWithMac(t *testing.T) {
+	tests := []test{{name: "Test0", mac: true}, {name: "Test1", mac: true}}
+	timings := map[string]float64{"Test0 mac": 600, "Test1 mac": 600, "Test0 debian-13": 300, "Test1 debian-13": 300, "boot debian-13": 60}
+	jobs := jobsFor(tests, []string{"mac", "debian-13"}, test.runsOn, timings)
+	for limit, want := range map[int]string{
+		1: "about 31 min,",
+		2: "about 20 min (Linux 11 min, Mac 20 min)",
+		3: "about 20 min (Linux 6 min, Mac 20 min)",
+	} {
+		if got := estimate(jobs, limit, timings); !strings.Contains(got, want) {
+			t.Errorf("limit %d: %s, want %s", limit, got, want)
+		}
+	}
+}
+
 func TestJobsWhereTestsBelong(t *testing.T) {
 	tests := []test{{name: "TestAny"}, {name: "TestReal", droplet: true}, {name: "TestBoth", dropletToo: true}, {name: "TestDnf", family: "rhel", dropletToo: true}, {name: "TestDocker", docker: true},
 		{name: "TestMac", family: "macos", mac: true}, {name: "TestDebianAndMac", family: "debian", mac: true}}
