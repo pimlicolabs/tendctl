@@ -320,6 +320,24 @@ func TestRunOnTheMac(t *testing.T) {
 	})
 }
 
+func TestFinishTimesWithMac(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
+			if h.pool == macImage {
+				time.Sleep(2 * time.Minute)
+			} else {
+				time.Sleep(time.Minute)
+			}
+			return passed
+		}}
+		tests := []test{{name: "Test0", mac: true}}
+		_, err, green, out := play(t, t.Context(), f, tests, []string{"mac", "debian-13"}, 2)
+		if err != nil || !green || !strings.Contains(out, "Linux finished in 2:32, Mac in 3:32 (including 0:00 waiting for the Mac)") {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+	})
+}
+
 // A Mac that does not answer costs its own tests, and no other. One that comes back
 // soon costs none.
 func TestRunWithoutTheMac(t *testing.T) {

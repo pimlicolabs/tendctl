@@ -122,6 +122,9 @@ type run struct {
 	boots     map[string]time.Duration
 	lived     map[string]time.Duration // by pool
 	cost      float64
+	// Finish times include waiting for the Mac, unlike the per-test
+	// timings that inform the next run.
+	linuxEnd, macEnd, macWait time.Duration
 }
 
 func newRun(m machines, jobs []*job, limit int, dir string, out, results io.Writer) *run {
@@ -383,6 +386,9 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 	if j.reason != "" && !renews(j.pool) {
 		r.retrying[j.pool]--
 	}
+	if j.pool == macImage {
+		r.macWait += v.waited
+	}
 	json.NewEncoder(r.results).Encode(struct {
 		Test    string  `json:"test"`
 		Image   string  `json:"image"`
@@ -390,7 +396,7 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 		Outcome outcome `json:"outcome"`
 		Reason  string  `json:"reason,omitempty"`
 		Seconds float64 `json:"seconds"`
-		// Waited is for a slot of a builder, before the test began.
+		// Waited is for a slot on a builder or for the Mac's lock.
 		Waited float64 `json:"waited,omitempty"`
 		Host   string  `json:"host"`
 	}{j.test, j.image, j.tries, v.how, v.why, v.took.Seconds(), v.waited.Seconds(), h.name()})
@@ -449,6 +455,11 @@ func (r *run) stop(err error) {
 func (r *run) end(j *job, how outcome) {
 	j.result = how
 	r.left--
+	if j.pool == macImage {
+		r.macEnd = time.Since(r.start)
+	} else {
+		r.linuxEnd = time.Since(r.start)
+	}
 }
 
 // recovered takes a job off those that fail.
@@ -585,6 +596,10 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 	}
 	fmt.Fprintf(r.out, "%s min, %s, %.0f droplet-minutes, %.0f builder-minutes, $%.2f\n",
 		clock(took), machineCount(r.made), dropletTime.Minutes(), r.lived[containers].Minutes(), r.cost)
+	if r.linuxEnd > 0 && r.macEnd > 0 && r.left == 0 {
+		fmt.Fprintf(r.out, "Linux finished in %s, Mac in %s (including %s waiting for the Mac)\n",
+			clock(r.linuxEnd), clock(r.macEnd), clock(r.macWait))
+	}
 	if len(failedTests) > 0 {
 		var on []string
 		for _, name := range failedTests {
