@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -608,7 +609,7 @@ docker_container "web" {
 
 		// Docker cannot change a network: its containers go back on the new one,
 		// a stopped one and one that is not tend's too.
-		h.sh("docker run -d --name other --network app --network-alias db app:1; docker create --name off --network app app:1")
+		h.sh("docker run -d --name other --network app --network-alias db app:1 && docker create --name off --network app app:1")
 		id := h.inspect("web", "{{.Id}}")
 		p := h.apply(cfg(`
   subnet   = "10.99.0.0/24"
@@ -619,7 +620,22 @@ docker_container "web" {
   labels   = { a = "b" }`, "", web))
 		want(t, "another subnet", summary(p), "docker_network.app:update")
 		want(t, "the container", h.inspect("web", "{{.Id}}"), id)
-		h.sh("docker start off && docker exec off nslookup db 127.0.0.11 | grep -q 10.99.0. && docker exec web nslookup other 127.0.0.11 | grep -q 10.99.0.")
+		// Both the name and its alias must reach the same container.
+		// Its address can change when Docker makes the network again.
+		resolves := func(from, name string) {
+			t.Helper()
+			ip := h.inspect("other", "{{.NetworkSettings.Networks.app.IPAddress}}")
+			if !strings.HasPrefix(ip, "10.99.0.") {
+				t.Fatalf("other on app has address %q, want one in 10.99.0.0/24", ip)
+			}
+			out := h.sh("docker exec " + from + " nslookup -type=A " + name + " 127.0.0.11")
+			if !slices.Contains(strings.Fields(out), ip) {
+				t.Fatalf("lookup of %s from %s, want %s: %s", name, from, ip, out)
+			}
+		}
+		h.sh("docker start off")
+		resolves("off", "db")
+		resolves("web", "other")
 		h.fails(cfg("driver = \"nothere\"", "", web), "nothere")
 		want(t, "a subnet the config leaves alone", summary(h.apply(cfg("ip_range = \"10.99.0.128/25\"\n  subnet = \"10.99.0.0/24\"", "", web))), "docker_network.app:update")
 		h.apply(cfg("internal = true", "", web))
@@ -629,7 +645,7 @@ docker_container "web" {
 		h.apply(cfg("", "", web))
 		want(t, "a fixed address", h.inspect("fixed", "{{.NetworkSettings.Networks.app.IPAddress}}"), "10.99.0.7")
 		h.sh("docker rm -f fixed")
-		h.sh("docker exec web nslookup db 127.0.0.11 | grep -q 10.99.0.")
+		resolves("web", "db")
 		h.sh("docker rm -f other off")
 
 		// Docker cannot change a volume, so the plan says so.
