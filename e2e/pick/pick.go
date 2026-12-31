@@ -92,11 +92,11 @@ func built(file string) bool {
 }
 
 // core is a small set of tests for a change that every type may feel: the
-// lifecycle test of each type, and the engine's own tests.
+// lifecycle test of each type, and tests of the engine and the harness.
 func (s *suite) core() map[string]bool {
 	names := map[string]bool{}
 	for name, t := range s.tests {
-		if slices.Contains(engineFiles, t.file) || slices.Contains(engineTests, name) {
+		if slices.Contains(engineFiles, t.file) || slices.Contains(extraCoreTests, name) {
 			names[name] = true
 		}
 	}

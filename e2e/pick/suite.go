@@ -55,10 +55,10 @@ var engineFiles = []string{
 	"user_links_test.go",
 }
 
-// engineTests are the tests of the engine among those of a type that shows
-// the rule best. A test written for a change of pkg/engine belongs here, or
-// in one of engineFiles.
-var engineTests = []string{
+// extraCoreTests are the tests among those of a type that also cover the
+// engine or the test harness. A test written for a change of pkg/engine
+// belongs here, or in one of engineFiles.
+var extraCoreTests = []string{
 	// What another resource takes over, and in whose name.
 	"TestFileBlockSwapMarkers",
 	"TestSupervisorProgramFileHandedOver",
@@ -92,6 +92,11 @@ var engineTests = []string{
 	"TestCronJobRemovedWithoutItsMarker",
 	// Objects that the config must order.
 	"TestGroupUserOfItsNameComesAfter",
+	// Setup that depended on how long each SSH command took.
+	"TestFirewallFoundOn",
+	"TestSwapFileOpenToOthers",
+	"TestSystemdServiceInstallChanged",
+	"TestSystemdServiceTriggers",
 }
 
 // pairs are the lifecycle tests of types that one test takes through their

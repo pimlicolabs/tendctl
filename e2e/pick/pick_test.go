@@ -57,11 +57,11 @@ func TestSuite(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	for _, name := range engineTests {
+	for _, name := range extraCoreTests {
 		if test := s.tests[name]; test == nil {
-			t.Errorf("engineTests names %s, which is no test", name)
+			t.Errorf("extraCoreTests names %s, which is no test", name)
 		} else if slices.Contains(engineFiles, test.file) {
-			t.Errorf("engineTests names %s, whose file is in engineFiles", name)
+			t.Errorf("extraCoreTests names %s, whose file is in engineFiles", name)
 		}
 	}
 }
