@@ -26,6 +26,7 @@ type farm struct {
 	// silent is set when the Mac does not answer, from macAfter on.
 	silent   bool
 	macAfter time.Duration
+	macWait  time.Duration // waiting for the lock before each test
 	// found is set when the hosts were there before the run.
 	found bool
 	// run is what a test does on a host; nil passes in a minute.
@@ -102,6 +103,11 @@ func (h *fakeHost) test(ctx context.Context, j *job, log string) verdict {
 	start := time.Now()
 	h.ran = append(h.ran, name)
 	h.farm.mu.Unlock()
+	var waited time.Duration
+	if h.pool == macImage {
+		waited = h.farm.macWait
+		time.Sleep(waited)
+	}
 	how := passed
 	if h.farm.run != nil {
 		how = h.farm.run(ctx, h, name)
@@ -111,7 +117,7 @@ func (h *fakeHost) test(ctx context.Context, j *job, log string) verdict {
 	h.farm.mu.Lock()
 	h.busy--
 	h.farm.mu.Unlock()
-	v := verdict{how: how, took: time.Since(start)}
+	v := verdict{how: how, took: time.Since(start) - waited, waited: waited}
 	if how != passed {
 		v.why = "because"
 	}
@@ -320,20 +326,18 @@ func TestRunOnTheMac(t *testing.T) {
 	})
 }
 
+// Waiting for the Mac counts towards the run time, but an uncontested
+// run tomorrow still needs just a minute for each test.
 func TestFinishTimesWithMac(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
-			if h.pool == macImage {
-				time.Sleep(2 * time.Minute)
-			} else {
-				time.Sleep(time.Minute)
-			}
-			return passed
-		}}
-		tests := []test{{name: "Test0", mac: true}}
-		_, err, green, out := play(t, t.Context(), f, tests, []string{"mac", "debian-13"}, 2)
-		if err != nil || !green || !strings.Contains(out, "Linux finished in 2:32, Mac in 3:32 (including 0:00 waiting for the Mac)") {
+		f := &farm{macWait: 30 * time.Second}
+		tests := []test{{name: "Test0", mac: true}, {name: "Test1", mac: true}}
+		r, err, green, out := play(t, t.Context(), f, tests, []string{"mac", "debian-13"}, 2)
+		if err != nil || !green || !strings.Contains(out, "Linux finished in 3:32, Mac in 4:32 (including 1:00 waiting for the Mac)") {
 			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		if seconds := r.timings()["Test0 mac"]; seconds != 60 {
+			t.Errorf("got %.0fs per test, want 60s", seconds)
 		}
 	})
 }
