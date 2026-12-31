@@ -1,7 +1,6 @@
-// Package e2e runs tend against real hosts through the SDK, the same path
-// the CLI takes: containers of every supported distribution, a sandbox
-// droplet for what containers cannot do, and a Mac. Run with TEND_E2E=1;
-// containers need Docker.
+// The tests run tend through the same SDK as the CLI. They use containers
+// of every supported distribution, droplets and a Mac. Run with TEND_E2E=1.
+// Containers need Docker.
 package e2e
 
 import (
@@ -224,6 +223,8 @@ func imageName(image string) string {
 type host struct {
 	t      *testing.T
 	target target.Target
+	// facts is the snapshot for this test, refreshed after a reboot.
+	facts facts.Facts
 	// os is the host's distribution; family is os.Family.
 	os     facts.OS
 	family string
@@ -264,13 +265,29 @@ func newHost(t *testing.T, image string, args ...string) *host {
 			return exec.Command("docker", "exec", name, "sh", "-c", command)
 		},
 	}
-	h.readOS()
+	h.readFacts()
 	return h
 }
 
 // container is the name of the container that h is.
 func (h *host) container() string {
 	return h.target.(*target.Remote).Transport.(*target.Docker).Container
+}
+
+// fixtureSSH shares one connection for the test's shell commands. The Mac
+// runner gives it a socket for the run. A droplet has one for this test,
+// and so does a Mac outside the runner. tend always connects on its own.
+func fixtureSSH(t *testing.T, dest, socket string) []string {
+	t.Helper()
+	if socket == "" {
+		name, closeConn, err := FixtureSocket(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeConn)
+		socket = name
+	}
+	return []string{"-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-S", socket}
 }
 
 // newSSHHost reaches the host in TEND_E2E_SSH (an ssh destination) as a user
@@ -284,7 +301,7 @@ func newSSHHost(t *testing.T) *host {
 	if dest == "" {
 		t.Skip("set TEND_E2E_SSH to run tests that need a real host")
 	}
-	opts := strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))
+	opts := append(fixtureSSH(t, dest, ""), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))...)
 	password := os.Getenv("TEND_E2E_SUDO_PASSWORD")
 	h := &host{
 		t:      t,
@@ -309,13 +326,13 @@ func newSSHHost(t *testing.T) *host {
 			}
 		}
 	})
-	h.readOS()
+	h.readFacts()
 	return h
 }
 
 // removeApplied removes everything that the test applied and left.
 func (h *host) removeApplied() {
-	g := h.graph("")
+	g := &graph.Graph{}
 	p, err := h.target.Plan(context.Background(), g)
 	if err == nil && len(p.Problems) > 0 {
 		// What the test adopted is its fixtures': their undo removes it.
@@ -325,6 +342,9 @@ func (h *host) removeApplied() {
 		p, err = h.target.Plan(context.Background(), g)
 	}
 	if err == nil {
+		err = p.Err()
+	}
+	if err == nil && !p.Done() {
 		_, err = h.target.Apply(context.Background(), g, p, nil)
 	}
 	if err != nil {
@@ -346,13 +366,13 @@ func sshTarget() *target.Remote {
 	}
 }
 
-func (h *host) readOS() {
+func (h *host) readFacts() {
 	h.t.Helper()
 	fs, err := h.target.Facts(context.Background())
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.os, h.family = fs.OS, fs.OS.Family
+	h.facts, h.os, h.family = fs, fs.OS, fs.OS.Family
 }
 
 // sh runs a shell command as root on the host and returns its output.
@@ -383,7 +403,7 @@ func (h *host) try(cmd string) (string, error) {
 func (h *host) fixture(cmd, undo string) {
 	h.t.Helper()
 	if h.mac && undo != "" {
-		h.keepUndo(undo)
+		cmd = h.macFixture(cmd, undo)
 	} else if h.shared && undo != "" {
 		h.undo = append(h.undo, undo)
 	}
@@ -641,7 +661,7 @@ func (h *host) reboot() {
 			h.t.Fatalf("cloud-init status --wait: %v: %s", err, out)
 		}
 	}
-	h.readOS()
+	h.readFacts()
 }
 
 // bootID reads the host's boot ID, which changes at every boot, from
@@ -734,15 +754,12 @@ func (h *host) config(src string, extra ...string) string {
 	return dir
 }
 
-// graph evaluates a config (see config) against the host's facts.
+// graph uses the facts of the host at the start of the test or after its
+// last reboot. A test that changes a fact itself can call h.readFacts().
 func (h *host) graph(src string, extra ...string) *graph.Graph {
 	h.t.Helper()
 	dir := h.config(src, extra...)
-	fs, err := h.target.Facts(context.Background())
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry(), Providers: providers.Types(context.Background())})
+	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &h.facts, Registry: resources.Registry(), Providers: providers.Types(context.Background())})
 	if diags.HasErrors() {
 		h.t.Fatal(diags.Error())
 	}

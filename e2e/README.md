@@ -57,7 +57,11 @@ in any order, and before a release those of the first two rows do too. So in eve
 - Use names and paths of your own, with `tend` in them. Do not count on what another
   test left, or on a package being there: `h.install` installs it, and it stays.
   A test that needs a host without a package removes it with `h.absent`.
-- Each test is a process of its own, and has 25 minutes.
+- Each test is a process of its own, and has 25 minutes. `h.graph` uses the host facts
+  from the start of the test or the last `h.reboot`. Call `h.readFacts()` after changing
+  a fact that the next config needs, such as the hostname.
+- Fixture commands share an SSH connection for one test on a droplet and one run on the
+  Mac. Each test makes its own connections through tend.
 
 ## The Mac
 
@@ -141,7 +145,10 @@ are without the Mac, whose tests take more than an hour in all.
   change is what the tree has since it left the base, `origin/main` by default, and a
   failure is compared with the last full run from before that.
 - `-n` only prints how many tests and machines, the time and the cost. `-max 8` keeps to 8
-  machines.
+  machines, counting the Mac as one. When Linux and the Mac can start together, the
+  estimate shows how long each needs. Extra droplets only speed up the Linux work.
+  Avoid running another suite on the Mac during a release. The final times include
+  how long the run waited for other tests to leave the Mac.
 - `-on debian:13,fedora-45` picks a container (`:`) and a droplet (`-`); `-on containers`
   and `-on droplets` all of a kind. Every distribution has both, as listed at the top of
   `scripts/e2e/main.go`: `centos-stream-10` and `quay.io/centos/centos:stream10`. A name
