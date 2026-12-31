@@ -295,18 +295,14 @@ func agentCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error { return agent.Facts(os.Stdout) },
 	})
 	for _, name := range []string{"plan", "apply", "import"} {
-		var input, stateName string
+		var stateName string
 		c := &cobra.Command{
 			Use:  name,
 			Args: cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, _ []string) error {
-				if input == "" {
-					return errors.New("--input is required")
-				}
-				return agent.Run(cmd.Context(), name, input, stateName, os.Stdin, os.Stdout)
+				return agent.Run(cmd.Context(), name, stateName, os.Stdin, os.Stdout)
 			},
 		}
-		c.Flags().StringVar(&input, "input", "", "input file, deleted once read")
 		addState(c, &stateName)
 		cmd.AddCommand(c)
 	}

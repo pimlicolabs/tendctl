@@ -47,10 +47,10 @@ func ProviderFile(sum string) string
 ### `Run`
 
 ```go wrap
-func Run(ctx context.Context, command, inputPath, stateName string, in io.Reader, w io.Writer) error
+func Run(ctx context.Context, command, stateName string, in io.Reader, w io.Writer) error
 ```
 
-Run executes `"plan"`, `"apply"` or `"import"` in the selected state with the input file at inputPath, which it deletes once read.
+Run executes `"plan"`, `"apply"` or `"import"` in the selected state. The agent sends Ready and reads one Input before taking the lock.
 
 The controller keeps in open for as long as the run is to go on. It closes it to stop the run, and in ends as well when the controller dies or the connection breaks: a run nobody waits for does not go on, holding the host's lock. This needs no process ID, which could name another process by the time a signal arrives, and no second command on the host.
 
@@ -68,7 +68,7 @@ type Input struct {
 }
 ```
 
-Input is what the controller sends for plan and apply.
+Input is what the controller sends for plan, apply and import.
 
 <Attribute type="*engine.Plan">
 
@@ -90,7 +90,7 @@ Import is what the import command makes tend's own.
 
 #### `Input.Providers`
 
-Providers are the binaries of the graph's providers. Each is next to the input file, under the name [`ProviderFile`](/docs/reference/go/agent/#providerfile) gives.
+Providers are the binaries of the graph's providers. Each is next to the agent, under the name [`ProviderFile`](/docs/reference/go/agent/#providerfile) gives.
 
 </Attribute>
 
@@ -102,10 +102,19 @@ Reveal is [`engine.Engine.Reveal`](/docs/reference/go/engine/#enginereveal): a p
 
 </Attribute>
 
+#### `Input.Write`
+
+```go wrap
+func (in Input) Write(w io.Writer) error
+```
+
+Write sends the graph and other input to the agent after it sends Ready.
+
 ### `Message`
 
 ```go wrap
 type Message struct {
+	Ready       bool              `json:"ready,omitempty"`
 	Request     string            `json:"request,omitempty"`
 	Event       *engine.Event     `json:"event,omitempty"`
 	Plan        *engine.Plan      `json:"plan,omitempty"`
@@ -119,6 +128,14 @@ type Message struct {
 ```
 
 Message is one line of agent output. Exactly one field is set, but for those that go with another; the last line carries Plan, Facts, Imported or Error.
+
+<Attribute type="bool">
+
+#### `Message.Ready`
+
+Ready asks for the graph and other input after sudo has finished reading the password.
+
+</Attribute>
 
 <Attribute type="string">
 
@@ -178,4 +195,4 @@ Reply is the controller's answer to a request for command inputs.
 func (r Reply) Write(w io.Writer) error
 ```
 
-Write sends a reply on a line of its own. A password left unread by sudo can be a line of JSON too, but cannot start with a NUL.
+Write sends a reply on a line of its own.

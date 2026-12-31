@@ -148,7 +148,9 @@ func TestRemoteEphemeral(t *testing.T) {
 	}}}
 	r, _ := fakeRemote(t, `
 set -eu
-if grep -q test-secret-key "$4"; then echo "key in upload" >&2; exit 1; fi
+echo '{"ready":true}'
+IFS= read -r graph
+case "$graph" in *test-secret-key*) echo "key in graph" >&2; exit 1;; *'"login"'*) ;; *) exit 1;; esac
 echo '{"request":"exec.other"}'
 IFS= read -r denied
 case "$denied" in *"no ephemeral inputs"*) ;; *) exit 1;; esac
@@ -218,7 +220,9 @@ func TestAnotherAnswer(t *testing.T) {
 // TestHomes: the login user's home can have any name.
 func TestHomes(t *testing.T) {
 	for _, name := range []string{"John Smith", "a*b", "it's", `a"$x`} {
-		r, s := fakeRemote(t, `[ -f "$4" ] && rm "$4" && echo '{"plan":{"drift":[],"changes":[]}}'`)
+		r, s := fakeRemote(t, `echo '{"ready":true}'
+IFS= read -r graph
+case "$graph" in *'"graph"'*) echo '{"plan":{"drift":[],"changes":[]}}';; esac`)
 		top, bin := s.home, filepath.Join(s.home, "bin")
 		s.home = filepath.Join(top, name)
 		if err := os.Mkdir(s.home, 0o755); err != nil {
@@ -245,7 +249,7 @@ func TestHomes(t *testing.T) {
 // TestStoppedBeforeTheAgent ends the context at each command that comes
 // before the agent: nothing of the run stays on the host.
 func TestStoppedBeforeTheAgent(t *testing.T) {
-	for _, at := range []string{"uname", "test -x", "cat > " + remoteDir + "/tend-", "cat > " + remoteDir + "/input-"} {
+	for _, at := range []string{"uname", "test -x", "cat > " + remoteDir + "/tend-"} {
 		t.Run(at, func(t *testing.T) {
 			r, s := fakeRemote(t, `echo '{"error":"the agent ran"}'`)
 			ctx, cancel := context.WithCancelCause(context.Background())
@@ -264,6 +268,30 @@ func TestStoppedBeforeTheAgent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A cancelled docker exec can finish on the host even after cleanup ran.
+// By the time the agent starts, no part of its input may be in the cache.
+func TestCancelBeforeInput(t *testing.T) {
+	r, s := fakeRemote(t, `for f in "$HOME"/.cache/tend/*; do
+  case "$f" in */tend-*) ;; *) echo '{"error":"unexpected file before agent starts"}'; exit 1;; esac
+done
+echo '{"ready":true}'
+if IFS= read -r graph; then echo '{"error":"got the graph"}'; exit 1; fi
+echo '{"error":"the agent'"'"'s input ended: nothing was changed","stopped":true}'`)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	s.before = func(command string) {
+		if strings.Contains(command, " agent apply ") {
+			cancel(errStop)
+		}
+	}
+	if _, err := r.apply(ctx, nil); !errors.Is(err, errStop) || err.Error() != "stop now: nothing was changed" {
+		t.Fatalf("err = %v", err)
+	}
+	if got := s.cached(t); len(got) != 1 || !strings.HasPrefix(got[0], "tend-") {
+		t.Fatalf("left on the host: %q", got)
 	}
 }
 
@@ -368,7 +396,7 @@ func TestExitCodesLost(t *testing.T) {
 		want         string // the start of the error; empty means none
 		left         int    // files in tend's directory on the host
 	}{
-		{"works", answer, nil, "", 2}, // the script does not delete its input
+		{"works", answer, nil, "", 1},
 		{"nothing runs", answer, func(t *testing.T, r *Remote, s *shell) { r.Transport = blind{silent{s}} },
 			"connect to testhost: the command did not run to its end", 0},
 		{"no upload", answer, func(t *testing.T, r *Remote, s *shell) { s.command(t, "mkdir", "echo no space >&2; exit 1") },
@@ -393,8 +421,6 @@ func TestExitCodesLost(t *testing.T) {
 		}, "agent on testhost: sh: ", 0},
 		{"the agent does not finish", `echo '{"event":{"kind":"start"}}'; echo '{}'; exit 1`, nil,
 			"agent on testhost: the agent exited without an answer", 1},
-		{"the input stays", "exit 1", func(t *testing.T, r *Remote, s *shell) { s.command(t, "rm", "exit 1") },
-			"agent on testhost: the agent exited without an answer\nThe input of the run may still be on the host, in " + remoteDir + "/input-", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, s := fakeRemote(t, tc.script)

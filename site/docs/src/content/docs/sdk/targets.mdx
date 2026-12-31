@@ -85,12 +85,12 @@ the host](#what-stays-on-the-host).
 
 A program can also be its own agent, and then there is nothing else to ship. `Remote` runs
 the binary as `<binary> agent facts` and as
-`<binary> agent <command> --input <file> --state <name>`, and
+`<binary> agent <command> --state <name>`, and
 [`pkg/agent`](/docs/reference/go/agent/) does the work:
 
 ```go title="examples/sdk/selfagent/main.go"
 // What target.Remote runs on the host: `selfagent agent facts`, or
-// `selfagent agent plan --input <file> --state <name>`. Check this first.
+// `selfagent agent plan --state <name>`. Check this first.
 if len(os.Args) > 1 && os.Args[1] == "agent" {
 	if err := serve(ctx, os.Args[2:]); err != nil {
 		log.Fatal(err)
@@ -105,8 +105,8 @@ func serve(ctx context.Context, args []string) error {
 	switch {
 	case len(args) == 1 && args[0] == "facts":
 		return agent.Facts(os.Stdout)
-	case len(args) == 5 && args[1] == "--input" && args[3] == "--state":
-		return agent.Run(ctx, args[0], args[2], args[4], os.Stdin, os.Stdout)
+	case len(args) == 3 && args[1] == "--state":
+		return agent.Run(ctx, args[0], args[2], os.Stdin, os.Stdout)
 	}
 	return fmt.Errorf("agent: unexpected arguments %q", args)
 }
@@ -235,9 +235,8 @@ repositories: the package reads no environment variable.
 | `/var/lib/tend` | The host lock and the default state. Other states live in `states/<name>/` under it. Each has its own `state.json`, journal, resource data and provider binaries. |
 | `~/.cache/tend` of the login user | The agent binaries and those of providers, each under a name made of its hash. A run copies again what is missing there, so old ones can be deleted between runs. |
 
-The graph of a run goes to the host as a file in `~/.cache/tend` that only the login user
-can read, and the agent deletes it once it has read it. Your program keeps nothing: a
-plan that you save is the only thing to store.
+The controller sends the graph and any approved plan directly to the agent over its
+standard input. Cancelling a run leaves no copy of that input in the host's cache.
 
 ## When it goes wrong
 

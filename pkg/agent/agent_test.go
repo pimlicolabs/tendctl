@@ -1,18 +1,54 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
+
+// A password that sudo did not consume, a graph bigger than the reader's
+// buffer and the first reply can all be waiting on the same pipe.
+func TestInputAndReply(t *testing.T) {
+	var pipe bytes.Buffer
+	pipe.WriteString("{\"graph\":{}}\n")
+	id := strings.Repeat("key\n\x00", 20000)
+	in := Input{Graph: &graph.Graph{}, Import: graph.Import{ID: id}}
+	if err := in.Write(&pipe); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Reply{Address: "exec.login"}).Write(&pipe); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(&pipe)
+	var got Input
+	if err := read(r, &got); err != nil || got.Import.ID != id {
+		t.Fatalf("input: %v, got %d bytes", err, len(got.Import.ID))
+	}
+	ctx, replies := whileOpen(t.Context(), r)
+	if _, err := request(ctx, io.Discard, replies, "exec.login"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIncompleteInput(t *testing.T) {
+	for _, s := range []string{"", "password\n", "\x00{", "\x00{\"graph\":{}}"} {
+		var in Input
+		if err := read(bufio.NewReader(strings.NewReader(s)), &in); err != ErrInputEnded || in.Graph != nil {
+			t.Errorf("accepted %q: %v, %v", s, in.Graph, err)
+		}
+	}
+}
 
 func TestRequest(t *testing.T) {
 	in, controller := io.Pipe()
 	defer in.Close()
 	defer controller.Close()
-	ctx, replies := whileOpen(t.Context(), in)
+	ctx, replies := whileOpen(t.Context(), bufio.NewReader(in))
 	var out bytes.Buffer
 	const address = "exec.login"
 	// A sudo password can itself be valid JSON.
@@ -46,7 +82,7 @@ func TestRequest(t *testing.T) {
 
 func TestWhileOpen(t *testing.T) {
 	in, controller := io.Pipe()
-	ctx, _ := whileOpen(context.Background(), in)
+	ctx, _ := whileOpen(context.Background(), bufio.NewReader(in))
 	// The password sudo left does not count.
 	if _, err := io.WriteString(controller, "password\n"); err != nil {
 		t.Fatal(err)
