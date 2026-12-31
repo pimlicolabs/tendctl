@@ -1,0 +1,34 @@
+# tend
+
+> tend is an open source configuration management tool for Linux and macOS. The CLI is `tend` and the Go repository is `pimlicolabs/tendctl`.
+
+Describe files, packages, users and services in HCL. Run `tend plan` to preview changes and `tend apply` to make them. Each host stores its own state. Removing a managed file from the config normally deletes it if tend created it. For an adopted file, choose whether to delete or keep it.
+
+tend is alpha software. The language, CLI and state format can change between releases. Try it on a host you can rebuild.
+
+## Start here
+
+- [Introduction](https://tendctl.dev/docs/) shows a Caddy server configured in HCL.
+- [Install tend](https://tendctl.dev/docs/install/) lists supported systems and matching binaries for remote hosts.
+- [Quickstart](https://tendctl.dev/docs/quickstart/) walks through validation, a Docker test, drift and removal.
+- [How tend works](https://tendctl.dev/docs/how-it-works/) covers the temporary agent, named states and resource ownership.
+- [Compare tend, Ansible and pyinfra](https://tendctl.dev/docs/compare/) follows the same change in all three tools.
+
+## Guides and reference
+
+- [Existing hosts](https://tendctl.dev/docs/guides/existing-hosts/) explains adoption and import.
+- [Fleets](https://tendctl.dev/docs/guides/fleets/) covers groups and inventories from Terraform.
+- [macOS](https://tendctl.dev/docs/guides/macos/) covers Homebrew, dotfiles and launchd.
+- [CI](https://tendctl.dev/docs/guides/ci/) shows drift checks and reviewed plans.
+- [Configuration language](https://tendctl.dev/docs/reference/config-language/) describes tend's HCL syntax.
+- [Resource types](https://tendctl.dev/docs/reference/resources/) lists attributes, examples and removal behavior for each type.
+- [Command line](https://tendctl.dev/docs/reference/cli/) lists flags, environment variables and exit codes.
+- [Go SDK](https://tendctl.dev/docs/sdk/) shows how to embed tend in a Go program.
+
+## Code and evidence
+
+- [Source and releases](https://github.com/pimlicolabs/tendctl)
+- [Docker and PostgreSQL providers](https://github.com/pimlicolabs/tend-providers)
+- [Complete examples with verification scripts](https://github.com/pimlicolabs/tend-examples)
+- [Benchmark results](https://tendctl.dev/benchmarks/) and [data for the displayed run](https://tendctl.dev/benchmarks/data.json)
+- [Benchmark method and limitations](https://github.com/pimlicolabs/tend-benchmarks#caveats)

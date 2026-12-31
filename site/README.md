@@ -7,10 +7,21 @@ the landing page, documentation and benchmark viewer together.
 npm ci --prefix docs
 npm run build --prefix docs
 node build.mjs
+node --test site.test.mjs
 python3 -m http.server -d dist 8000
 ```
 
 The Docker build runs the same steps and serves the result with Caddy.
+
+## Search and link previews
+
+`robots.txt` points to the root sitemap. The build includes each directory
+with an `index.html` in the assembled site. Starlight also builds its own
+docs sitemap. Keep `llms.txt` short and link to the relevant guides when
+adding a new way to use tend.
+
+The homepage and viewer use their own titles, descriptions and canonical
+URLs for link previews. They share `social.png` (1200 × 630) with the docs.
 
 ## Benchmarks
 
@@ -20,8 +31,7 @@ site release. The build inserts the homepage header and footer into the
 viewer's `<!-- site header -->` and `<!-- site footer -->` slots. Links to
 homepage sections still point to the homepage from `/benchmarks/`.
 
-`benchmarks.json` pins the release tag and SHA-256. Until the
-first public release is approved the pin is `null` and the site omits the
+`benchmarks.json` pins the release tag and SHA-256. A `null` pin omits the
 viewer and its links. A failed download or checksum stops the build.
 
 The **Update benchmark site** workflow checks daily for a new public archive.

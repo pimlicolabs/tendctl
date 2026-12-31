@@ -1,0 +1,59 @@
+---
+title: tend vs Ansible and pyinfra
+description: Compare HCL, YAML and Python on the same Ubuntu host configuration. See how each tool detects drift and removes 20 files when a list of sites shrinks.
+sidebar:
+  label: Compare tools
+---
+
+tend, Ansible and pyinfra can all manage Linux servers over SSH.
+**tend remembers which files it created on each host.** When you stop
+declaring one, tend plans to delete it by default. In an Ansible playbook
+or a pyinfra deploy, you specify how to clean up files that leave the list.
+
+## What happens when 100 sites become 80?
+
+In our [many-files benchmark](https://github.com/pimlicolabs/tend-benchmarks/tree/a771f069555e232676fa8cb84f5e6f7b50a30721/cases/many-files),
+each tool renders 100 files from one template. Later we change the template
+and drop sites 081 through 100. All three tools updated the 80 remaining
+files and removed the other 20 in every repetition.
+
+| Tool | How the measured config removes the 20 files |
+| --- | --- |
+| [tend (HCL)](https://github.com/pimlicolabs/tend-benchmarks/blob/a771f069555e232676fa8cb84f5e6f7b50a30721/cases/many-files/tend/v2/main.hcl) | Shorten the range feeding `for_each` to `range(1, 81)`. The next plan lists the 20 deletions. |
+| [Ansible (YAML)](https://github.com/pimlicolabs/tend-benchmarks/blob/a771f069555e232676fa8cb84f5e6f7b50a30721/cases/many-files/ansible/v2/playbook.yml) | Shorten the template loop. Loop over sites 081–100 in an `ansible.builtin.file` task with `state: absent`. |
+| [pyinfra (Python)](https://github.com/pimlicolabs/tend-benchmarks/blob/a771f069555e232676fa8cb84f5e6f7b50a30721/cases/many-files/pyinfra/v2/deploy.py) | Shorten the template loop. Loop over `REMOVED_SITES` and call `files.file` with `present=False`. |
+
+There's a tradeoff. If your input list is accidentally short, tend can
+plan to delete files you meant to keep. Check the plan before applying.
+If the files were already there when tend first ran, it
+[adopts them](/docs/how-it-works/#ownership) and asks you to choose between
+deleting and keeping them when they leave the config.
+
+## Can all three detect drift?
+
+Yes, in this case. Before changing the template, we deleted five files
+and edited five more by hand. All three dry runs reported a difference
+from a clean host, and all three tools restored the files on the next apply.
+The check only requires a tool to notice one of the ten changes.
+
+- `tend plan` shows [what changed since the last apply](/docs/how-it-works/#drift)
+  separately from the changes needed to match the config.
+- `ansible-playbook --check --diff` previews changes for tasks that support
+  check and diff mode.
+- `pyinfra --dry --diff` previews changes for operations that support it.
+
+We ran tend v0.6.0, Ansible 15.1.0 and pyinfra 3.11.3 three times each on
+fresh Ubuntu 24.04 hosts. The same [verification script](https://github.com/pimlicolabs/tend-benchmarks/blob/a771f069555e232676fa8cb84f5e6f7b50a30721/cases/many-files/verify.sh)
+checked the files after each change. The [recorded results](https://github.com/pimlicolabs/tend-benchmarks/tree/b154f10ea1bcf36b6d78c6e3d8da0395fca9cf6b/results/20261230-2252-tend-v0.6.0)
+cover this workload and others, including services and databases.
+
+## Where does Terraform fit?
+
+Terraform can create the machines and write their addresses to JSON.
+A [tend fleet file](/docs/guides/fleets/#hosts-from-another-tool) reads that list and describes
+what runs on each machine. The [PostgreSQL example](https://github.com/pimlicolabs/tend-examples/tree/main/postgres-replica)
+uses this split to set up a primary, a replica and backups.
+
+To see a plan before trying tend on your servers, follow the
+[quickstart](/docs/quickstart/). If you're switching tools on a running
+host, start by [adopting one file](/docs/guides/existing-hosts/).

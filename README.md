@@ -1,4 +1,19 @@
-# tendctl (`tend`): declarative host configuration in HCL
+# tend · Declarative configuration management for Linux and macOS
+
+[tend](https://tendctl.dev/) manages files, packages, users and services
+locally or over SSH. Describe the host in HCL, then run `tend plan` to see
+what changed by hand and what `tend apply` would do. Each host keeps its
+own state. The agent exits after each run.
+
+If tend created a file and you remove its HCL block, the next plan shows
+a deletion by default. If the file was already there, you decide whether
+to delete it or leave it on the host.
+
+[Quickstart](https://tendctl.dev/docs/quickstart/) ·
+[Documentation](https://tendctl.dev/docs/) ·
+[Example fleets](https://github.com/pimlicolabs/tend-examples) ·
+[Benchmarks against Ansible and pyinfra](https://tendctl.dev/benchmarks/) ·
+[Releases](https://github.com/pimlicolabs/tendctl/releases)
 
 > [!WARNING]
 > tend is alpha software. The config language, state format and CLI can
@@ -6,20 +21,16 @@
 > rebuild before you rely on it. It is provided as is, with no warranty, no
 > security guarantees and no bug bounty. See [SECURITY.md](SECURITY.md).
 
-Declarative, stateful configuration for Linux hosts and Macs. Like Terraform,
-tend keeps state: a resource removed from the config is removed from the host.
-Unlike Terraform, it manages what is inside a host — files, packages,
-services — and runs on the host itself.
-
-Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
-9 and 10, AlmaLinux and Rocky Linux 8 to 10; and macOS, tested on version 27 on
-Apple silicon. The [guide for Macs](https://tendctl.dev/docs/guides/macos/)
-says what works there.
-
 ## Install
 
-Install the `tend` CLI on your machine. It copies a binary to remote hosts
-over SSH.
+Install the `tend` CLI from this repository (`tendctl`) on your machine.
+It copies a binary to remote hosts over SSH.
+
+The [supported hosts](https://tendctl.dev/docs/install/#supported-hosts)
+are Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
+9 and 10, AlmaLinux and Rocky Linux 8 to 10, and macOS. See the
+[guide for Macs](https://tendctl.dev/docs/guides/macos/) for what works
+there and what we've tested.
 
 **Linux and macOS** (x86-64 or ARM64)
 
@@ -43,6 +54,16 @@ versions or a [different target platform](https://tendctl.dev/docs/install/#anot
 see the [installation guide](https://tendctl.dev/docs/install/).
 
 ## Use tend
+
+From a checkout of this repository, validate the [basic example](examples/basic/)
+without root or SSH. With Docker, try it in a throwaway Ubuntu container.
+On macOS, [supply a Linux binary](https://tendctl.dev/docs/install/#another-platform)
+for the second command.
+
+```sh
+tend validate -c examples/basic/
+tend test -c examples/basic/
+```
 
 With a config and a test host of your own, preview the changes before applying.
 
@@ -155,8 +176,9 @@ for complete setups with Terraform, fleet files and verification scripts.
 
 ## Fleets
 
-A fleet file lists hosts and groups, with the config directories and the values
-that each of them gets:
+A fleet file lists hosts and groups, with the config directories and the
+values that each of them gets. If you use Terraform to provision your
+machines, tend can [read their addresses from Terraform output](https://tendctl.dev/docs/guides/fleets/#hosts-from-another-tool).
 
 ```hcl
 group "all" { # every host is in it

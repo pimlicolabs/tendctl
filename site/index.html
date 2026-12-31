@@ -3,9 +3,32 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tend — declarative configuration for Linux hosts and Macs</title>
-<meta name="description" content="Declarative, stateful configuration for Linux hosts and Macs in HCL. Remove a resource from the config and tend removes it from the host; hand edits show up as drift.">
+<title>tend — Declarative configuration management for Linux and macOS</title>
+<meta name="description" content="Manage Linux servers and Macs in HCL with tend. Preview changes, detect configuration drift and track which files and packages tend created on each host.">
 <link rel="canonical" href="https://tendctl.dev/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": "tend",
+  "alternateName": "tendctl",
+  "url": "https://tendctl.dev/",
+  "about": {
+    "@type": "SoftwareApplication",
+    "name": "tend",
+    "alternateName": "tendctl",
+    "url": "https://tendctl.dev/",
+    "description": "Declarative configuration management for Linux and macOS in HCL.",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": ["Linux", "macOS"],
+    "author": { "@type": "Organization", "name": "Pimlico", "url": "https://github.com/pimlicolabs" },
+    "license": "https://github.com/pimlicolabs/tendctl/blob/main/LICENSE",
+    "sameAs": "https://github.com/pimlicolabs/tendctl",
+    "installUrl": "https://tendctl.dev/docs/install/",
+    "downloadUrl": "https://github.com/pimlicolabs/tendctl/releases/latest"
+  }
+}
+</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet">
@@ -135,11 +158,12 @@ code,pre{font-variant-ligatures:none}code{white-space:nowrap}
 </script>
 </header>
 
+<main>
 <!-- HERO -->
 <section id="hero" style="max-width: 1200px; margin: 0 auto; padding: 64px 32px 72px; display: flex; flex-wrap: wrap; gap: 56px; align-items: center">
 <div style="flex: 1 1 440px; min-width: 0; display: flex; flex-direction: column; gap: 28px">
 <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 64px; line-height: 1.02; letter-spacing: -0.035em">Declare the host.<br>tend keeps it that&nbsp;way.</h1>
-<p style="margin: 0; font-size: 19px; line-height: 1.55; color: #4A4E54; max-width: 520px">Manage Linux hosts and Macs in HCL. Preview changes to files, packages, users and services. See hand edits in the next plan and remove resources by taking them out of your config.</p>
+<p style="margin: 0; font-size: 19px; line-height: 1.55; color: #4A4E54; max-width: 520px">tend is a declarative configuration management tool for Linux and macOS. Describe files, packages, users and services in HCL. Preview changes and see hand edits before you apply.</p>
 <div id="install" style="display: flex; flex-direction: column; gap: 12px">
 <div>
 <div class="command">
@@ -190,16 +214,16 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <section style="border-top: 1px solid #DDD8CD; border-bottom: 1px solid #DDD8CD; background: #EFECE4">
 <div style="max-width: 1200px; margin: 0 auto; padding: 56px 32px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 40px">
 <div style="display: flex; flex-direction: column; gap: 10px">
-<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Delete means delete</h2>
-<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">State lives in <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">/var/lib/tend</code>. Take a package or a file out of the config and the next apply takes it off the host. No cleanup tasks.</p>
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Remove a file in one edit</h2>
+<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Each host keeps <a href="/docs/how-it-works/#state">its own state</a> in <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">/var/lib/tend</code>. If tend created a file, removing its HCL block tells tend to delete the file on the next apply.</p>
 </div>
 <div style="display: flex; flex-direction: column; gap: 10px">
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Drift, in plain sight</h2>
-<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Every plan refreshes each resource first. Edits made by hand are listed as “changed outside tend”, with a diff, before anything is overwritten.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Every plan compares the host with the last apply. See <a href="/docs/quickstart/#change-something-by-hand">an example of drift</a> and the diff that shows how tend would repair it.</p>
 </div>
 <div style="display: flex; flex-direction: column; gap: 10px">
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Adopts what it finds</h2>
-<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Point tend at a host that already exists. What it finds is adopted, and never deleted unasked: to remove it, you say whether to delete it or leave it.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">If the file was already there, tend <a href="/docs/how-it-works/#ownership">adopts it</a>. When you remove it from the config, the plan stops until you decide whether to delete it or keep it.</p>
 </div>
 </div>
 </section>
@@ -215,7 +239,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4M7 9l2 2-2 2M12 13h4"></path></svg>
 <h3 style="margin: 0; font-size: 19px; font-weight: 600">Developer machines</h3>
-<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54">One shared base and a per-person layer, stacked with repeated <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">-c</code>. Toolchains, git config, dotfiles and repos — the same on every box.</p>
+<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54">Share a base config for toolchains and Git settings. Add personal dotfiles or <a href="/docs/guides/macos/">Homebrew packages on a Mac</a> with a second <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">-c</code>.</p>
 </div>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="1.5"></rect><rect x="3" y="14" width="18" height="7" rx="1.5"></rect><path d="M7 6.5h.01M7 17.5h.01"></path></svg>
@@ -225,7 +249,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12l3 3 5-6"></path></svg>
 <h3 style="margin: 0; font-size: 19px; font-weight: 600">Drift checks in CI</h3>
-<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend plan --detailed-exitcode</code> exits 2 when a host no longer matches. Run it on a schedule and get told.</p>
+<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend plan --detailed-exitcode</code> exits 2 when a host no longer matches. <a href="/docs/guides/ci/#watch-for-drift">Schedule a drift check</a> for one server or a fleet.</p>
 </div>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h11M4 12h16M4 17h8"></path><path d="M17 4l3 3-3 3"></path></svg>
@@ -235,7 +259,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path></svg>
 <h3 style="margin: 0; font-size: 19px; font-weight: 600">Taking over from Ansible</h3>
-<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54">What is already there is adopted, with a diff of what would change. <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend import</code> claims what the old tool created.</p>
+<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54">Start by <a href="/docs/guides/existing-hosts/#taking-over-from-another-tool">adopting one file</a>. Check the diff and retire the Ansible task before tend takes over.</p>
 </div>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8l-9-5-9 5 9 5 9-5z"></path><path d="M3 8v8l9 5 9-5V8M12 13v8"></path></svg>
@@ -393,7 +417,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <section style="max-width: 1200px; margin: 0 auto; padding: 72px 32px 40px; display: flex; flex-direction: column; gap: 36px">
 <div style="display: flex; flex-direction: column; gap: 14px; max-width: 680px">
 <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em; color: #2E6B45; text-transform: uppercase">How it works</p>
-<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">Nothing to install on the host.</h2>
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">The agent runs only when you run tend.</h2>
 </div>
 <ol style="list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0; border-top: 2px solid #15171A">
 <li style="padding: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px">
@@ -475,7 +499,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <div style="display: flex; flex-direction: column; gap: 14px; max-width: 720px">
 <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em; color: #2E6B45; text-transform: uppercase">Compare</p>
 <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">tend, Ansible and pyinfra</h2>
-<p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">All three push over SSH, and none needs an agent that keeps running on the host. The difference is memory: Ansible and pyinfra run the steps you wrote today; tend also knows what it did last time.</p>
+<p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">All three can configure hosts over SSH. What happens when a file leaves the config? <a href="/docs/compare/">See how each tool removes 20 files</a> from a set of 100.</p>
 </div>
 <div style="overflow-x: auto; background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px">
 <table class="cmp" style="width: 100%; min-width: 820px; font-size: 15px; line-height: 1.5">
@@ -495,8 +519,8 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <td>Python</td>
 </tr>
 <tr>
-<th scope="row" style="font-weight: 600">Remove from config</th>
-<td style="background: #F3F8F4">Removed from the host on the next apply</td>
+<th scope="row" style="font-weight: 600">Stop declaring a file the tool created</th>
+<td style="background: #F3F8F4">Deleted on the next apply by default</td>
 <td>Stays on the host; write a task with <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">state: absent</code></td>
 <td>Stays on the host; write an operation with <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">present=False</code></td>
 </tr>
@@ -507,7 +531,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <td>An inventory, in Python</td>
 </tr>
 <tr>
-<th scope="row" style="font-weight: 600">State</th>
+<th scope="row" style="font-weight: 600">Record of resource ownership</th>
 <td style="background: #F3F8F4">Kept on each host: what tend created, and what it adopted</td>
 <td>None</td>
 <td>None</td>
@@ -598,6 +622,7 @@ The config is valid.</pre>
 </div>
 </section>
 
+</main>
 <footer style="border-top: 1px solid #DDD8CD">
 <div style="max-width: 1200px; margin: 0 auto; padding: 28px 32px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; font-size: 14px; color: #55595F">
 <span>tend · published as <code style="font-family: 'JetBrains Mono', monospace; font-size: 13px">tendctl</code> · alpha · by Pimlico</span>

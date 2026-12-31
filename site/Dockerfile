@@ -3,7 +3,7 @@ WORKDIR /site
 COPY docs/package.json docs/package-lock.json ./docs/
 RUN npm ci --prefix docs
 COPY . .
-RUN npm run build --prefix docs && node build.mjs
+RUN npm run build --prefix docs && node build.mjs && node --test site.test.mjs
 
 FROM caddy:2-alpine
 COPY Caddyfile /etc/caddy/Caddyfile

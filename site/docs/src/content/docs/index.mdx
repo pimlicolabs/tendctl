@@ -1,13 +1,14 @@
 ---
-title: Introduction
-description: Declarative, stateful configuration for Linux hosts and Macs in HCL.
+title: What is tend?
+description: Learn how tend uses HCL and per-host state to manage Linux servers and Macs. Start with a Caddy web server and preview the changes over SSH.
 ---
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-tend configures Linux hosts and Macs from files that describe them. You declare
-the files, packages, users and services a host should have, in HCL; tend shows
-what it would change, then changes it.
+tend is an open source configuration management tool for Linux and macOS.
+Describe the files, packages, users and services you want in HashiCorp
+Configuration Language (HCL). `tend plan` previews the changes and
+`tend apply` makes them, locally or over SSH.
 
 [Install tend](/docs/install/) and [try your first config](/docs/quickstart/).
 Here is a web server on Debian with Caddy available from apt.
@@ -38,18 +39,24 @@ tend plan  -c config/ --var domain=example.com --host you@server
 tend apply -c config/ --var domain=example.com --host you@server
 ```
 
-Like Terraform, tend keeps state. That is what sets it apart from tools that
-run a list of steps:
+## What does tend remember?
 
-- **Removing means removing.** Take a resource out of the config and the next
-  apply takes it off the host.
+Each host keeps [its own state](/docs/how-it-works/#state) in `/var/lib/tend`.
+
+- **Removing a file.** Take a file that tend created out of the config and
+  the next apply deletes it by default.
 - **Changes made by hand show up.** Every plan compares the host with the last
   apply and lists what someone else changed, before overwriting it.
-- **What was there is not deleted unasked.** tend knows what it created and what
-  it found. To remove something it found, you say whether to delete or keep it.
+- **Adopting an existing file.** When you stop managing it, you decide
+  whether to delete it or keep it.
 
-tend copies a binary over SSH and runs it as root. If the host has a different
-OS or CPU architecture, [provide a matching binary](/docs/install/#another-platform).
+See [how tend, Ansible and pyinfra handle the same change](/docs/compare/).
+
+## Where does tend run?
+
+For a remote host, tend copies a binary over SSH and runs it as root.
+The agent exits at the end of the run. If the host has a different OS or
+CPU architecture, [provide a matching binary](/docs/install/#another-platform).
 
 It grows with what you manage. A [module](/docs/guides/modules/) describes a part
 of a host once, for any config to call. A [fleet file](/docs/guides/fleets/) lists

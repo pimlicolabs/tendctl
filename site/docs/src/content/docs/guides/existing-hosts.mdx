@@ -1,6 +1,8 @@
 ---
-title: Existing hosts
-description: Bring a host that is already set up under tend, by hand or from another tool.
+title: Adopt an existing host with tend
+sidebar:
+  label: Existing hosts
+description: Move files and packages to tend one at a time. Preview changes, decide what to import and control what happens when a resource leaves the config.
 ---
 
 tend can take over a host that is already running. Describe what is there, a
@@ -45,8 +47,12 @@ and apply.
 
 ## Taking over from another tool
 
-When another tool set up the host, what it left is yours to delete. Import those
-resources, and tend treats them as if it had created them:
+If you're moving from [Ansible or pyinfra](/docs/compare/), start with one
+file. Check its diff with `tend plan` and retire the old task or operation
+before applying, so the two tools can't undo each other's changes.
+
+By default, tend adopts the file. If you want tend to delete it automatically
+when it leaves the config, import it. An imported file counts as one tend created.
 
 ```hcl
 file "motd" {
@@ -64,8 +70,6 @@ Or do it once, without a block in the config:
 ```sh
 tend import -c config/ --host you@server file.motd
 ```
-
-Removing them from the config then deletes them, with no decision to make.
 
 ## Cron jobs
 
