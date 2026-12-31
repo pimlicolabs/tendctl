@@ -506,11 +506,18 @@ func (r *run) outcomes() map[string]outcome {
 // last is the last full run before the change, or nil: it gives the failures
 // their names. A test that skips itself by mistake is green, so only the
 // comparison shows it.
-func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration) bool {
+func (r *run) report(tests []test, full bool, last *fullRun, base string, took time.Duration) bool {
 	count := map[outcome]int{}
 	images := map[string][]string{} // of each failed test
 	var failedTests []string
 	ran, why := map[string]bool{}, map[string]string{}
+	again := func(pattern, on string) string {
+		cmd := "go run ./scripts/e2e -run " + quote("^"+pattern+"$") + " -on " + quote(on)
+		if base != defaultBase {
+			cmd += " -base " + quote(base)
+		}
+		return cmd
+	}
 	line := func(label string, j *job) {
 		before := ""
 		was := last.was(j)
@@ -528,6 +535,11 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 			return // on the Mac, which did not answer
 		}
 		fmt.Fprintf(r.out, "         %s\n         on %s\n", j.log, j.host)
+		// A single flaky test stops a release. Show how to investigate
+		// it on the same image without running the whole suite again.
+		if j.result == flaky {
+			fmt.Fprintf(r.out, "         %s\n", again(j.test, j.image))
+		}
 	}
 	fmt.Fprintln(r.out)
 	newSkips, names := 0, map[string]int{}
@@ -609,7 +621,7 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 				}
 			}
 		}
-		fmt.Fprintf(r.out, "the failed ones again: go run ./scripts/e2e -run '^(%s)$' -on %s\n", strings.Join(failedTests, "|"), strings.Join(on, ","))
+		fmt.Fprintln(r.out, "the failed ones again:", again("("+strings.Join(failedTests, "|")+")", strings.Join(on, ",")))
 	}
 	return red == 0 && count[""] == 0 && (full && nowhere == 0 || !full && count[flaky] == 0)
 }

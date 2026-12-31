@@ -163,7 +163,7 @@ func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string,
 	var printed, results bytes.Buffer
 	r = newRun(f, jobsFor(tests, on, test.runsOn, map[string]float64{}), limit, t.TempDir(), &printed, &results)
 	stopped = r.run(ctx)
-	green = r.report(tests, true, nil, time.Since(r.start))
+	green = r.report(tests, true, nil, defaultBase, time.Since(r.start))
 	tries := 0
 	for _, j := range r.jobs {
 		tries += j.tries
@@ -289,7 +289,7 @@ func TestRunRetriesOnAFreshDroplet(t *testing.T) {
 				}
 			}
 			if !strings.Contains(out, "FAILED   Test3 debian-13: because") || !strings.Contains(out, "FLAKY    Test4 debian-13: because") ||
-				!strings.Contains(out, "-run '^(Test3)$' -on debian-13") {
+				!strings.Contains(out, "-run '^(Test3)$' -on 'debian-13'") {
 				t.Errorf("report:\n%s", out)
 			}
 		})
@@ -700,14 +700,14 @@ func TestReportATestThatRanNowhere(t *testing.T) {
 			t.Fatalf("green %t\n%s", green, out)
 		}
 		// A run of some tests need not cover them all.
-		if !r.report(tests, false, nil, 0) {
+		if !r.report(tests, false, nil, defaultBase, 0) {
 			t.Error("a run of some tests is red for a test that skipped itself")
 		}
 		// A test that skips itself now and did not before is listed.
 		var again bytes.Buffer
 		r.out = &again
 		last := &fullRun{Results: map[string]result{"Test1 debian-13": {Outcome: skipped}, "Test1 fedora-45": {Outcome: skipped}, "Test2 debian-13": {Outcome: passed}}}
-		r.report(tests, true, last, 0)
+		r.report(tests, true, last, defaultBase, 0)
 		if out := again.String(); !strings.Contains(out, "SKIPPED  Test2 debian-13 (passed in the last full run): because") ||
 			strings.Contains(out, "SKIPPED  Test1") || !strings.Contains(out, "3 skipped (1 that ran in the last full run)") {
 			t.Errorf("against the last full run:\n%s", out)

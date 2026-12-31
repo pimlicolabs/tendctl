@@ -172,6 +172,8 @@ func imagesNamed(on string) ([]string, error) {
 	return chosen, nil
 }
 
+const defaultBase = "origin/main"
+
 // runTests is the command without a name: it runs tests and reports them. With
 // affected set they are those that the change since -base needs.
 func runTests(ctx context.Context, args []string, affected bool) error {
@@ -181,7 +183,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	most := flags.Int("max", 88, "the most machines at a time, including builders and the Mac")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
-	base := flags.String("base", "origin/main", "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
+	base := flags.String("base", defaultBase, "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -339,7 +341,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		swept = sweep(id)
 	}
 	save(timingsFile, r.timings())
-	ok := r.report(tests, full, last, time.Since(start))
+	ok := r.report(tests, full, last, *base, time.Since(start))
 	if full && stopped == nil {
 		kept.Ended = time.Now()
 		if err := kept.keep(id, r, last, picked); err != nil {

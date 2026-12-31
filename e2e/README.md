@@ -183,11 +183,15 @@ tries and the last full run before your change:
 | `NOWHERE` | no host ran the test; a full run is red | its `onHosts`, or a skip |
 | `SKIPPED` | skipped itself, and did not in that run | see that it is meant to |
 
-The line under it names the test's log, in `~/.cache/tend-e2e/runs`. Full runs are kept in
-`~/.cache/tend-e2e/full`; one is before your change when a commit of the base, no later than
-where your branch left it, has the same files. So a branch's run counts for main once it is
-squashed into main as it was. A full run also prints the new failures that `affected` would have
-missed in the last five: more than one means that the rule in `e2e/pick` has to change.
+The line under it names the test's log, in `~/.cache/tend-e2e/runs`. Under `FLAKY` the runner
+also prints a command to repeat just that test on the same image. A focused run leaves the
+release result unchanged.
+
+Full runs are kept in `~/.cache/tend-e2e/full`. A run is before your change when a commit of
+the base, no later than where your branch left it, has the same files. So a branch's run
+counts for main once it is squashed into main as it was. A full run also prints the new failures
+that `affected` would have missed in the last five runs. More than one means that the rule in
+`e2e/pick` has to change.
 
 A run leaves up to two builders, which run the containers, for the next one, at $0.50 an hour
 each. Install the timer that deletes them after half an hour without a run, and what killed runs
