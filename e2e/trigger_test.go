@@ -310,9 +310,14 @@ func (h *host) reader(name, dir, more string) string {
 	if h.mac {
 		return job("dev.tend.e2e."+name, strings.Replace(jobPlist("dev.tend.e2e."+name, "86061", keepAlive), "/bin/sleep", dir+"/prog", 1), more)
 	}
+	// TestTriggerTheConfigDrops starts this service five times in each
+	// order. All ten starts can fall in one systemd rate limit interval.
 	return `systemd_service "s" {
   name      = "` + name + `"
   unit_file = <<-EOT
+    [Unit]
+    StartLimitIntervalSec=0
+
     [Service]
     ExecStartPre=/bin/sh ` + dir + `/prog 0
     ExecStart=/usr/bin/sleep infinity
