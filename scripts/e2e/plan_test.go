@@ -20,20 +20,20 @@ func TestEstimate(t *testing.T) {
 		{1, "8 jobs, 1 droplets, about 42 min, about $0.03"},
 	} {
 		jobs := jobsFor(testsNamed(4), []string{"debian-13", "fedora-45"}, test.runsOn, timings)
-		if got := estimate(jobs, tc.limit, timings); got != tc.want {
+		if got := estimate(jobs, tc.limit, 1, timings); got != tc.want {
 			t.Errorf("limit %d: %s, want %s", tc.limit, got, tc.want)
 		}
 	}
 	// 400 tests of 48 seconds are 20 minutes of a builder.
 	timings = map[string]float64{"boot containers": 120, "Test0 debian:13": 48}
 	jobs := jobsFor(testsNamed(400), []string{"debian:13"}, test.runsOn, timings)
-	if got, want := estimate(jobs, 88, timings), "400 jobs, 2 builders, about 13 min, about $0.20, and up to $0.75 for 2 builders that wait for the next run"; got != want {
+	if got, want := estimate(jobs, 88, 1, timings), "400 jobs, 2 builders, about 13 min, about $0.20, and up to $0.75 for 2 builders that wait for the next run"; got != want {
 		t.Errorf("containers: %s, want %s", got, want)
 	}
 	// There is one Mac, however much work it has.
 	macs := []test{{name: "Test0", mac: true}, {name: "Test1", mac: true}}
 	timings = map[string]float64{"Test0 mac": 600, "Test1 mac": 600}
-	if got, want := estimate(jobsFor(macs, []string{"mac"}, test.runsOn, timings), 88, timings), "2 jobs, the Mac, about 20 min, about $0.00"; got != want {
+	if got, want := estimate(jobsFor(macs, []string{"mac"}, test.runsOn, timings), 88, 1, timings), "2 jobs, the Mac, about 20 min, about $0.00"; got != want {
 		t.Errorf("the Mac: %s, want %s", got, want)
 	}
 }
@@ -48,7 +48,7 @@ func TestEstimateWithMac(t *testing.T) {
 		2: "about 20 min (Linux 11 min, Mac 20 min)",
 		3: "about 20 min (Linux 6 min, Mac 20 min)",
 	} {
-		if got := estimate(jobs, limit, timings); !strings.Contains(got, want) {
+		if got := estimate(jobs, limit, 1, timings); !strings.Contains(got, want) {
 			t.Errorf("limit %d: %s, want %s", limit, got, want)
 		}
 	}
@@ -150,7 +150,7 @@ func TestNeediest(t *testing.T) {
 	work := map[string]time.Duration{"a": 9 * time.Minute, "b": 4 * time.Minute, "c": 0}
 	have := map[string]int{}
 	var got string
-	for image, ok := neediest(work, have); ok; image, ok = neediest(work, have) {
+	for image, ok := neediest(work, have, 0); ok; image, ok = neediest(work, have, 0) {
 		have[image]++
 		got += image
 	}
@@ -173,4 +173,31 @@ func TestSaveKeepsWhatARunDidNotHave(t *testing.T) {
 func sameName(image string) string {
 	name := image[strings.LastIndex(image, "/")+1:]
 	return strings.NewReplacer("-", "", ":", "", ".", "").Replace(name)
+}
+
+func TestEstimateMacPool(t *testing.T) {
+	tests := testsNamed(6)
+	for i := range tests {
+		tests[i].mac = true
+	}
+	timings := map[string]float64{"Test0 mac": 600}
+	jobs := jobsFor(tests, []string{macImage}, test.runsOn, timings)
+	for limit, want := range map[int]string{
+		1: "6 jobs, the Mac, about 60 min",
+		2: "6 jobs, 2 Macs, about 30 min",
+		8: "6 jobs, 3 Macs, about 20 min",
+	} {
+		if got := estimate(jobs, limit, 3, timings); got != want+", about $0.00" {
+			t.Errorf("limit %d: %s", limit, got)
+		}
+	}
+	if got := estimate(jobs[:1], 8, 3, timings); got != "1 jobs, the Mac, about 10 min, about $0.00" {
+		t.Errorf("one test: %s", got)
+	}
+	// Even when Linux has the longer queue, the Macs are ready to go.
+	timings["Test0 debian-13"] = 3600
+	mixed := jobsFor(tests, []string{macImage, "debian-13"}, test.runsOn, timings)
+	if got := estimate(mixed, 4, 3, timings); !strings.HasPrefix(got, "12 jobs, 1 droplets, 3 Macs,") {
+		t.Error(got)
+	}
 }

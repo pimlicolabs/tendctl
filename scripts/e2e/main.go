@@ -6,7 +6,7 @@
 //	go run ./scripts/e2e -run '^TestSysctl'       some tests
 //	go run ./scripts/e2e -on containers           only in containers, or droplets
 //	go run ./scripts/e2e -on fedora-45,debian:13  a droplet and a container image
-//	go run ./scripts/e2e -on mac                  on the Mac in TEND_E2E_MAC
+//	go run ./scripts/e2e -on mac                  on the Macs in TEND_E2E_MAC
 //	go run ./scripts/e2e -n -run '^TestSysctl'    only print what that takes
 //	go run ./scripts/e2e affected                 the tests that your change needs
 //
@@ -21,9 +21,9 @@
 // more distributions, and what containers can run also runs on droplets. With
 // images in -on a test runs on every one of them that can run it.
 //
-// Tests of macOS run on the Mac whose ssh destination is in TEND_E2E_MAC. It is
-// not made for the run: a test locks it, against other runs too, and leaves it
-// as it was. Without one the run says how many tests it leaves out.
+// TEND_E2E_MAC lists SSH destinations separated by commas. Each macOS test
+// runs once, on one of them. A test locks its Mac against other runs too
+// and leaves it as it was. Without a Mac the run says how many tests it leaves out.
 //
 // Each test runs in a process of its own on each image: one at a time on a
 // droplet, which the run deletes at the end, and one for each CPU of a builder,
@@ -179,8 +179,8 @@ const defaultBase = "origin/main"
 func runTests(ctx context.Context, args []string, affected bool) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
-	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, mac is the Mac in TEND_E2E_MAC, and all alone is what a release needs (default each test where it belongs)")
-	most := flags.Int("max", 88, "the most machines at a time, including builders and the Mac")
+	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, mac distributes tests over TEND_E2E_MAC, and all alone is what a release needs (default each test where it belongs)")
+	most := flags.Int("max", 88, "the most machines at a time, including builders and Macs")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
 	base := flags.String("base", defaultBase, "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
@@ -212,6 +212,14 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	full := !affected && *pattern == "" && (*on == "" || release)
 	if platform := runtime.GOOS + "/" + runtime.GOARCH; platform != "linux/amd64" && slices.ContainsFunc(chosen, contained) {
 		return fmt.Errorf("the builders run linux/amd64, and the tests built here are for %s: use -on droplets", platform)
+	}
+
+	var dests []string
+	if slices.Contains(chosen, macImage) {
+		dests, err = destinations(os.Getenv("TEND_E2E_MAC"))
+		if err != nil {
+			return err
+		}
 	}
 
 	top, err := checkout()
@@ -273,6 +281,9 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		if !match.MatchString(t.name) || affected && !picks(picked, t.name, macImage) {
 			continue
 		}
+		if *on != "" && !release && !slices.ContainsFunc(chosen, t.runsOn) {
+			continue
+		}
 		if t.mac && noMac {
 			without++
 			if t.family == family(macImage) || affected && !slices.Contains(picked, t.name) {
@@ -293,7 +304,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	if len(jobs) == 0 {
 		return errors.New("no test matches that can run on these images")
 	}
-	fmt.Printf("%d tests on %d images: %s\n", len(tests), len(chosen), estimate(jobs, *most, timings))
+	fmt.Printf("%d tests on %d images: %s\n", len(tests), len(chosen), estimate(jobs, *most, len(dests), timings))
 	if last != nil {
 		fmt.Printf("last full run before the change: %.7s, on %s\n", last.Commit, last.Ended.Format("2 January 15:04"))
 	} else {
@@ -303,22 +314,32 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		return nil
 	}
 
-	machines := fleet{mac: &theMac{dest: os.Getenv("TEND_E2E_MAC"), build: b}}
+	machines := fleet{}
+	if slices.ContainsFunc(jobs, func(j *job) bool { return j.pool == macImage }) {
+		macs, err := identifyMacs(ctx, dests)
+		if err != nil {
+			return err
+		}
+		machines.macs = make(map[string]macHost)
+		dests = nil
+		for _, m := range macs {
+			if err := mac.Build(ctx, top, m.arch, b.bin()); err != nil {
+				return err
+			}
+			socket, closeFixtures, err := e2e.FixtureSocket(m.dest)
+			if err != nil {
+				return err
+			}
+			defer closeFixtures()
+			m.build, m.socket = b, socket
+			machines.macs[m.dest] = m
+			dests = append(dests, m.dest)
+		}
+	}
 	if slices.ContainsFunc(jobs, func(j *job) bool { return j.pool != macImage }) {
 		if machines.cloud, err = newCloud(id, dir, b); err != nil {
 			return err
 		}
-	}
-	if slices.ContainsFunc(jobs, func(j *job) bool { return j.pool == macImage }) {
-		if err := mac.Build(ctx, top, machines.mac.dest, b.bin()); err != nil {
-			return err
-		}
-		socket, closeFixtures, err := e2e.FixtureSocket(machines.mac.dest)
-		if err != nil {
-			return err
-		}
-		defer closeFixtures()
-		machines.mac.socket = socket
 	}
 	fmt.Println("results:", filepath.Join(dir, "results.jsonl"))
 	results, err := os.Create(filepath.Join(dir, "results.jsonl"))
@@ -331,7 +352,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	if machines.cloud != nil {
 		go machines.watch(watching)
 	}
-	r := newRun(machines, jobs, *most, dir, os.Stdout, results)
+	r := newRun(machines, jobs, *most, dests, dir, os.Stdout, results)
 	start := time.Now()
 	stopped := r.run(ctx)
 	stopWatching()

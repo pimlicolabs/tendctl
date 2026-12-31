@@ -60,22 +60,35 @@ in any order, and before a release those of the first two rows do too. So in eve
 - Each test is a process of its own, and has 25 minutes. `h.graph` uses the host facts
   from the start of the test or the last `h.reboot`. Call `h.readFacts()` after changing
   a fact that the next config needs, such as the hostname.
-- Fixture commands share an SSH connection for one test on a droplet and one run on the
+- Fixture commands share an SSH connection for one test on a droplet and one run per
   Mac. Tests that change firewall rules set `h.freshSSH = true` to check that each new
   connection still gets in. Each test makes its own connections through tend.
 
 ## The Mac
 
-There is one, which people use too. `TEND_E2E_MAC` names it: an ssh destination whose user has
-`sudo` without a password. Without it the tests of the Mac are not run, and a run says how many
-they are.
+Set `TEND_E2E_MAC` to an SSH destination whose user has passwordless `sudo`. With several
+Macs, separate them with commas. Each test runs once on the first Mac free to take it.
+All the Macs must be set up for the same tests. Without the variable the runner says how
+many Mac tests it leaves out.
 
-One test runs there at a time: each takes the lock `~/.cache/tend-e2e/mac.lock` on your machine,
-which holds off other runs too. It finds a Mac on which tend manages nothing, and leaves it as it
+```sh
+TEND_E2E_MAC=mini,vm1,vm2 go run ./scripts/e2e -on mac
+```
+
+A VM works too. Give each its own hardware UUID, SSH host keys, and writable disk.
+Log the SSH user in to the desktop for tests of LaunchAgents. Enable Remote Login with
+full disk access for the tests that remove users. Install the Command Line Tools and
+Homebrew with `fish go node pipx pnpm python rust uv`. The test that uninstalls `uv`
+needs it listed in `/opt/tend-e2e/brew-installed-by-tests` as described below.
+
+One test runs per Mac at a time. On the machine running the tests it locks
+`~/.cache/tend-e2e/mac-<hardware UUID>.lock`, so other runs wait even through another
+SSH alias. Use the same controller for all runs on those Macs. A test leaves the Mac as it
 was, also when it fails. The tests' tend is built with a state directory of its own there,
 `h.stateDir()`, so what people apply with theirs is in `/var/lib/tend` and no test touches it. When
 a test is killed, the next one first removes what it left. Only tend's binary stays, in the user's
-`~/.cache/tend`. When the Mac does not answer for some minutes, its tests fail and the others go on.
+`~/.cache/tend`. If one Mac stops answering, the others take the work. If none answers for
+several minutes during a run, the remaining Mac tests fail and Linux continues.
 
 To make a test run on both, give it `anyHost.andMac()` and look for what a Mac does not have:
 
@@ -120,6 +133,7 @@ which first fails when the plan names a package that is not the test's.
 `h.reboot`, `h.daemon` and `h.absent`, and `h.install` of anything else, are for Linux.
 
 ```sh
+# A direct go test takes one destination.
 export TEND_E2E_MAC=my-mac
 go run ./scripts/e2e -on mac -run '^TestFileOfOneLine$'  # on the Mac alone: needs no doctl
 TEND_E2E=1 TEND_E2E_IMAGES=none go test -count=1 -v -run '^TestFileOfOneLine$' ./e2e/
@@ -132,8 +146,8 @@ Tailscale's own SSH server works too, but macOS does not let it delete users: th
 
 `scripts/e2e` makes machines at DigitalOcean, as many as the work needs, and removes them.
 It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in. With `TEND_E2E_MAC`
-set, each of these runs the tests of the Mac there as well, one at a time. The times below
-are without the Mac, whose tests take more than an hour in all.
+set, each of these runs the macOS tests too, one at a time per Mac. The times below are
+for Linux alone. The macOS tests take just over an hour on one Mac.
 
 | `go run ./scripts/e2e ...` | When | Takes |
 |---|---|---|
@@ -146,14 +160,14 @@ are without the Mac, whose tests take more than an hour in all.
   change is what the tree has since it left the base, `origin/main` by default, and a
   failure is compared with the last full run from before that.
 - `-n` only prints how many tests and machines, the time and the cost. `-max 8` keeps to 8
-  machines, counting the Mac as one. When Linux and the Mac can start together, the
-  estimate shows how long each needs. Extra droplets only speed up the Linux work.
-  Avoid running another suite on the Mac during a release. The final times include
-  how long the run waited for other tests to leave the Mac.
+  machines, counting each Mac as one. The runner starts one machine per pool when it
+  can, then uses available Macs before renting more Linux machines. When Linux and the
+  Macs can start together, the estimate shows how long each needs. Keep the Macs free
+  for a release. The total wait for locks can overlap across Macs.
 - `-on debian:13,fedora-45` picks a container (`:`) and a droplet (`-`); `-on containers`
   and `-on droplets` all of a kind. Every distribution has both, as listed at the top of
   `scripts/e2e/main.go`: `centos-stream-10` and `quay.io/centos/centos:stream10`. A name
-  that is not there is tried as it is. `-on mac` is the Mac.
+  that is not there is tried as it is. `-on mac` uses only the configured Macs.
 - `-on all` runs the container tests in containers of all 14, everything on droplets of the
   seven, and on droplets of the others what a container cannot run, or only in part.
 - `affected` runs the tests of the types that the changed functions serve; for the engine,

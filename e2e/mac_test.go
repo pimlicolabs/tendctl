@@ -135,7 +135,7 @@ func lockMac(t *testing.T) {
 		syscall.CloseOnExec(mac.LockFD)
 		return
 	}
-	lock, err := mac.Lock(t.Context())
+	lock, err := mac.Lock(t.Context(), macID)
 	if err != nil {
 		t.Fatal(err)
 	}
