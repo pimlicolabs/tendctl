@@ -20,10 +20,13 @@ export default defineConfig({
 			favicon: '/favicon.svg',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/pimlicolabs/tendctl' }],
 			head: [
+				{ tag: 'meta', attrs: { property: 'og:image', content: 'https://tendctl.dev/social.png' } },
+				{ tag: 'meta', attrs: { property: 'og:image:alt', content: 'tend · Declarative configuration management for Linux and macOS' } },
 				{ tag: 'link', attrs: { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: true } },
 				{ tag: 'link', attrs: { rel: 'stylesheet', href: fonts } },
 			],
 			customCss: ['./src/styles/theme.css'],
+			routeMiddleware: './src/reference-titles.ts',
 			components: { SiteTitle: './src/components/SiteTitle.astro' },
 			expressiveCode: {
 				themes: [codeTheme],
@@ -49,7 +52,7 @@ export default defineConfig({
 			},
 			plugins: [starlightLinksValidator()],
 			sidebar: [
-				{ label: 'Start here', items: ['index', 'install', 'quickstart', 'how-it-works'] },
+				{ label: 'Start here', items: ['index', 'install', 'quickstart', 'how-it-works', 'compare'] },
 				{
 					label: 'Guides',
 					items: [
