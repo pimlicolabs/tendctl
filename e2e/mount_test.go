@@ -1183,8 +1183,16 @@ func swapFileHeldOpen(t *testing.T, letIn string) {
 				" && for i in $(seq 300); do test -s /run/tend-swapper && exit 0; sleep 0.2; done; exit 1",
 				"systemctl stop tend-swapper; rm -f /run/tend-swapper /run/tend-swapper.new")
 			h.sh("systemctl set-property --runtime tend-swapper MemorySwapMax=infinity MemoryMax=40M")
-			if used, _ := strconv.Atoi(strings.TrimSpace(h.sh("awk '$1 == \"" + path + "\" { print $4 }' /proc/swaps"))); used < 10<<10 {
-				t.Fatalf("swapped out: %d KiB", used)
+			// The limit can be in place before the kernel has reclaimed the
+			// memory. Wait for the pages to reach this particular swap file.
+			for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+				used, err := strconv.Atoi(strings.TrimSpace(h.sh("awk '$1 == \"" + path + "\" { print $4 }' /proc/swaps")))
+				if err == nil && used >= 10<<10 {
+					break
+				}
+				if err != nil || time.Since(start) > 5*time.Second {
+					t.Fatalf("expected at least 10 MiB swapped to %s:\n%s", path, h.sh("cat /proc/swaps"))
+				}
 			}
 			// So that swapoff can take it back.
 			h.sh("systemctl set-property --runtime tend-swapper MemoryMax=infinity")
