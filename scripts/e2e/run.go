@@ -115,23 +115,23 @@ type run struct {
 	toldFull time.Time
 	errors   int
 	err      error // why the run stops early
-	// macErrors is how many times in a row the Mac did not answer, and macTill
-	// when to try it again.
-	macErrors int
-	macTill   time.Time
-	boots     map[string]time.Duration
-	lived     map[string]time.Duration // by pool
-	cost      float64
+	macs     []macSlot
+	boots    map[string]time.Duration
+	lived    map[string]time.Duration // by pool
+	cost     float64
 	// Finish times include waiting for the Mac, unlike the per-test
 	// timings that inform the next run.
 	linuxEnd, macEnd, macWait time.Duration
 }
 
-func newRun(m machines, jobs []*job, limit int, dir string, out, results io.Writer) *run {
+func newRun(m machines, jobs []*job, limit int, dests []string, dir string, out, results io.Writer) *run {
 	r := &run{
 		machines: m, limit: limit, dir: dir, out: out, results: results, jobs: jobs, left: len(jobs), start: time.Now(), wake: make(chan struct{}, 1),
 		queue: map[string][]*job{}, retries: map[string][]*job{}, alive: map[string]int{}, fresh: map[string]int{}, retrying: map[string]int{},
 		failing: map[string]int{}, losing: map[host]bool{}, made: map[string]int{}, boots: map[string]time.Duration{}, lived: map[string]time.Duration{},
+	}
+	for _, dest := range dests {
+		r.macs = append(r.macs, macSlot{dest: dest})
 	}
 	for _, j := range byLength(jobs) {
 		r.queue[j.pool] = append(r.queue[j.pool], j)
@@ -194,7 +194,8 @@ func (r *run) fill(ctx context.Context) {
 		if r.refused && (r.making > 0 || time.Now().Before(r.waitTill)) {
 			return
 		}
-		pool, ok := r.wants()
+		m := r.freeMac()
+		pool, ok := r.wants(m != nil)
 		if !ok {
 			return
 		}
@@ -204,15 +205,25 @@ func (r *run) fill(ctx context.Context) {
 		r.alive[pool]++
 		r.fresh[pool]++
 		name := fmt.Sprintf("%s-%d", pool, r.asked)
-		r.wg.Go(func() { r.serve(ctx, name, pool) })
+		if pool == macImage {
+			name = m.dest
+			m.busy = true
+			if !m.used {
+				r.made[pool]++
+				m.used = true
+			}
+		} else {
+			m = nil
+		}
+		r.wg.Go(func() { r.serve(ctx, name, pool, m) })
 	}
 }
 
 // wants is the pool to make a machine for.
-func (r *run) wants() (string, bool) {
+func (r *run) wants(freeMac bool) (string, bool) {
 	work, have := map[string]time.Duration{}, map[string]int{}
 	for pool, jobs := range r.queue {
-		if pool == macImage && time.Now().Before(r.macTill) {
+		if pool == macImage && (!freeMac || r.fresh[pool] >= len(jobs)) {
 			continue
 		}
 		// First what failed: its droplet has just made room.
@@ -225,11 +236,11 @@ func (r *run) wants() (string, bool) {
 		// The queue does not wait for the second tries.
 		have[pool] = r.alive[pool] - r.retrying[pool] - len(r.retries[pool])
 	}
-	return neediest(work, have)
+	return neediest(work, have, len(r.macs))
 }
 
 // serve makes a machine, runs jobs on it while it can, and gives it up.
-func (r *run) serve(ctx context.Context, name, pool string) {
+func (r *run) serve(ctx context.Context, name, pool string, m *macSlot) {
 	start := time.Now()
 	h, err := r.machines.create(ctx, name, pool)
 	r.mu.Lock()
@@ -254,7 +265,7 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 		r.mu.Lock()
 		switch {
 		case err == nil && pool == macImage:
-			r.macErrors = 0
+			m.errors = 0
 		case err == nil:
 			r.errors = 0
 			if h.ours() {
@@ -262,7 +273,7 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 			}
 		case ctx.Err() != nil:
 		case pool == macImage:
-			r.macSilent(err)
+			r.macSilent(m, err)
 		default:
 			r.trouble(err)
 		}
@@ -290,7 +301,9 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 	defer r.mu.Unlock()
 	r.total--
 	r.alive[pool]--
-	if h != nil {
+	if m != nil {
+		m.busy = false
+	} else if h != nil {
 		r.made[pool]++
 		r.lived[pool] += time.Since(start)
 		r.cost += price(pool, time.Since(start))
@@ -306,13 +319,16 @@ func (r *run) trouble(err error) {
 	}
 }
 
-// macSilent counts a time that the Mac did not answer. There is no other one: after
-// errorLimit of them its tests are lost, and the other jobs go on.
-func (r *run) macSilent(err error) {
+// macSilent backs off only the Mac that did not answer. Give up on the
+// remaining jobs once all of the Macs have stopped answering.
+func (r *run) macSilent(m *macSlot, err error) {
 	r.say("%v", err)
-	r.macTill = time.Now().Add(again)
-	if r.macErrors++; r.macErrors < errorLimit {
-		return
+	m.retry = time.Now().Add(again)
+	m.errors++
+	for _, other := range r.macs {
+		if other.errors < errorLimit {
+			return
+		}
 	}
 	for _, j := range r.queue[macImage] {
 		j.reason = cmp.Or(j.reason, err.Error())
@@ -609,8 +625,13 @@ func (r *run) report(tests []test, full bool, last *fullRun, base string, took t
 	fmt.Fprintf(r.out, "%s min, %s, %.0f droplet-minutes, %.0f builder-minutes, $%.2f\n",
 		clock(took), machineCount(r.made), dropletTime.Minutes(), r.lived[containers].Minutes(), r.cost)
 	if r.linuxEnd > 0 && r.macEnd > 0 && r.left == 0 {
-		fmt.Fprintf(r.out, "Linux finished in %s, Mac in %s (including %s waiting for the Mac)\n",
-			clock(r.linuxEnd), clock(r.macEnd), clock(r.macWait))
+		if r.made[macImage] > 1 {
+			fmt.Fprintf(r.out, "Linux finished in %s, Macs in %s (%s total waiting for locks across workers)\n",
+				clock(r.linuxEnd), clock(r.macEnd), clock(r.macWait))
+		} else {
+			fmt.Fprintf(r.out, "Linux finished in %s, Mac in %s (including %s waiting for the Mac)\n",
+				clock(r.linuxEnd), clock(r.macEnd), clock(r.macWait))
+		}
 	}
 	if len(failedTests) > 0 {
 		var on []string

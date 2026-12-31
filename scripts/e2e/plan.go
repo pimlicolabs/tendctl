@@ -130,9 +130,9 @@ func jobsFor(tests []test, images []string, where func(test, string) bool, timin
 func (j *job) share() time.Duration { return j.takes / time.Duration(slots(j.pool)) }
 
 // wanted is how many machines of a pool are worth having for this much work.
-func wanted(pool string, work time.Duration) int {
-	if pool == macImage && work > 0 {
-		return 1
+func wanted(pool string, work time.Duration, macs int) int {
+	if pool == macImage {
+		return macs
 	}
 	per := perDroplet
 	if pool == containers {
@@ -141,15 +141,20 @@ func wanted(pool string, work time.Duration) int {
 	return int(math.Ceil(float64(work) / float64(per)))
 }
 
-// neediest is the pool that the next machine helps most: of those with fewer
-// machines than they want, the one with the most work for each.
-func neediest(work map[string]time.Duration, have map[string]int) (string, bool) {
+// Start each pool, then fill the Macs before renting extra Linux hosts.
+// A short queue on a Mac gives the slot back as soon as it finishes.
+// Among the Linux pools, prefer the one with the most work per machine.
+func neediest(work map[string]time.Duration, have map[string]int, macs int) (string, bool) {
 	best, most := "", -1.0
 	for _, pool := range slices.Sorted(maps.Keys(work)) {
-		if have[pool] >= wanted(pool, work[pool]) {
+		if have[pool] >= wanted(pool, work[pool], macs) {
 			continue
 		}
-		if each := float64(work[pool]) / float64(have[pool]); each > most {
+		if have[pool] == 0 {
+			return pool, true
+		}
+		each := float64(work[pool]) / float64(have[pool])
+		if pool == macImage || best != macImage && each > most {
 			best, most = pool, each
 		}
 	}
@@ -157,7 +162,7 @@ func neediest(work map[string]time.Duration, have map[string]int) (string, bool)
 }
 
 // estimate says what a run of jobs takes: machines, time and money.
-func estimate(jobs []*job, limit int, timings map[string]float64) string {
+func estimate(jobs []*job, limit, macs int, timings map[string]float64) string {
 	work := map[string]time.Duration{}
 	perPool := map[string][]*job{}
 	for _, j := range jobs {
@@ -166,7 +171,7 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 	}
 	have, total := map[string]int{}, 0
 	for total < limit {
-		pool, ok := neediest(work, have)
+		pool, ok := neediest(work, have, min(macs, len(perPool[macImage])))
 		if !ok {
 			break
 		}
@@ -242,7 +247,9 @@ func machineCount(have map[string]int) string {
 	if n := have[containers]; n > 0 {
 		parts = append(parts, fmt.Sprintf("%d builders", n))
 	}
-	if have[macImage] > 0 {
+	if n := have[macImage]; n > 1 {
+		parts = append(parts, fmt.Sprintf("%d Macs", n))
+	} else if n == 1 {
 		parts = append(parts, "the Mac")
 	}
 	return strings.Join(parts, ", ")

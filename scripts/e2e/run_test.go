@@ -24,9 +24,11 @@ type farm struct {
 	// refuse, when set, is asked before a host is made.
 	refuse func(made int) error
 	// silent is set when the Mac does not answer, from macAfter on.
-	silent   bool
-	macAfter time.Duration
-	macWait  time.Duration // waiting for the lock before each test
+	macs       []string
+	silent     bool
+	silentDest string
+	macAfter   time.Duration
+	macWait    time.Duration // waiting for the lock before each test
 	// found is set when the hosts were there before the run.
 	found bool
 	// run is what a test does on a host; nil passes in a minute.
@@ -76,7 +78,7 @@ func (h *fakeHost) name() string { return h.id }
 func (h *fakeHost) ours() bool { return !h.found }
 
 func (h *fakeHost) boot(ctx context.Context) error {
-	if h.pool == macImage && h.farm.silent {
+	if h.pool == macImage && (h.farm.silent || h.id == h.farm.silentDest) {
 		time.Sleep(200 * time.Millisecond)
 		if h.farm.macAfter == 0 || time.Since(h.farm.start) < h.farm.macAfter {
 			return errors.New("the Mac does not answer")
@@ -161,7 +163,10 @@ func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string,
 	t.Helper()
 	f.t, f.start = t, time.Now()
 	var printed, results bytes.Buffer
-	r = newRun(f, jobsFor(tests, on, test.runsOn, map[string]float64{}), limit, t.TempDir(), &printed, &results)
+	if f.macs == nil {
+		f.macs = []string{"mac-1"}
+	}
+	r = newRun(f, jobsFor(tests, on, test.runsOn, map[string]float64{}), limit, f.macs, t.TempDir(), &printed, &results)
 	stopped = r.run(ctx)
 	green = r.report(tests, true, nil, defaultBase, time.Since(r.start))
 	tries := 0
@@ -711,6 +716,56 @@ func TestReportATestThatRanNowhere(t *testing.T) {
 		if out := again.String(); !strings.Contains(out, "SKIPPED  Test2 debian-13 (passed in the last full run): because") ||
 			strings.Contains(out, "SKIPPED  Test1") || !strings.Contains(out, "3 skipped (1 that ran in the last full run)") {
 			t.Errorf("against the last full run:\n%s", out)
+		}
+	})
+}
+
+// The three SSH destinations share the jobs of a single image. Each gets a
+// test at a time and counts against the same limit as a droplet.
+func TestRunOnSeveralMacs(t *testing.T) {
+	for _, limit := range []int{1, 2, 3, 88} {
+		synctest.Test(t, func(t *testing.T) {
+			f := &farm{macs: []string{"mini", "vm1", "vm2"}, found: true}
+			tests := testsNamed(12)
+			for i := range tests {
+				tests[i].mac = true
+			}
+			r, err, green, out := play(t, t.Context(), f, tests, []string{macImage}, limit)
+			n := min(limit, 3)
+			if err != nil || !green || f.most != n || len(f.hosts) != n || len(r.jobs) != len(tests) {
+				t.Fatalf("limit %d, %d at once, %v\n%s", limit, f.most, err, out)
+			}
+			seen := map[string]bool{}
+			for _, h := range f.hosts {
+				if !slices.Contains(f.macs, h.id) || seen[h.id] || h.most != 1 || len(h.ran) != len(tests)/n {
+					t.Errorf("limit %d, %s ran %q", limit, h.id, h.ran)
+				}
+				seen[h.id] = true
+			}
+			for _, j := range r.jobs {
+				if j.tries != 1 || j.image != macImage || !seen[j.host] {
+					t.Errorf("job %+v", j)
+				}
+			}
+		})
+	}
+}
+
+func TestSilentMacLeavesTheQueueToTheOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{macs: []string{"down", "up"}, silentDest: "down", found: true}
+		tests := testsNamed(20)
+		for i := range tests {
+			tests[i].mac = true
+		}
+		r, err, green, out := play(t, t.Context(), f, tests, []string{macImage}, 3)
+		if err != nil || !green || !strings.Contains(out, "2 Macs") || len(f.hosts) != errorLimit+1 {
+			t.Fatalf("err %v, %d attempts\n%s", err, len(f.hosts), out)
+		}
+		for _, j := range r.jobs {
+			if j.host != "up" || j.tries != 1 {
+				t.Errorf("job %+v", j)
+			}
 		}
 	})
 }

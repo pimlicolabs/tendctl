@@ -35,6 +35,7 @@ import (
 // agentBinary is tend for the containers and droplets, and agentBinaries is
 // tend for each platform of the hosts, such as "darwin/arm64".
 var (
+	macID         string // for a direct run, which takes its own lock
 	agentBinary   string
 	agentBinaries map[string]string
 )
@@ -84,7 +85,12 @@ func TestMain(m *testing.M) {
 		}
 	}
 	if dest := os.Getenv("TEND_E2E_MAC"); dest != "" && !shared {
-		if err := mac.Build(context.Background(), "..", dest, dir); err != nil {
+		var arch string
+		macID, arch, err = mac.Identify(context.Background(), dest)
+		if err != nil {
+			panic(err)
+		}
+		if err := mac.Build(context.Background(), "..", arch, dir); err != nil {
 			panic(err)
 		}
 	}

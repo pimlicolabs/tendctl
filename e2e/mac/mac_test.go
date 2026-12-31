@@ -95,18 +95,24 @@ func TestLock(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
-	first, err := Lock(t.Context())
+	const id = "abcdef01-1234-5678-9abc-fedcba987654"
+	first, err := Lock(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := Lock(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	other, err := Lock(ctx, "abcdef01-1234-5678-9abc-fedcba987655")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	if _, err := Lock(ctx, id); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a second lock: %v", err)
 	}
 	got := make(chan *os.File)
 	go func() {
-		f, err := Lock(t.Context())
+		f, err := Lock(t.Context(), id)
 		if err != nil {
 			t.Error(err)
 		}
@@ -119,4 +125,36 @@ func TestLock(t *testing.T) {
 	}
 	first.Close()
 	(<-got).Close()
+}
+
+// Probing the same host through different accounts must give both processes
+// the same lock, irrespective of the spelling of the UUID.
+func TestIdentify(t *testing.T) {
+	bin := t.TempDir()
+	const ssh = `#!/bin/sh
+case "$5" in
+  mini) echo "Darwin arm64"; echo "ABCDEF01-1234-5678-9ABC-FEDCBA987654" ;;
+  user@mini) echo "Darwin arm64"; echo "abcdef01-1234-5678-9abc-fedcba987654" ;;
+  intel) echo "Darwin x86_64"; echo "abcdef01-1234-5678-9abc-fedcba987655" ;;
+  broken) echo "Darwin arm64"; echo "../../bad" ;;
+  *) echo "Linux x86_64" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(ssh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	for _, dest := range []string{"mini", "user@mini"} {
+		if id, arch, err := Identify(t.Context(), dest); err != nil || id != "abcdef01-1234-5678-9abc-fedcba987654" || arch != "arm64" {
+			t.Errorf("%s: %q, %q, %v", dest, id, arch, err)
+		}
+	}
+	if id, arch, err := Identify(t.Context(), "intel"); err != nil || id != "abcdef01-1234-5678-9abc-fedcba987655" || arch != "amd64" {
+		t.Errorf("Intel: %q, %q, %v", id, arch, err)
+	}
+	for _, dest := range []string{"broken", "linux", "mini,intel", "-V"} {
+		if _, _, err := Identify(t.Context(), dest); err == nil {
+			t.Errorf("accepted %q", dest)
+		}
+	}
 }
