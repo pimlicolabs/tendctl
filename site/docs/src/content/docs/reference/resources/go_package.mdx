@@ -32,11 +32,19 @@ go_package "gopls" {
 
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `package`
 
-Path of the main package to build, such as `"golang.org/x/tools/gopls"` or `"github.com/golang-migrate/migrate/v4/cmd/migrate"`. The program is named after its last element, or the one before a major-version suffix such as /v2.
+Path of the main package to build, such as `"golang.org/x/tools/gopls"` or `"github.com/golang-migrate/migrate/v4/cmd/migrate"`. The program is named after its last element, or the one before a major-version suffix such as /v2. Set either package or packages.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `packages`
+
+One instance per package, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes package, `for_each`.
 
 </Attribute>
 

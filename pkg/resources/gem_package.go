@@ -16,7 +16,7 @@ import (
 
 // GemPackageSpec is one version of a Ruby gem, for every user or for one.
 type GemPackageSpec struct {
-	Name    string `hcl:"name" json:"name" doc:"Gem name, such as \"rake\"."`
+	Name    string `hcl:"name" json:"name" plural:"names,source" doc:"Gem name, such as \"rake\"."`
 	Version string `hcl:"version" json:"version" doc:"Exact version, as gem list shows it, such as \"13.2.1\" or \"2.0.0.rc1\". Other versions may be installed beside it, and the gem's commands run the highest; two versions are two resources. Changing it installs the new version, then removes the old one."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running gem as them: in RubyGems' user directory (~/.local/share/gem/ruby/<ruby-version>, or ~/.gem/ruby/<ruby-version> when ~/.gem exists), with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root, with its commands in /usr/local/bin, which on a Mac only root may be able to change: on an Intel Mac with Homebrew, set user."`
 	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this .gem file instead of the gem sources, such as a download resource's path. It must hold this gem at this version; its dependencies come from the sources, or from .gem files beside it. List what makes the file in triggered_by, so that a rebuilt file is installed."`

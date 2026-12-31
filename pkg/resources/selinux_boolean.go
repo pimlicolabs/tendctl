@@ -15,7 +15,7 @@ import (
 
 // SELinuxBooleanSpec is an SELinux boolean's value.
 type SELinuxBooleanSpec struct {
-	Name  string `hcl:"name" json:"name" doc:"The boolean, as semanage boolean -l lists it, such as \"httpd_can_network_connect\". An old name the policy renamed, such as \"allow_httpd_anon_write\", is rejected with the new one."`
+	Name  string `hcl:"name" json:"name" plural:"names" doc:"The boolean, as semanage boolean -l lists it, such as \"httpd_can_network_connect\". An old name the policy renamed, such as \"allow_httpd_anon_write\", is rejected with the new one."`
 	Value bool   `hcl:"value" json:"value" doc:"On (true) or off (false), now and at boot."`
 }
 

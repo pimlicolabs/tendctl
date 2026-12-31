@@ -196,7 +196,7 @@ removed {
 ```
 
 - `from` is the [address](#addresses) of the resource, or of one instance of it,
-  such as `file.site["shop"]`. A resource with `for_each` stands for all its
+  such as `file.site["shop"]`. A resource without a key stands for all its
   instances. It can also be a module, or one copy of it, such as
   `module.site["shop"]`, for everything in it.
 - `on_remove` is `"delete"` or `"forget"`, as in
@@ -210,7 +210,7 @@ that the one for the innermost module.
 
 It is an error while the resource or the module is still in the config, and does
 nothing on a host that has no record of it. An instance or a copy counts as gone once
-its key has left the `for_each`. A module whose `when` is false counts as gone too, but a
+its key has left the list or `for_each`. A module whose `when` is false counts as gone too, but a
 resource whose `when` is false does not: its own `lifecycle` decides.
 
 ### Resources
@@ -219,6 +219,47 @@ Any other block is a resource: its [type](/docs/reference/resources/), then a
 name of your choice. Together they are its address, such as `directory.site`,
 which must be unique in the config or module. Names use letters, digits, `_` and
 `-`.
+
+## Plural attributes
+
+Some resources take a list or set of strings in place of a single value.
+The other attributes apply to every instance.
+
+```hcl
+apt_package "tools" {
+  names = ["curl", "jq", "ripgrep"]
+}
+
+firewall_port "web" {
+  ports = [80, 443]
+}
+```
+
+| Attribute | Resource types |
+| --- | --- |
+| `names` | `apt_package`, `dnf_package`, `snap_package`, `flatpak_package`, `brew_package`, `brew_cask`, `brew_tap` |
+| `names` | `pip_package`, `pipx_package`, `uv_tool`, `npm_package`, `pnpm_package`, `gem_package`, `cargo_package` |
+| `names` | `group`, `locale`, `kernel_module`, `selinux_boolean` |
+| `ports` | `firewall_port`, `selinux_port`. A port can also be a number. Quote ranges such as `"8000-8010"`. |
+| `packages` | `go_package` |
+| `versions` | `uv_python` |
+
+`names = var.tools` is shorthand for `for_each = var.tools` and
+`name = each.key`. The same rule applies to the other plurals. Use only one
+form in a block. The [resource reference](/docs/reference/resources/) lists
+any attributes that require the singular form, such as a group's `gid`.
+
+- Each value is the key in the [address](#addresses), even in a one-item list.
+  Use `apt_package.tools["jq"].name` to read one package. In `depends_on` and
+  trigger lists, `apt_package.tools` stands for all the packages.
+- Reordering a list keeps each address. A duplicate value in a list is an
+  error. Values must be public because tend prints the keys.
+- Dropping a value removes that instance under the usual
+  [ownership rules](/docs/how-it-works/#ownership). An empty list removes
+  every instance of the block. Review the plan before applying it.
+
+Use [`for_each`](/docs/reference/meta-arguments/#for_each) with a map to
+choose your own keys or give each instance different settings.
 
 ## Addresses
 
@@ -229,6 +270,7 @@ resource by its address:
 | --- | --- |
 | `file.motd` | One of the config that is run. |
 | `file.site["blog"]` | One instance of a resource with `for_each`. |
+| `apt_package.tools["jq"]` | One package in a block with `names`. |
 | `module.caddy.file.caddyfile` | One in a module. |
 | `module.site["blog"].file.vhost` | One in a copy of a module with `for_each`. |
 | `module.app.module.caddy.file.caddyfile` | One in a module that another module calls. |
@@ -249,12 +291,12 @@ In a shell, quote an address that has a key:
 | `fleet.groups.<group>` | The hosts of one of its groups, by name. |
 | `fleet.host` | The host of the fleet file that the config is applied to: `name`, `groups` and `vars`. |
 | `<type>.<name>.<attribute>` | An attribute of another resource, defaults included. |
-| `<type>.<name>["<key>"].<attribute>` | An attribute of one instance of a resource with `for_each`. |
+| `<type>.<name>["<key>"].<attribute>` | An attribute of one instance of a resource. |
 | `module.<name>.<output>` | An [output](#output) of a module. |
 | `module.<name>.<output>.<attribute>` | An attribute of the resource that the output stands for. |
 | `module.<name>["<key>"].<output>` | An output of one copy of a module with `for_each`. |
 | `module.<name>[*].<output>` | A list of that output of every copy, in the order of the keys. |
-| `each.key`, `each.value` | The current element, in a resource or module with `for_each`. |
+| `each.key`, `each.value` | The current element in a block with `for_each` or a [plural attribute](#plural-attributes). |
 
 A resource is applied after every resource it refers to, also through variables,
 locals and outputs. Reading an output waits for the resources that its value

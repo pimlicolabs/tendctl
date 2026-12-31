@@ -26,7 +26,7 @@ import (
 
 // SnapPackageSpec is a snap installed by snapd.
 type SnapPackageSpec struct {
-	Name     string            `hcl:"name" json:"name" doc:"Snap name in the Snap Store, such as \"certbot\"."`
+	Name     string            `hcl:"name" json:"name" plural:"names" doc:"Snap name in the Snap Store, such as \"certbot\"."`
 	Channel  string            `hcl:"channel,optional" json:"channel,omitempty" doc:"Channel to track, track first: \"latest/stable\", \"1.35/stable\", \"latest/edge/fix-1\". Omit it to install from the snap's default channel and accept whatever channel it tracks later. Leaving it out later keeps the snap on the channel it tracks: to go back, set the earlier channel."`
 	Classic  bool              `hcl:"classic,optional" json:"classic,omitempty" doc:"Allow classic confinement, which runs the snap outside the sandbox with full access to the host (snap install --classic), as certbot, kubectl and helm need. Ignored for strictly confined snaps."`
 	Revision int               `hcl:"revision,optional" json:"revision,omitempty" doc:"Keep exactly this revision installed, as snap list shows it under Rev. Needs hold, so that snapd does not refresh it away. Omit it to accept any revision, so automatic refreshes are not drift."`

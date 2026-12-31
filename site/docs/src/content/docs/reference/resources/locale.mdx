@@ -25,8 +25,8 @@ apt_package "locales" {
   name = "locales"
 }
 
-locale "german" {
-  name       = "de_DE.UTF-8"
+locale "languages" {
+  names      = ["de_DE.UTF-8", "fr_FR.UTF-8"]
   depends_on = [apt_package.locales]
 }
 ```
@@ -36,11 +36,19 @@ locale "german" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Locale name as glibc's list of supported locales writes it: language[_TERRITORY][.codeset][@modifier], such as `"de_DE.UTF-8"`, `"eo"` or `"sr_RS@latin"`. Without a codeset a name has its traditional one: `"de_DE"` is ISO-8859-1.
+Locale name as glibc's list of supported locales writes it: language[_TERRITORY][.codeset][@modifier], such as `"de_DE.UTF-8"`, `"eo"` or `"sr_RS@latin"`. Without a codeset a name has its traditional one: `"de_DE"` is ISO-8859-1. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`.
 
 </Attribute>
 

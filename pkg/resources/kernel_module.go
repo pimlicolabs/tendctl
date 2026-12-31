@@ -22,7 +22,7 @@ import (
 // KernelModuleSpec is a kernel module, loaded now and at every boot, or
 // unloaded and blocked.
 type KernelModuleSpec struct {
-	Name   string            `hcl:"name" json:"name" doc:"The module's name as /proc/modules lists it, such as \"br_netfilter\": letters, digits and \"_\". Not an alias."`
+	Name   string            `hcl:"name" json:"name" plural:"names" doc:"The module's name as /proc/modules lists it, such as \"br_netfilter\": letters, digits and \"_\". Not an alias."`
 	Params map[string]string `hcl:"params,optional" json:"params,omitempty" doc:"Parameters passed whenever the module loads, such as { numdummies = 2 }. If the module is loaded already they take effect at its next load, such as the next boot. Not for a module built into the kernel."`
 	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: when a file read before tend's gives it one, tend fails unless that runs /bin/false or /bin/true, with any arguments or # comment. It cannot tell whether another, such as /bin/echo, loads the module. Excludes params."`
 }

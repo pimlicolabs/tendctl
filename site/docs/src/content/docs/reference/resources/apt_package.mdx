@@ -22,8 +22,7 @@ Works on Linux.
 
 ```hcl
 apt_package "tools" {
-  for_each = toset(["curl", "jq", "ripgrep"])
-  name     = each.key
+  names = ["curl", "jq", "ripgrep"]
 }
 ```
 
@@ -32,11 +31,19 @@ apt_package "tools" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Package name, as dpkg knows it, such as `"nginx"`, or `"libc6:i386"` for another architecture's.
+Package name, as dpkg knows it, such as `"nginx"`, or `"libc6:i386"` for another architecture's. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, deb.
 
 </Attribute>
 

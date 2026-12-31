@@ -61,7 +61,44 @@ func Fields(spec reflect.Type) []Field {
 	return out
 }
 
-// Attribute describes one spec attribute for agents and documentation.
+// Plural lets a config give a list in place of one required string. Each
+// element is the key of an instance and the value of its singular attribute.
+// A tag such as plural:"names,deb" on name gives the plural and any attributes
+// that only make sense for a single item.
+type Plural struct {
+	Singular, Name string
+	Excludes       []string
+}
+
+func pluralOf(spec reflect.Type) *Plural {
+	fields := Fields(spec)
+	has := func(name string) bool {
+		return slices.ContainsFunc(fields, func(f Field) bool { return f.Name == name })
+	}
+	var p *Plural
+	for _, f := range fields {
+		tag := spec.Field(f.Index).Tag.Get("plural")
+		if tag == "" {
+			continue
+		}
+		parts := strings.Split(tag, ",")
+		if p != nil || !f.Required || f.Type != cty.String {
+			panic(fmt.Sprintf("spec %s: only one required string can have a plural", spec.Name()))
+		}
+		p = &Plural{Singular: f.Name, Name: parts[0], Excludes: parts[1:]}
+		if !identifier.MatchString(p.Name) || slices.Contains(MetaArguments, p.Name) || has(p.Name) {
+			panic(fmt.Sprintf("spec %s: invalid plural %q on %s", spec.Name(), p.Name, f.Name))
+		}
+		for _, name := range p.Excludes {
+			if !has(name) {
+				panic(fmt.Sprintf("spec %s: %s excludes unknown attribute %q", spec.Name(), p.Name, name))
+			}
+		}
+	}
+	return p
+}
+
+// Attribute describes one config attribute for agents and documentation.
 type Attribute struct {
 	Name     string `json:"name"`
 	Type     string `json:"type"`
@@ -93,12 +130,16 @@ func (t *Type) Schema() TypeSchema {
 		if f.Type == cty.DynamicPseudoType {
 			typ = "any value"
 		}
-		s.Attributes = append(s.Attributes, Attribute{
-			Name:     f.Name,
-			Type:     typ,
-			Required: f.Required,
-			Doc:      f.Doc,
-		})
+		a := Attribute{Name: f.Name, Type: typ, Required: f.Required, Doc: f.Doc}
+		if p := t.Plural; p != nil && f.Name == p.Singular {
+			a.Required = false
+			a.Doc += fmt.Sprintf(" Set either %s or %s.", p.Singular, p.Name)
+			s.Attributes = append(s.Attributes, a)
+			excludes := append([]string{p.Singular, "for_each"}, p.Excludes...)
+			doc := fmt.Sprintf("One instance per %s, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes %s.", p.Singular, strings.Join(excludes, ", "))
+			a = Attribute{Name: p.Name, Type: cty.List(cty.String).FriendlyName(), Doc: doc}
+		}
+		s.Attributes = append(s.Attributes, a)
 	}
 	s.Observed = append(s.Observed, t.ObservedAttributes()...)
 	return s

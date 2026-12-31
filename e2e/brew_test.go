@@ -441,7 +441,11 @@ func TestBrewPackageAbsent(t *testing.T) {
 		b.wantCellar("")
 		// Two that go together, one of which needs the other.
 		b.brew("install", "--formula", "tend/e2e/tend-app")
-		b.apply(b.graph(none + brewed("brew_package", "tend/e2e/tend-app", "absent = true")))
+		b.apply(b.graph(`
+brew_package "gone" {
+  names  = ["tend/e2e/tend-lib", "tend/e2e/tend-app"]
+  absent = true
+}`))
 		b.wantCellar("")
 		b.apply(b.graph(""))
 		b.wantCellar("")

@@ -53,6 +53,9 @@ func metaSchema(t *resource.Type) *hcl.BodySchema {
 	if t == nil {
 		return s
 	}
+	if p := t.Plural; p != nil {
+		s.Attributes = append(s.Attributes, hcl.AttributeSchema{Name: p.Name})
+	}
 	for _, a := range t.TriggerActions() {
 		s.Attributes = append(s.Attributes, hcl.AttributeSchema{Name: a.Argument})
 	}
@@ -60,6 +63,34 @@ func metaSchema(t *resource.Type) *hcl.BodySchema {
 		s.Attributes = append(s.Attributes, hcl.AttributeSchema{Name: name})
 	}
 	return s
+}
+
+// readBody treats names = xs as for_each = xs and name = each.key, and
+// likewise for the other plurals. Keep the original expression for linking,
+// diagnostics and evaluation in each copy of a module.
+func (b *block) readBody(body hcl.Body) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	b.meta, b.body, diags = body.PartialContent(metaSchema(b.typ))
+	if b.typ == nil || b.typ.Plural == nil {
+		return diags
+	}
+	p := b.typ.Plural
+	list := b.meta.Attributes[p.Name]
+	if list == nil {
+		return diags
+	}
+	if a := b.forEach(); a != nil {
+		return append(diags, errDiag(p.Name+" excludes for_each", &a.NameRange))
+	}
+	attrs, _ := b.body.JustAttributes()
+	for _, name := range append([]string{p.Singular}, p.Excludes...) {
+		if a := attrs[name]; a != nil {
+			return append(diags, errDiag(p.Name+" excludes "+name, &a.NameRange))
+		}
+	}
+	b.meta.Attributes["for_each"] = list
+	delete(b.meta.Attributes, p.Name)
+	return diags
 }
 
 var lifecycleSchema = &hcl.BodySchema{
@@ -192,14 +223,25 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		unsure:   !sure,
 	}
 	fields := resource.Fields(b.typ.SpecType)
+	p := b.typ.Plural
 	schema := &hcl.BodySchema{}
 	for _, f := range fields {
-		schema.Attributes = append(schema.Attributes, hcl.AttributeSchema{Name: f.Name, Required: f.Required})
+		required := f.Required && (p == nil || f.Name != p.Singular)
+		schema.Attributes = append(schema.Attributes, hcl.AttributeSchema{Name: f.Name, Required: required})
 	}
 	content, d := b.body.Content(schema)
 	diags = append(diags, d...)
 	if d.HasErrors() {
 		return nil, none, diags
+	}
+	if p != nil && content.Attributes[p.Singular] == nil {
+		list := b.forEach()
+		if list == nil || list.Name != p.Name {
+			return nil, none, append(diags, errDiag("set either "+p.Singular+" or "+p.Name, &b.rng))
+		}
+		content.Attributes[p.Singular] = &hcl.Attribute{
+			Name: p.Singular, Expr: hcl.StaticExpr(it.each.GetAttr("key"), list.Expr.Range()),
+		}
 	}
 	spec := reflect.New(b.typ.SpecType)
 	attrs := map[string]cty.Value{}

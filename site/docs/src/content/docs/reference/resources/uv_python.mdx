@@ -37,11 +37,19 @@ python_venv "app" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `version`
 
-CPython version: `"3.12"` installs the latest 3.12 release uv knows and accepts any; `"3.12.4"` installs exactly that release and keeps python3.12 on it. One resource per minor version and user.
+CPython version: `"3.12"` installs the latest 3.12 release uv knows and accepts any; `"3.12.4"` installs exactly that release and keeps python3.12 on it. One resource per minor version and user. Set either version or versions.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `versions`
+
+One instance per version, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes version, `for_each`.
 
 </Attribute>
 

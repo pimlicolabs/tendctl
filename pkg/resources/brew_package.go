@@ -13,7 +13,7 @@ import (
 
 // BrewPackageSpec is a Homebrew formula, installed, pinned or kept absent.
 type BrewPackageSpec struct {
-	Name   string `hcl:"name" json:"name" doc:"Formula name, as Homebrew writes it, such as \"ripgrep\" or \"node@24\"; for a formula from a tap with the tap in front, such as \"hashicorp/tap/terraform\". Not an alias or an old name. The tap must be there: add it with a brew_tap."`
+	Name   string `hcl:"name" json:"name" plural:"names" doc:"Formula name, as Homebrew writes it, such as \"ripgrep\" or \"node@24\"; for a formula from a tap with the tap in front, such as \"hashicorp/tap/terraform\". Not an alias or an old name. The tap must be there: add it with a brew_tap."`
 	Hold   bool   `hcl:"hold,optional" json:"hold,omitempty" doc:"Pin the formula (brew pin): brew upgrade leaves it at its version. Default false, which releases a pin made by hand."`
 	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the formula is not installed: uninstall it, and again if it comes back. What needs it goes with it when the config keeps that absent too, or homebrew purges it; while anything else that is installed needs it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes hold."`
 }

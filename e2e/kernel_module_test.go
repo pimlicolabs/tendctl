@@ -150,8 +150,7 @@ func kmDrift(p *engine.Plan, addr string) string {
 	return ""
 }
 
-// kmSummary is summary(p) with its changes sorted, for plans of for_each
-// instances.
+// kmSummary is summary(p) with its changes sorted by instance.
 func kmSummary(p *engine.Plan) string {
 	parts := strings.Fields(summary(p))
 	slices.Sort(parts)
@@ -247,8 +246,7 @@ func TestKernelModuleLoadedBefore(t *testing.T) {
 
 		g := h.graph(`
 kernel_module "m" {
-  for_each = toset(["8021q", "tcp_bbr"])
-  name     = each.key
+  names = ["8021q", "tcp_bbr"]
 }`)
 		if got := kmSummary(h.apply(g)); got != `kernel_module.m["8021q"]:create kernel_module.m["tcp_bbr"]:create` {
 			t.Fatalf("apply: %s", got)

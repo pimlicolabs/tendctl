@@ -51,11 +51,19 @@ Absolute path of the virtual environment, such as `python_venv.app.path`. It mus
 
 </Attribute>
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Package name, such as `"requests"`. Case and runs of `"-"`, `"_"` and `"."` do not matter (PEP 503).
+Package name, such as `"requests"`. Case and runs of `"-"`, `"_"` and `"."` do not matter (PEP 503). Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, source.
 
 </Attribute>
 

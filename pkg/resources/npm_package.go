@@ -20,7 +20,7 @@ import (
 // NpmPackageSpec is a package npm installs globally, for every user or for
 // one.
 type NpmPackageSpec struct {
-	Name    string `hcl:"name" json:"name" doc:"Package name, such as \"typescript\" or \"@vue/cli\"."`
+	Name    string `hcl:"name" json:"name" plural:"names,source" doc:"Package name, such as \"typescript\" or \"@vue/cli\"."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running npm as them: in ~/.local/lib/node_modules, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root: in /usr/local/lib/node_modules, with its commands in /usr/local/bin."`
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.6.3\". Omit it to accept any version, so upgrades are not drift."`
 	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the registry: the absolute path of a tarball (.tgz, .tar.gz or .tar), such as npm pack makes or a download resource's path, or a URL npm accepts, such as \"git+https://github.com/org/tool.git#v1.2.0\". It must hold the package named name. Set version to its version, so that a new source is installed, or list what makes it in triggered_by. npm 12 and later refuse a package whose own dependencies are git repositories or URLs, unless .npmrc has allow-git=all or allow-remote=all."`

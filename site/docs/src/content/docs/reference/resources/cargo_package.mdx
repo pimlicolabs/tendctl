@@ -37,11 +37,19 @@ cargo_package "ripgrep" {
 
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Crate name, exactly as published, such as `"ripgrep"`: case and `"-"` or `"_"` matter. With git or path, the package to build from that source.
+Crate name, exactly as published, such as `"ripgrep"`: case and `"-"` or `"_"` matter. With git or path, the package to build from that source. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, git, path.
 
 </Attribute>
 

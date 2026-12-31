@@ -17,7 +17,7 @@ import (
 
 // UvPythonSpec is a CPython release uv installs, with its command.
 type UvPythonSpec struct {
-	Version string `hcl:"version" json:"version" doc:"CPython version: \"3.12\" installs the latest 3.12 release uv knows and accepts any; \"3.12.4\" installs exactly that release and keeps python3.12 on it. One resource per minor version and user."`
+	Version string `hcl:"version" json:"version" plural:"versions" doc:"CPython version: \"3.12\" installs the latest 3.12 release uv knows and accepts any; \"3.12.4\" installs exactly that release and keeps python3.12 on it. One resource per minor version and user."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in ~/.local/share/uv/python, with its command in ~/.local/bin. Their home directory must exist. Omit it to install it for every user: in /opt/uv/python, with its command in /usr/local/bin, for python_venv and services."`
 }
 

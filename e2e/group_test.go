@@ -143,6 +143,26 @@ group "app" {
 	})
 }
 
+func TestGroupNames(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.apply(h.graph(`group "teams" { names = ["tend-ops", "tend-web"] }`))
+		ops, _, ok := groupEntry(h, "tend-ops")
+		if !ok {
+			t.Fatal("tend-ops is missing")
+		}
+		if web, _, ok := groupEntry(h, "tend-web"); !ok || web == ops {
+			t.Fatalf("expected distinct groups, got gids %q and %q", ops, web)
+		}
+		if got := summary(h.apply(h.graph(`group "teams" { names = ["tend-ops"] }`))); got != `group.teams["tend-web"]:delete` {
+			t.Fatalf("plan: %s", got)
+		}
+		groupAbsent(h, "tend-web")
+		groupHas(h, "tend-ops", ops)
+		h.apply(h.graph(""))
+		groupAbsent(h, "tend-ops")
+	})
+}
+
 func TestGroupAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("groupadd -g 4711 tend-adopt-a", "groupdel tend-adopt-a || true")

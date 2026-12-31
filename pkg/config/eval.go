@@ -666,29 +666,79 @@ func (l *loader) items(f *frame, d *decl, step graph.Step, forEach *hcl.Attribut
 	each := func(key, val cty.Value) cty.Value {
 		return cty.ObjectVal(map[string]cty.Value{"key": key, "value": val})
 	}
+	name := forEach.Name
+	rng := forEach.Expr.Range().Ptr()
 	if sensitiveKeys(v) { // also of one that is not known
-		return nil, false, append(diags, errDiag("for_each: "+errSensitiveKey.Error(), forEach.Expr.Range().Ptr()))
+		msg := "for_each: " + errSensitiveKey.Error()
+		if name != "for_each" {
+			msg = name + " must not be sensitive because each value is printed in an address"
+		}
+		return nil, false, append(diags, errDiag(msg, rng))
+	}
+	if name != "for_each" && !pluralValues(name, v) {
+		msg := name + " must be a list or set of strings"
+		if name == "ports" {
+			msg += " or numbers"
+		}
+		return nil, false, append(diags, errDiag(msg, rng))
 	}
 	if !v.IsWhollyKnown() {
 		if !l.partial {
-			return nil, false, append(diags, errDiag("for_each value is unknown", forEach.Expr.Range().Ptr()))
+			return nil, false, append(diags, errDiag(name+" value is unknown", rng))
 		}
 		return []item{{step, each(cty.UnknownVal(cty.String), cty.DynamicVal)}}, true, diags
 	}
 	keys, vals, err := ForEachItems(v)
 	if err != nil {
-		return nil, false, append(diags, errDiag("for_each: "+err.Error(), forEach.Expr.Range().Ptr()))
+		return nil, false, append(diags, errDiag(name+": "+err.Error(), rng))
 	}
 	seen := map[string]bool{}
 	for i, key := range keys {
 		k := key.AsString()
 		if seen[k] {
-			return nil, false, append(diags, errDiag(fmt.Sprintf("for_each: %q appears twice", k), forEach.Expr.Range().Ptr()))
+			return nil, false, append(diags, errDiag(fmt.Sprintf("%s: %q appears twice", name, k), rng))
 		}
 		seen[k] = true
 		items = append(items, item{step.At(k), each(key, vals[i])})
 	}
 	return items, false, diags
+}
+
+// A map would silently discard its values, and a boolean would become a
+// package or group named "true" or "false". Ports also take numbers.
+func pluralValues(name string, v cty.Value) bool {
+	if v.IsNull() {
+		return false
+	}
+	// Even when validate has no value for a variable, it has its type.
+	valid := func(t cty.Type) bool {
+		return t == cty.String || t == cty.DynamicPseudoType || name == "ports" && t == cty.Number
+	}
+	switch t := v.Type(); {
+	case t.IsListType() || t.IsSetType():
+		if !valid(t.ElementType()) {
+			return false
+		}
+	case t.IsTupleType():
+		for _, ty := range t.TupleElementTypes() {
+			if !valid(ty) {
+				return false
+			}
+		}
+	default:
+		return t == cty.DynamicPseudoType
+	}
+	if !v.IsKnown() {
+		return true
+	}
+	v, _ = v.Unmark()
+	for it := v.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		if elem.IsNull() {
+			return false
+		}
+	}
+	return true
 }
 
 // when evaluates the attribute of that name, which can be nil, of d. One that

@@ -52,8 +52,7 @@ variable "tools" {
 }
 
 apt_package "tools" {
-  for_each = var.tools
-  name     = each.key
+  names = var.tools
 }
 ```
 
@@ -85,14 +84,24 @@ Templates use the same syntax as configs, and can call the same
 
 ## Repeat a resource
 
-`for_each` makes one instance per element of a list, a set or a map:
+To give several packages or ports the same settings, use a
+[plural attribute](/docs/reference/config-language/#plural-attributes).
 
 ```hcl
 apt_package "tools" {
-  for_each = toset(["curl", "git", "jq"])
-  name     = each.key
+  names = ["curl", "git", "jq"]
 }
 
+firewall_port "web" {
+  ports  = [80, 443]
+  source = "10.0.0.0/8"
+}
+```
+
+Every resource takes `for_each`. Use a map when each instance has its own
+settings, such as a different URL for each repository.
+
+```hcl
 git_repo "code" {
   for_each = {
     api = "https://github.com/example/api.git"

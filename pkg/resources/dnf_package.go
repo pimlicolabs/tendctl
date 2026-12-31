@@ -15,7 +15,7 @@ import (
 
 // DnfPackageSpec is an rpm package on the RHEL family.
 type DnfPackageSpec struct {
-	Name    string `hcl:"name" json:"name" doc:"Package name, as rpm knows it: not a capability it provides, a file, a group or a pattern."`
+	Name    string `hcl:"name" json:"name" plural:"names,rpm" doc:"Package name, as rpm knows it: not a capability it provides, a file, a group or a pattern."`
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed: [epoch:]version-release, as rpm -q --qf '%{EVR}' writes it, such as \"1:3.2.2-6.el10\". Omit it to accept any version, so upgrades are not drift."`
 	RPM     string `hcl:"rpm,optional" json:"rpm,omitempty" doc:"Install from this local .rpm file, such as a download resource's path, instead of from a repository. Set version to the file's version, so that a new file is installed."`
 	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Packages that need it go with it when the config keeps them absent too, or when dnf installed them only as dependencies; while any other installed package needs it, it fails, removing nothing. Excludes version and rpm."`

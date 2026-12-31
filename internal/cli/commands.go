@@ -321,7 +321,7 @@ func importCmd() *cobra.Command {
 		Long: "Make what is on one host tend's own, as if tend had created it: removing it from the\n" +
 			"config then deletes it, without asking what to do. The resource must be in the config,\n" +
 			"such as file.motd or module.site[\"blog\"].file.vhost. An address without a key stands for\n" +
-			"every instance of a for_each block, and for every copy of a module.\n" +
+			"every instance of a resource or every copy of a module.\n" +
 			"One tend adopted becomes its own at once. One it does not manage yet is taken over by\n" +
 			"the next apply, whose plan shows it. The id names what to take over for a type that\n" +
 			"needs one, such as a cron_job's command. An import block does the same on every host.\n" +

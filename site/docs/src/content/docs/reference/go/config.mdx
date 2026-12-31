@@ -16,7 +16,7 @@ import "github.com/pimlicolabs/tendctl/pkg/config"
 
 Package config loads HCL configs into a graph.
 
-A config is one or more directories of `*.hcl` files, loaded together into one graph: a shared base plus per-host or per-person directories. Top-level blocks are `variable "name" {}`, `locals {}`, `provider "name" {}`, `<resource type> "name" {}`, `module "name" {}`, `output "name" {}`, `import {}` and `removed {}`. Expressions may refer to `var.<name>`, `local.<name>`, `host.<fact>`, `<type>.<name>.<attribute>`, `module.<name>.<output>` and, in a block with `for_each`, `each.key` and `each.value`. An instance of a `for_each` block is `<type>.<name>["<key>"]`.
+A config is one or more directories of `*.hcl` files, loaded together into one graph: a shared base plus per-host or per-person directories. Top-level blocks are `variable "name" {}`, `locals {}`, `provider "name" {}`, `<resource type> "name" {}`, `module "name" {}`, `output "name" {}`, `import {}` and `removed {}`. Expressions may refer to `var.<name>`, `local.<name>`, `host.<fact>`, `<type>.<name>.<attribute>`, `module.<name>.<output>` and, in a block with `for_each`, `each.key` and `each.value`. An instance of a `for_each` block is `<type>.<name>["<key>"]`. A plural attribute such as names = `var.tools` stands for `for_each` = `var.tools` and name = `each.key`.
 
 The config of a host of a fleet file also sees what that file says of all of them: `fleet.hosts` by name, `fleet.groups.<group>` the same for the hosts of a group, and `fleet.host` for the one that it is applied to. Each has its name, groups and vars. No resource depends on another because of that.
 

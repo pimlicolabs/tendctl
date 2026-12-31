@@ -16,7 +16,7 @@ import (
 
 // BrewTapSpec is a Homebrew tap.
 type BrewTapSpec struct {
-	Name  string `hcl:"name" json:"name" doc:"Tap name, \"user/repo\", as brew tap prints it: in lowercase, without the \"homebrew-\" of its repository."`
+	Name  string `hcl:"name" json:"name" plural:"names,url" doc:"Tap name, \"user/repo\", as brew tap prints it: in lowercase, without the \"homebrew-\" of its repository."`
 	URL   string `hcl:"url,optional" json:"url,omitempty" doc:"Where git clones it from, for one that is not at https://github.com/<user>/homebrew-<repo>. It holds no credentials: plans show it. Omit it to use GitHub, and to accept the URL of a tap that is there."`
 	Trust *bool  `hcl:"trust,optional" json:"trust,omitempty" doc:"Let Homebrew load every formula, cask and command of the tap (brew trust), which runs its code as Homebrew's owner. A brew_package or brew_cask named with its tap needs no trust, but one that depends on others of the tap does. Omit it to leave the trust as it is; a new tap has none."`
 }

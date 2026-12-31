@@ -18,7 +18,7 @@ import (
 
 // AptPackageSpec is a Debian package, installed, held or kept absent.
 type AptPackageSpec struct {
-	Name    string `hcl:"name" json:"name" doc:"Package name, as dpkg knows it, such as \"nginx\", or \"libc6:i386\" for another architecture's."`
+	Name    string `hcl:"name" json:"name" plural:"names,deb" doc:"Package name, as dpkg knows it, such as \"nginx\", or \"libc6:i386\" for another architecture's."`
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as dpkg writes it. Omit it to accept any version, so upgrades are not drift."`
 	Deb     string `hcl:"deb,optional" json:"deb,omitempty" doc:"Install from this local .deb file, such as a download resource's path, instead of from a repository. Set version to the file's version, so that a new file is installed."`
 	Hold    bool   `hcl:"hold,optional" json:"hold,omitempty" doc:"Keep the package on hold (apt-mark hold): apt, unattended upgrades included, does not upgrade, downgrade or remove it. tend lifts the hold only to install a changed version. Default false, which releases a hold made by hand."`

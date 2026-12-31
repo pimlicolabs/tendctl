@@ -13,7 +13,7 @@ import (
 
 // FlatpakPackageSpec is a flatpak application or runtime.
 type FlatpakPackageSpec struct {
-	Name   string `hcl:"name" json:"name" doc:"Application or runtime ID, such as \"org.videolan.VLC\" or \"org.freedesktop.Platform\"."`
+	Name   string `hcl:"name" json:"name" plural:"names" doc:"Application or runtime ID, such as \"org.videolan.VLC\" or \"org.freedesktop.Platform\"."`
 	Remote string `hcl:"remote" json:"remote" doc:"Remote to install from, in the same installation: refer to a flatpak_remote, as flatpak_remote.flathub.name, so it is added first and removed last. Changing it reinstalls it from the new remote, with the runtime and extensions flatpak installed along with it from the old one. A runtime that another app from the old remote uses stays there. When a runtime that is left keeps a remote from being deleted, declare that runtime as a flatpak_package from another remote."`
 	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch: \"stable\" (default) for applications, the version for runtimes, such as \"24.08\"."`
 	User   string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in their flatpak installation, ~/.local/share/flatpak (flatpak --user), from one of their remotes. Their home directory must exist. Omit it to install it for every user: in the system's installation, /var/lib/flatpak. A user's app can use a runtime of the system's installation, which goes when no app of the system needs it any more: to keep it, list that runtime as a flatpak_package without user."`

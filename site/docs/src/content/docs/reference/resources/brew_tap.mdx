@@ -38,11 +38,19 @@ brew_package "deploy" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Tap name, `"user/repo"`, as brew tap prints it: in lowercase, without the `"homebrew-"` of its repository.
+Tap name, `"user/repo"`, as brew tap prints it: in lowercase, without the `"homebrew-"` of its repository. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, url.
 
 </Attribute>
 

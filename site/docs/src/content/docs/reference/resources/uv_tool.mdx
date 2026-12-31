@@ -37,11 +37,19 @@ uv_tool "mkdocs" {
 
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Package that provides the executables, such as `"ruff"`. Case and runs of `"-"`, `"_"` and `"."` do not matter (PEP 503).
+Package that provides the executables, such as `"ruff"`. Case and runs of `"-"`, `"_"` and `"."` do not matter (PEP 503). Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, source.
 
 </Attribute>
 

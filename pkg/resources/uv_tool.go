@@ -22,7 +22,7 @@ import (
 
 // UvToolSpec is a Python application uv installs in its own environment.
 type UvToolSpec struct {
-	Name    string   `hcl:"name" json:"name" doc:"Package that provides the executables, such as \"ruff\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
+	Name    string   `hcl:"name" json:"name" plural:"names,source" doc:"Package that provides the executables, such as \"ruff\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
 	User    string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: uv runs as them, with the tool in ~/.local/share/uv/tools and its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root: in /opt/uv/tools, with its commands in /usr/local/bin and Pythons uv downloads in /opt/uv/python. When root owns the environment, let only root change anything in it: tend runs its Python as root."`
 	Version string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"0.14.4\"; as with ==, \"0.14\" is also 0.14.0. Omit it to accept any version, so upgrades are not drift; tend's own reinstalls keep the installed one, and a pin made with uv tool install."`
 	Extras  []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras of the package to install, such as [\"socks\"]."`

@@ -131,7 +131,7 @@ func (firewallImpl) Delete(*resource.Ctx, *FirewallSpec, struct{}) error { retur
 
 // FirewallPortSpec is an incoming port the host firewall allows.
 type FirewallPortSpec struct {
-	Port     string `hcl:"port" json:"port" doc:"The port, such as 443, or a range, such as \"60000-61000\"."`
+	Port     string `hcl:"port" json:"port" plural:"ports" doc:"The port, such as 443, or a range, such as \"60000-61000\"."`
 	Protocol string `hcl:"protocol,optional" json:"protocol" doc:"\"tcp\" (default) or \"udp\"."`
 	Source   string `hcl:"source,optional" json:"source,omitempty" doc:"Allow only connections from this address or network, IPv4 or IPv6, such as \"10.0.0.0/8\". Omit it to allow every address."`
 }

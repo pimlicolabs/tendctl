@@ -20,8 +20,7 @@ Works on Linux.
 
 ```hcl
 dnf_package "tools" {
-  for_each = toset(["git", "jq", "tar"])
-  name     = each.key
+  names = ["git", "jq", "tar"]
 }
 
 dnf_package "telnet" {
@@ -35,11 +34,19 @@ dnf_package "telnet" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Package name, as rpm knows it: not a capability it provides, a file, a group or a pattern.
+Package name, as rpm knows it: not a capability it provides, a file, a group or a pattern. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, rpm.
 
 </Attribute>
 
