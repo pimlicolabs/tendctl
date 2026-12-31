@@ -61,7 +61,8 @@ in any order, and before a release those of the first two rows do too. So in eve
   from the start of the test or the last `h.reboot`. Call `h.readFacts()` after changing
   a fact that the next config needs, such as the hostname.
 - Fixture commands share an SSH connection for one test on a droplet and one run on the
-  Mac. Each test makes its own connections through tend.
+  Mac. Tests that change firewall rules set `h.freshSSH = true` to check that each new
+  connection still gets in. Each test makes its own connections through tend.
 
 ## The Mac
 

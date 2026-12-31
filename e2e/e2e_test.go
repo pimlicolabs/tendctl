@@ -230,6 +230,8 @@ type host struct {
 	family string
 	// root builds a command that runs a shell command as root on the host.
 	root func(command string) *exec.Cmd
+	// freshSSH makes each droplet command prove that a new login can get in.
+	freshSSH bool
 	// login does so as the login user, on the Mac only.
 	login func(command string) *exec.Cmd
 	// shared is set for a droplet and the Mac, which outlive the test:
@@ -301,20 +303,21 @@ func newSSHHost(t *testing.T) *host {
 	if dest == "" {
 		t.Skip("set TEND_E2E_SSH to run tests that need a real host")
 	}
-	opts := append(fixtureSSH(t, dest, ""), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))...)
+	opts := strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))
+	shared := fixtureSSH(t, dest, "")
 	password := os.Getenv("TEND_E2E_SUDO_PASSWORD")
-	h := &host{
-		t:      t,
-		target: sshTarget(),
-		root: func(command string) *exec.Cmd {
-			// From /, as in a container: the login user's home may be
-			// closed to the other users that commands switch to.
-			args := append(append([]string{}, opts...), dest, "--", "sudo -k -S -p '' sh -c "+quote("cd / && "+command))
-			cmd := exec.Command("ssh", args...)
-			cmd.Stdin = strings.NewReader(password + "\n")
-			return cmd
-		},
-		shared: true,
+	h := &host{t: t, target: sshTarget(), shared: true}
+	h.root = func(command string) *exec.Cmd {
+		control := shared
+		if h.freshSSH {
+			control = []string{"-S", "none"}
+		}
+		// From /, as in a container: the login user's home may be
+		// closed to the other users that commands switch to.
+		args := slices.Concat(control, opts, []string{dest, "--", "sudo -k -S -p '' sh -c " + quote("cd / && "+command)})
+		cmd := exec.Command("ssh", args...)
+		cmd.Stdin = strings.NewReader(password + "\n")
+		return cmd
 	}
 	t.Cleanup(func() {
 		// h.target as it is now: reboot replaces the first one.

@@ -849,6 +849,7 @@ func TestSysctlFailedUpdate(t *testing.T) {
 // back after the test.
 func enableUfw(h *host) {
 	h.t.Helper()
+	h.freshSSH = true
 	if h.root("command -v ufw").Run() != nil {
 		if h.family == "rhel" {
 			if h.os.ID != "fedora" {

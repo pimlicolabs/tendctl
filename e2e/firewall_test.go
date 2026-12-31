@@ -38,6 +38,7 @@ func fwInstalled(h *host) bool {
 // with its configuration, after the test when the test installed it.
 func fwInstall(h *host) {
 	h.t.Helper()
+	h.freshSSH = true
 	if fwInstalled(h) {
 		return
 	}
@@ -193,6 +194,7 @@ func fwLoadErr(h *host, src string) string {
 // Ubuntu's droplet image has ufw, which other tests need: it skips there.
 func fwAbsent(h *host) {
 	h.t.Helper()
+	h.freshSSH = true
 	if h.shared && h.os.ID == "ubuntu" {
 		h.t.Skip("Ubuntu's droplet image has ufw")
 	}
@@ -1337,6 +1339,9 @@ func TestFirewallFoundOn(t *testing.T) {
 			r := "'" + rich("22", "tcp", "") + "'"
 			h.fixture("firewall-offline-cmd --add-rich-rule="+r+" >/dev/null && firewall-offline-cmd --set-target=ACCEPT >/dev/null && systemctl enable --now firewalld",
 				"systemctl disable --now firewalld; firewall-offline-cmd --remove-rich-rule="+r+" >/dev/null; firewall-offline-cmd --set-target="+target+" >/dev/null")
+			// firewalld can still be claiming its D-Bus name. Let --state
+			// wait for it before a diagnostic can enter the saved rules.
+			h.sh("firewall-cmd --state")
 		}
 		rules := fwRules(h)
 		g := h.graph(`
