@@ -64,25 +64,30 @@ package before the repository.
 
 ## Several packages at once
 
-`apt_package` resources that follow each other in the plan are installed by one
-`apt-get install`, which is much faster than one for each. The instances of a
-`for_each` follow each other:
+Give `names` a list of packages that share their settings.
 
 ```hcl
 apt_package "tools" {
-  for_each = toset(["curl", "jq", "ripgrep"])
-  name     = each.key
+  names = ["curl", "jq", "ripgrep"]
 }
 ```
 
-Each package keeps its own line in the plan and its own record. When the install
-fails, tend goes on with one package at a time, so the error names the package at
-fault. Any other change between two packages, such as a file to write, keeps them
-in separate installs, and so does `depends_on` from one to the other. A package
-from a local file, with `deb`, is always installed by itself.
+Each package keeps its own line in the plan and its own record. Use
+`depends_on = apt_package.tools` to wait for all three, or
+`depends_on = apt_package.tools["jq"]` to wait for just `jq`. Removing a name
+from the list follows the [usual removal rules](#removing-packages). To give one
+package its own version or hold, you can move it to a separate block.
 
-`dnf_package` resources are installed one by one, since one can bring the
-repository of the next.
+tend installs consecutive new apt packages from repositories with one
+`apt-get install`. If that fails, it goes on with one package at a time so the
+error names the package at fault. Another change between two packages, such as a
+file to write, keeps them in separate installs, and so does `depends_on` from
+one to the other. To install a local file, use `name` with `deb`.
+
+The [list shorthand](/docs/reference/config-language/#plural-attributes)
+also works for DNF, Snap, Flatpak, Homebrew and language packages. Each
+installer keeps its usual behavior. For example, tend installs DNF packages
+one by one because one can bring the repository of the next.
 
 ## Pinning versions
 

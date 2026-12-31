@@ -1,6 +1,5 @@
 dnf_package "tools" {
-  for_each = toset(["git", "jq", "tar"])
-  name     = each.key
+  names = ["git", "jq", "tar"]
 }
 
 dnf_package "telnet" {

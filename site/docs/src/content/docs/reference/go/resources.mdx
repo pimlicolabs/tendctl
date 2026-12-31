@@ -558,7 +558,7 @@ Registry returns every built-in resource type.
 
 ```go wrap
 type AptPackageSpec struct {
-	Name    string `hcl:"name" json:"name"`
+	Name    string `hcl:"name" json:"name" plural:"names,deb"`
 	Version string `hcl:"version,optional" json:"version,omitempty"`
 	Deb     string `hcl:"deb,optional" json:"deb,omitempty"`
 	Hold    bool   `hcl:"hold,optional" json:"hold,omitempty"`
@@ -805,7 +805,7 @@ func (s *AuthorizedKeySpec) Normalize() error
 
 ```go wrap
 type BrewCaskSpec struct {
-	Name   string `hcl:"name" json:"name"`
+	Name   string `hcl:"name" json:"name" plural:"names"`
 	Absent bool   `hcl:"absent,optional" json:"absent,omitempty"`
 }
 ```
@@ -838,7 +838,7 @@ func (s *BrewCaskSpec) Normalize() error
 
 ```go wrap
 type BrewPackageSpec struct {
-	Name   string `hcl:"name" json:"name"`
+	Name   string `hcl:"name" json:"name" plural:"names"`
 	Hold   bool   `hcl:"hold,optional" json:"hold,omitempty"`
 	Absent bool   `hcl:"absent,optional" json:"absent,omitempty"`
 }
@@ -880,7 +880,7 @@ func (s *BrewPackageSpec) Normalize() error
 
 ```go wrap
 type BrewTapSpec struct {
-	Name  string `hcl:"name" json:"name"`
+	Name  string `hcl:"name" json:"name" plural:"names,url"`
 	URL   string `hcl:"url,optional" json:"url,omitempty"`
 	Trust *bool  `hcl:"trust,optional" json:"trust,omitempty"`
 }
@@ -922,7 +922,7 @@ func (s *BrewTapSpec) Normalize() error
 
 ```go wrap
 type CargoPackageSpec struct {
-	Name            string   `hcl:"name" json:"name"`
+	Name            string   `hcl:"name" json:"name" plural:"names,git,path"`
 	User            string   `hcl:"user,optional" json:"user,omitempty"`
 	Version         string   `hcl:"version,optional" json:"version,omitempty"`
 	Git             string   `hcl:"git,optional" json:"git,omitempty"`
@@ -1266,7 +1266,7 @@ func (s *DirectorySpec) Normalize() error
 
 ```go wrap
 type DnfPackageSpec struct {
-	Name    string `hcl:"name" json:"name"`
+	Name    string `hcl:"name" json:"name" plural:"names,rpm"`
 	Version string `hcl:"version,optional" json:"version,omitempty"`
 	RPM     string `hcl:"rpm,optional" json:"rpm,omitempty"`
 	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty"`
@@ -1924,7 +1924,7 @@ func (s *FileSpec) Normalize() error
 
 ```go wrap
 type FirewallPortSpec struct {
-	Port     string `hcl:"port" json:"port"`
+	Port     string `hcl:"port" json:"port" plural:"ports"`
 	Protocol string `hcl:"protocol,optional" json:"protocol"`
 	Source   string `hcl:"source,optional" json:"source,omitempty"`
 }
@@ -1974,7 +1974,7 @@ type FirewallSpec struct{}
 
 ```go wrap
 type FlatpakPackageSpec struct {
-	Name   string `hcl:"name" json:"name"`
+	Name   string `hcl:"name" json:"name" plural:"names"`
 	Remote string `hcl:"remote" json:"remote"`
 	Branch string `hcl:"branch,optional" json:"branch"`
 	User   string `hcl:"user,optional" json:"user,omitempty"`
@@ -2077,7 +2077,7 @@ func (s *FlatpakRemoteSpec) Normalize() error
 
 ```go wrap
 type GemPackageSpec struct {
-	Name    string `hcl:"name" json:"name"`
+	Name    string `hcl:"name" json:"name" plural:"names,source"`
 	Version string `hcl:"version" json:"version"`
 	User    string `hcl:"user,optional" json:"user,omitempty"`
 	Source  string `hcl:"source,optional" json:"source,omitempty"`
@@ -2290,7 +2290,7 @@ func (s *GitRepoSpec) Normalize() error
 
 ```go wrap
 type GoPackageSpec struct {
-	Package string   `hcl:"package" json:"package"`
+	Package string   `hcl:"package" json:"package" plural:"packages"`
 	Version string   `hcl:"version,optional" json:"version,omitempty"`
 	Tags    []string `hcl:"tags,optional" json:"tags"`
 	User    string   `hcl:"user,optional" json:"user,omitempty"`
@@ -2341,7 +2341,7 @@ func (s *GoPackageSpec) Normalize() error
 
 ```go wrap
 type GroupSpec struct {
-	Name   string `hcl:"name" json:"name"`
+	Name   string `hcl:"name" json:"name" plural:"names,gid"`
 	GID    *int   `hcl:"gid,optional" json:"gid,omitempty"`
 	System bool   `hcl:"system,optional" json:"system,omitempty"`
 }
@@ -2474,7 +2474,7 @@ func (s *HostsEntrySpec) Normalize() error
 
 ```go wrap
 type KernelModuleSpec struct {
-	Name   string            `hcl:"name" json:"name"`
+	Name   string            `hcl:"name" json:"name" plural:"names"`
 	Params map[string]string `hcl:"params,optional" json:"params,omitempty"`
 	Absent bool              `hcl:"absent,optional" json:"absent,omitempty"`
 }
@@ -2645,7 +2645,7 @@ func (s *LaunchdServiceSpec) Normalize() error
 
 ```go wrap
 type LocaleSpec struct {
-	Name string `hcl:"name" json:"name"`
+	Name string `hcl:"name" json:"name" plural:"names"`
 }
 ```
 
@@ -2798,7 +2798,7 @@ func (s *MountSpec) Normalize() error
 
 ```go wrap
 type NpmPackageSpec struct {
-	Name         string `hcl:"name" json:"name"`
+	Name         string `hcl:"name" json:"name" plural:"names,source"`
 	User         string `hcl:"user,optional" json:"user,omitempty"`
 	Version      string `hcl:"version,optional" json:"version,omitempty"`
 	Source       string `hcl:"source,optional" json:"source,omitempty"`
@@ -2859,7 +2859,7 @@ func (s *NpmPackageSpec) Normalize() error
 ```go wrap
 type PipPackageSpec struct {
 	Venv      string   `hcl:"venv" json:"venv"`
-	Name      string   `hcl:"name" json:"name"`
+	Name      string   `hcl:"name" json:"name" plural:"names,source"`
 	Version   string   `hcl:"version,optional" json:"version,omitempty"`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty"`
 	Source    string   `hcl:"source,optional" json:"source,omitempty"`
@@ -2927,7 +2927,7 @@ func (s *PipPackageSpec) Normalize() error
 
 ```go wrap
 type PipxPackageSpec struct {
-	Name        string   `hcl:"name" json:"name"`
+	Name        string   `hcl:"name" json:"name" plural:"names,source"`
 	User        string   `hcl:"user,optional" json:"user,omitempty"`
 	Version     string   `hcl:"version,optional" json:"version,omitempty"`
 	Source      string   `hcl:"source,optional" json:"source,omitempty"`
@@ -3006,7 +3006,7 @@ func (s *PipxPackageSpec) Normalize() error
 ```go wrap
 type PnpmPackageSpec struct {
 	User         string `hcl:"user" json:"user"`
-	Name         string `hcl:"name" json:"name"`
+	Name         string `hcl:"name" json:"name" plural:"names"`
 	Version      string `hcl:"version,optional" json:"version,omitempty"`
 	BuildScripts bool   `hcl:"build_scripts,optional" json:"build_scripts,omitempty"`
 }
@@ -3107,7 +3107,7 @@ func (s *PythonVenvSpec) Normalize() error
 
 ```go wrap
 type SELinuxBooleanSpec struct {
-	Name  string `hcl:"name" json:"name"`
+	Name  string `hcl:"name" json:"name" plural:"names"`
 	Value bool   `hcl:"value" json:"value"`
 }
 ```
@@ -3182,7 +3182,7 @@ func (s *SELinuxFileContextSpec) Normalize() error
 
 ```go wrap
 type SELinuxPortSpec struct {
-	Port     string `hcl:"port" json:"port"`
+	Port     string `hcl:"port" json:"port" plural:"ports"`
 	Protocol string `hcl:"protocol,optional" json:"protocol"`
 	Type     string `hcl:"type" json:"type"`
 }
@@ -3224,7 +3224,7 @@ func (s *SELinuxPortSpec) Normalize() error
 
 ```go wrap
 type SnapPackageSpec struct {
-	Name     string            `hcl:"name" json:"name"`
+	Name     string            `hcl:"name" json:"name" plural:"names"`
 	Channel  string            `hcl:"channel,optional" json:"channel,omitempty"`
 	Classic  bool              `hcl:"classic,optional" json:"classic,omitempty"`
 	Revision int               `hcl:"revision,optional" json:"revision,omitempty"`
@@ -3695,7 +3695,7 @@ func (s *UserSpec) Normalize() error
 
 ```go wrap
 type UvPythonSpec struct {
-	Version string `hcl:"version" json:"version"`
+	Version string `hcl:"version" json:"version" plural:"versions"`
 	User    string `hcl:"user,optional" json:"user,omitempty"`
 }
 ```
@@ -3728,7 +3728,7 @@ func (s *UvPythonSpec) Normalize() error
 
 ```go wrap
 type UvToolSpec struct {
-	Name    string   `hcl:"name" json:"name"`
+	Name    string   `hcl:"name" json:"name" plural:"names,source"`
 	User    string   `hcl:"user,optional" json:"user,omitempty"`
 	Version string   `hcl:"version,optional" json:"version,omitempty"`
 	Extras  []string `hcl:"extras,optional" json:"extras,omitempty"`

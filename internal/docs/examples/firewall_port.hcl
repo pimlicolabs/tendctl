@@ -1,6 +1,5 @@
 firewall_port "web" {
-  for_each = toset(["80", "443"])
-  port     = each.key
+  ports = [80, 443]
 }
 
 firewall_port "postgres" {

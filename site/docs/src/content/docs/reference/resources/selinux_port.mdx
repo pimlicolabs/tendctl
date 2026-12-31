@@ -37,11 +37,19 @@ selinux_port "app" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `port`
 
-The port, such as 8080, or a range, such as `"10000-10100"`: one record, as semanage port -l lists it. A port inside a range the policy defines is a record of its own, and takes precedence.
+The port, such as 8080, or a range, such as `"10000-10100"`: one record, as semanage port -l lists it. A port inside a range the policy defines is a record of its own, and takes precedence. Set either port or ports.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `ports`
+
+One instance per port, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes port, `for_each`.
 
 </Attribute>
 

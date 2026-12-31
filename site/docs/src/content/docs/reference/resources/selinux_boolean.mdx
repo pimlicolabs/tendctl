@@ -39,11 +39,19 @@ selinux_boolean "httpd_connect" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-The boolean, as semanage boolean -l lists it, such as `"httpd_can_network_connect"`. An old name the policy renamed, such as `"allow_httpd_anon_write"`, is rejected with the new one.
+The boolean, as semanage boolean -l lists it, such as `"httpd_can_network_connect"`. An old name the policy renamed, such as `"allow_httpd_anon_write"`, is rejected with the new one. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`.
 
 </Attribute>
 

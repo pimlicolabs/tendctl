@@ -1,6 +1,5 @@
 brew_package "tools" {
-  for_each = toset(["jq", "node@24", "ripgrep"])
-  name     = each.key
+  names = ["jq", "node@24", "ripgrep"]
 }
 
 brew_tap "hashicorp" {

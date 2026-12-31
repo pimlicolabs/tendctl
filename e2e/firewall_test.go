@@ -255,6 +255,36 @@ firewall_port "telnet" {
 	})
 }
 
+// The source and protocol must apply to every port. Dropping one leaves
+// only the other rule, with the same restrictions.
+func TestFirewallPortList(t *testing.T) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+		fwInstall(h)
+		before := fwRules(h)
+		const source = "192.0.2.0/24"
+		rule := func(port string) string {
+			if h.family == "debian" {
+				return tuple("udp", port, source)
+			}
+			return rich(port, "udp", source)
+		}
+		const both = `
+firewall_port "internal" {
+  ports    = [18421, 18422]
+  protocol = "udp"
+  source   = "` + source + `"
+}`
+		h.apply(h.graph(both))
+		wantRules(h, before, []string{rule("18421"), rule("18422")})
+		if got := summary(h.apply(h.graph(strings.Replace(both, "18421, ", "", 1)))); got != `firewall_port.internal["18421"]:delete` {
+			t.Fatalf("plan: %s", got)
+		}
+		wantRules(h, before, []string{rule("18422")})
+		h.apply(h.graph(""))
+		wantRules(h, before, nil)
+	})
+}
+
 // TestFirewallPortLifecycle: ports saved with the firewall off, as on
 // containers, or through a running firewalld on a droplet.
 func TestFirewallPortLifecycle(t *testing.T) {

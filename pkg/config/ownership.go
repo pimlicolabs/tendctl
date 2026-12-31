@@ -93,8 +93,7 @@ func (l *loader) imports() []graph.Import {
 			l.fail(decodeLiteral(a, cty.String, &id)...)
 			if err := b.typ.CheckImport(resource.Import{ID: id}); err != nil {
 				l.fail(errDiag(err.Error(), a.Expr.Range().Ptr()))
-			}
-			if many := l.root.many(addr); many != "" {
+			} else if many := l.root.many(addr); many != "" {
 				l.fail(errDiag(fmt.Sprintf("%s has for_each, and an id names one thing: import each instance by its own address", many), a.Expr.Range().Ptr()))
 			}
 		}

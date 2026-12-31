@@ -204,9 +204,7 @@ func (l *loader) declareBlock(s *scope, f *source, def *hcl.Block) {
 			d.source = &src
 		}
 		b := &block{decl: d, typ: s.module.types[def.Type], label: name}
-		var diags hcl.Diagnostics
-		b.meta, b.body, diags = def.Body.PartialContent(metaSchema(b.typ))
-		l.fail(diags...)
+		l.fail(b.readBody(def.Body)...)
 		s.blocks[d.name] = b
 		s.declared = append(s.declared, b)
 	}

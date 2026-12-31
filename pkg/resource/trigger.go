@@ -29,6 +29,9 @@ func CheckTriggerActions(spec reflect.Type, actions []TriggerAction) error {
 	for _, f := range Fields(spec) {
 		taken = append(taken, f.Name)
 	}
+	if p := pluralOf(spec); p != nil {
+		taken = append(taken, p.Name)
+	}
 	var names []string
 	for _, a := range actions {
 		switch {

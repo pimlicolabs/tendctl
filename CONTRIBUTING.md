@@ -110,6 +110,10 @@ A complete list has `[]` for this (`groups = []`).
 - What a type passes on keeps the tool's term: `params` of a kernel module, `inject`.
 - `doc` tags are the reference: what it is, what the default does, then "Default X." or
   "Omit it to ...". A type's doc says what removing it does.
+- A built-in type can give one required string a plural form when several instances
+  commonly share the other settings. For example, `plural:"names,deb"` on `name` lets
+  the config use `names` and rules out `deb` with it. The loader makes one instance per
+  value, as with `for_each`. The spec and state still hold one `name`.
 - An attribute the config omits, so tend does not manage it, is not observed.
 - A default is what the rest of the block makes a reader expect. Where nothing else says
   what tend does with the thing, the attribute is required: `running` of a service without

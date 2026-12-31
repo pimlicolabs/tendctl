@@ -313,8 +313,7 @@ locale "b" { name = "de_CH.utf8" }`))
 		}
 		cfg := h.graph(`
 locale "l" {
-  for_each = toset(["` + strings.Join(names, `", "`) + `"])
-  name     = each.key
+  names = ["` + strings.Join(names, `", "`) + `"]
 }`)
 		p := h.apply(cfg)
 		if len(p.Changes) != len(names) {

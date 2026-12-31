@@ -22,8 +22,7 @@ Works on macOS.
 
 ```hcl
 brew_package "tools" {
-  for_each = toset(["jq", "node@24", "ripgrep"])
-  name     = each.key
+  names = ["jq", "node@24", "ripgrep"]
 }
 
 brew_tap "hashicorp" {
@@ -42,11 +41,19 @@ brew_package "terraform" {
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Formula name, as Homebrew writes it, such as `"ripgrep"` or `"node@24"`; for a formula from a tap with the tap in front, such as `"hashicorp/tap/terraform"`. Not an alias or an old name. The tap must be there: add it with a `brew_tap`.
+Formula name, as Homebrew writes it, such as `"ripgrep"` or `"node@24"`; for a formula from a tap with the tap in front, such as `"hashicorp/tap/terraform"`. Not an alias or an old name. The tap must be there: add it with a `brew_tap`. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`.
 
 </Attribute>
 

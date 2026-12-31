@@ -36,11 +36,19 @@ gem_package "rake" {
 
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Gem name, such as `"rake"`.
+Gem name, such as `"rake"`. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`, source.
 
 </Attribute>
 

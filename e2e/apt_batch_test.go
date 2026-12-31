@@ -11,12 +11,11 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// aptPackages is one resource "t" for all the names.
+// aptPackages declares one instance of "t" per package.
 func aptPackages(names ...string) string {
 	return `
 apt_package "t" {
-  for_each = toset(["` + strings.Join(names, `", "`) + `"])
-  name     = each.key
+  names = ["` + strings.Join(names, `", "`) + `"]
 }
 `
 }
@@ -96,6 +95,47 @@ apt_package "z" {
 	})
 }
 
+// Changing the spelling or order of a list keeps both ownership and addresses.
+// A scalar has another address but still names the same installed package.
+func TestAptPackageNames(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		h.sh(aptWait + "w apt-get install -y -q tend-test-mta-a")
+		h.apply(h.graph(`
+apt_package "t" {
+  for_each = toset(["tend-test", "tend-test-mta-a"])
+  name     = each.key
+}`))
+		for _, src := range []string{aptPackages("tend-test", "tend-test-mta-a"), aptPackages("tend-test-mta-a", "tend-test")} {
+			if p := h.plan(h.graph(src)); !p.Empty() || p.HasDrift() {
+				t.Fatalf("changed spelling or order: %+v", p)
+			}
+		}
+
+		const adopted = `apt_package.t["tend-test-mta-a"]`
+		one := aptPackages("tend-test")
+		h.undecided(h.graph(one), adopted)
+		if got := summary(h.apply(h.graph(one + removed(adopted, "forget")))); got != adopted+":forget" {
+			t.Fatalf("dropping an adopted package: %s", got)
+		}
+		if got := summary(h.apply(h.graph(`apt_package "t" { name = "tend-test" }`))); got != "apt_package.t:move" {
+			t.Fatalf("scalar: %s", got)
+		}
+		if got := summary(h.apply(h.graph(one))); got != `apt_package.t["tend-test"]:move` {
+			t.Fatalf("one name: %s", got)
+		}
+		if got := summary(h.apply(h.graph(`apt_package "t" { names = [] }`))); got != `apt_package.t["tend-test"]:delete` {
+			t.Fatalf("empty list: %s", got)
+		}
+		if dpkgInstalled(h, "tend-test") || !dpkgInstalled(h, "tend-test-mta-a") {
+			t.Fatal("only the forgotten package should remain")
+		}
+
+		planFails(t, h, `apt_package "t" { names = ["tend-test", "tend-test:`+dpkgArch(h)+`"] }`,
+			[]string{`both manage apt_package "tend-test"`})
+	})
+}
+
 // TestAptPackageBatchFails: of packages installed together, the one at fault
 // fails: no repository has it, or its script fails, or that of one it depends
 // on or recommends. The others are as if each was installed by itself, and the
@@ -103,7 +143,7 @@ apt_package "z" {
 func TestAptPackageBatchFails(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.debRepo()
-		// Each is between the two others in the order of for_each.
+		// The package that fails comes between two that can be installed.
 		const before, after = "tend-test", "tend-test-mta-a"
 		const nonesuch = "tend-test-a-nonesuch"
 		for _, name := range []string{nonesuch, "tend-test-badpre", "tend-test-badpost", "tend-test-app", "tend-test-fan"} {

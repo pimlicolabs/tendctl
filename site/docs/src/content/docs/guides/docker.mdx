@@ -13,8 +13,7 @@ On Ubuntu, Docker and Compose are packages of the distribution:
 
 ```hcl
 apt_package "docker" {
-  for_each = toset(["docker.io", "docker-compose-v2"])
-  name     = each.key
+  names = ["docker.io", "docker-compose-v2"]
 }
 
 systemd_service "docker" {

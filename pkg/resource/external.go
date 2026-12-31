@@ -108,6 +108,7 @@ func (t *Type) CoreOnly() []string {
 		{"a claimed path", t.ClaimsPath},
 		{"Portable", !slices.Equal(t.Systems, linuxAlone)},
 		{"Batcher", t.createBatch != nil},
+		{"Plural", t.Plural != nil},
 		{"Matcher", t.match != nil},
 		{"Deleter", t.deletes != nil},
 		{"Previewer", t.preview != nil},

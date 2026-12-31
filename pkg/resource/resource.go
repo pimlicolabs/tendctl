@@ -712,6 +712,8 @@ type Type struct {
 	Systems []string
 	// SpecType is the spec struct; its fields carry hcl and doc tags.
 	SpecType reflect.Type
+	// Plural is the list shorthand a config can use, or nil.
+	Plural *Plural
 	// ObservedType is the struct the type observes the live resource as;
 	// plans compare, and ignore_changes names, its attributes.
 	ObservedType reflect.Type
@@ -782,11 +784,10 @@ type Type struct {
 // file system that it manages, as a file's is. What S, O and D are is at
 // Impl.
 //
-// Define panics when S has an attribute with the name of a meta-argument, and
+// Define panics when S has an invalid plural tag or uses a meta-argument name, and
 // when the systems that the implementation names (Portable) are not all in
 // SystemNames.
 func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) *Type {
-	Fields(reflect.TypeFor[S]()) // panics on a spec that shadows a meta-argument
 	t := &Type{
 		Name:       name,
 		Doc:        doc,
@@ -796,6 +797,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 
 		ObservedType: reflect.TypeFor[O](),
 	}
+	t.Plural = pluralOf(t.SpecType)
 	if p, ok := impl.(Portable); ok {
 		t.Systems = p.Systems()
 		for _, goos := range t.Systems {
@@ -806,6 +808,11 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if r, ok := any(new(S)).(Retirer); ok {
 		t.retired = r.Retired()
+		if t.Plural != nil {
+			if _, retired := t.retired[t.Plural.Name]; retired {
+				panic(fmt.Sprintf("type %s: %s is retired", name, t.Plural.Name))
+			}
+		}
 	}
 	t.decode = func(raw json.RawMessage) (any, error) {
 		s := new(S)

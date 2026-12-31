@@ -8,7 +8,8 @@
 // Expressions may refer to var.<name>, local.<name>, host.<fact>,
 // <type>.<name>.<attribute>, module.<name>.<output> and, in a block with
 // for_each, each.key and each.value. An instance of a for_each block is
-// <type>.<name>["<key>"].
+// <type>.<name>["<key>"]. A plural attribute such as names = var.tools
+// stands for for_each = var.tools and name = each.key.
 //
 // The config of a host of a fleet file also sees what that file says of all of
 // them: fleet.hosts by name, fleet.groups.<group> the same for the hosts of a

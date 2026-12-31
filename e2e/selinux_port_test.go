@@ -196,17 +196,16 @@ func TestSELinuxPortLifecycle(t *testing.T) {
 	})
 }
 
-// TestSELinuxPortListAndProtocols: Ansible's list of ports is for_each;
-// every protocol semanage takes.
+// TestSELinuxPortListAndProtocols covers a port and a range in one list
+// and every protocol semanage takes.
 func TestSELinuxPortListAndProtocols(t *testing.T) {
 	onHosts(t, spHosts, func(t *testing.T, h *host) {
 		spHost(h)
 		spModule(h)
 		g := h.graph(`
 selinux_port "range" {
-  for_each = toset(["18500-18510", "18512"])
-  port     = each.key
-  type     = "tend_test_port_t"
+  ports = ["18500-18510", "18512"]
+  type  = "tend_test_port_t"
 }
 selinux_port "udp" {
   port     = 18520

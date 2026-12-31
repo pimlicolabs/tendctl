@@ -51,11 +51,19 @@ User whose global package it is: pnpm runs as this user, with `PNPM_HOME` set to
 
 </Attribute>
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `name`
 
-Package name on the registry, such as `"typescript"` or `"@biomejs/biome"`.
+Package name on the registry, such as `"typescript"` or `"@biomejs/biome"`. Set either name or names.
+
+</Attribute>
+
+<Attribute type="list of string">
+
+### `names`
+
+One instance per name, keyed by the value in the list. Each has its own line in the plan and its own record. Excludes name, `for_each`.
 
 </Attribute>
 

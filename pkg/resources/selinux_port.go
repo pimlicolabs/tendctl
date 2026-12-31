@@ -12,7 +12,7 @@ import (
 
 // SELinuxPortSpec is the SELinux type of a port or a range of ports.
 type SELinuxPortSpec struct {
-	Port     string `hcl:"port" json:"port" doc:"The port, such as 8080, or a range, such as \"10000-10100\": one record, as semanage port -l lists it. A port inside a range the policy defines is a record of its own, and takes precedence."`
+	Port     string `hcl:"port" json:"port" plural:"ports" doc:"The port, such as 8080, or a range, such as \"10000-10100\": one record, as semanage port -l lists it. A port inside a range the policy defines is a record of its own, and takes precedence."`
 	Protocol string `hcl:"protocol,optional" json:"protocol" doc:"\"tcp\" (default), \"udp\", \"sctp\" or \"dccp\"."`
 	Type     string `hcl:"type" json:"type" doc:"The port type, such as \"http_port_t\", as semanage port -l lists it."`
 }

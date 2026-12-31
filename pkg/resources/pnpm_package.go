@@ -22,7 +22,7 @@ import (
 // user.
 type PnpmPackageSpec struct {
 	User         string `hcl:"user" json:"user" doc:"User whose global package it is: pnpm runs as this user, with PNPM_HOME set to pnpm's default, ~/.local/share/pnpm or on a Mac ~/Library/pnpm. Their home directory must exist."`
-	Name         string `hcl:"name" json:"name" doc:"Package name on the registry, such as \"typescript\" or \"@biomejs/biome\"."`
+	Name         string `hcl:"name" json:"name" plural:"names" doc:"Package name on the registry, such as \"typescript\" or \"@biomejs/biome\"."`
 	Version      string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.4.5\". Omit it to accept any version, so upgrades are not drift."`
 	BuildScripts bool   `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a binary need: pnpm 10 and later skip them unless approved. Nothing is recorded in pnpm's config. Only used when tend installs the package."`
 }

@@ -80,7 +80,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 
 Define wraps an implementation into a Type. name is what configs call the type, and doc is its description, which the reference and tend schema show. claimsPath is [`Type.ClaimsPath`](/docs/reference/go/resource/#typeclaimspath): true for a type whose ID is a path in the file system that it manages, as a file's is. What S, O and D are is at Impl.
 
-Define panics when S has an attribute with the name of a meta-argument, and when the systems that the implementation names ([`Portable`](/docs/reference/go/resource/#portable)) are not all in [`SystemNames`](/docs/reference/go/resource/#systemnames).
+Define panics when S has an invalid plural tag or uses a meta-argument name, and when the systems that the implementation names ([`Portable`](/docs/reference/go/resource/#portable)) are not all in [`SystemNames`](/docs/reference/go/resource/#systemnames).
 
 ### `External`
 
@@ -235,7 +235,7 @@ type Attribute struct {
 }
 ```
 
-Attribute describes one spec attribute for agents and documentation.
+Attribute describes one config attribute for agents and documentation.
 
 ### `Batcher`
 
@@ -1103,6 +1103,17 @@ func (e PlainError) Error() string
 
 Error returns the text.
 
+### `Plural`
+
+```go wrap
+type Plural struct {
+	Singular, Name string
+	Excludes       []string
+}
+```
+
+Plural lets a config give a list in place of one required string. Each element is the key of an instance and the value of its singular attribute. A tag such as plural:`"names,deb"` on name gives the plural and any attributes that only make sense for a single item.
+
 ### `Portable`
 
 ```go wrap
@@ -1388,6 +1399,7 @@ type Type struct {
 	ClaimsPath   bool
 	Systems      []string
 	SpecType     reflect.Type
+	Plural       *Plural
 	ObservedType reflect.Type
 	Provider     string
 	// contains filtered or unexported fields
@@ -1417,6 +1429,14 @@ Systems are those the type works on, by Go's names ([`Portable`](/docs/reference
 #### `Type.SpecType`
 
 `SpecType` is the spec struct; its fields carry hcl and doc tags.
+
+</Attribute>
+
+<Attribute type="*Plural">
+
+#### `Type.Plural`
+
+Plural is the list shorthand a config can use, or nil.
 
 </Attribute>
 

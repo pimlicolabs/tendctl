@@ -45,13 +45,16 @@ list, both are the string.
 An instance's address has its key, as in `file.site["blog"]`. A module gets one
 copy per element, such as `module.site["blog"]`.
 
+Some resources have a [plural attribute](/docs/reference/config-language/#plural-attributes)
+for the common case where the key is the name or port to manage.
+
 ## Lists of resources
 
 `depends_on`, `triggered_by`, the arguments that some types have in its place, and
 `triggers` each take a list of resources, such as
 `[apt_package.caddy, file.site["blog"]]`. One alone needs no brackets:
-`depends_on = apt_package.caddy`. A resource with `for_each` stands for all its
-instances.
+`depends_on = apt_package.caddy`. A resource without a key stands for all its
+instances, including those made by a plural attribute.
 
 An entry can also be a module or something in it:
 

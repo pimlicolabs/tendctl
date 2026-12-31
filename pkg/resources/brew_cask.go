@@ -13,7 +13,7 @@ import (
 
 // BrewCaskSpec is a Homebrew cask, installed or kept absent.
 type BrewCaskSpec struct {
-	Name   string `hcl:"name" json:"name" doc:"Cask name, as Homebrew writes it, such as \"firefox\"; for a cask from a tap with the tap in front, such as \"user/repo/app\". Not an old name. The tap must be there: add it with a brew_tap."`
+	Name   string `hcl:"name" json:"name" plural:"names" doc:"Cask name, as Homebrew writes it, such as \"firefox\"; for a cask from a tap with the tap in front, such as \"user/repo/app\". Not an old name. The tap must be there: add it with a brew_tap."`
 	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the cask is not installed: uninstall it, and again if it comes back. An app that Homebrew did not install stays. Casks that need it go with it when the config keeps them absent too, or homebrew purges them; while any other needs it, it fails, removing nothing. Removing the resource leaves it uninstalled."`
 }
 

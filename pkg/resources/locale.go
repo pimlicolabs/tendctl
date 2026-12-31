@@ -44,7 +44,7 @@ var errLocalesMissing = errors.New("locales is not installed: install it first, 
 
 // LocaleSpec is a compiled locale.
 type LocaleSpec struct {
-	Name string `hcl:"name" json:"name" doc:"Locale name as glibc's list of supported locales writes it: language[_TERRITORY][.codeset][@modifier], such as \"de_DE.UTF-8\", \"eo\" or \"sr_RS@latin\". Without a codeset a name has its traditional one: \"de_DE\" is ISO-8859-1."`
+	Name string `hcl:"name" json:"name" plural:"names" doc:"Locale name as glibc's list of supported locales writes it: language[_TERRITORY][.codeset][@modifier], such as \"de_DE.UTF-8\", \"eo\" or \"sr_RS@latin\". Without a codeset a name has its traditional one: \"de_DE\" is ISO-8859-1."`
 }
 
 func (s *LocaleSpec) Normalize() error {

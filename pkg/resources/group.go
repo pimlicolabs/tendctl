@@ -13,7 +13,7 @@ import (
 
 // GroupSpec is a group.
 type GroupSpec struct {
-	Name   string `hcl:"name" json:"name" doc:"Group name."`
+	Name   string `hcl:"name" json:"name" plural:"names,gid" doc:"Group name."`
 	GID    *int   `hcl:"gid,optional" json:"gid,omitempty" doc:"Group ID. Omit it to let the system pick a free one for a new group, and to leave an existing group's alone. Changing it renumbers the group and the users whose primary group it is, but not files: they keep the old number."`
 	System bool   `hcl:"system,optional" json:"system,omitempty" doc:"Create a system group, numbered from the system range. Only used when tend creates the group and gid is unset."`
 }
