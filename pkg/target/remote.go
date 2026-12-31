@@ -37,7 +37,7 @@ type AgentBinary func(goos, goarch string) (string, error)
 //
 // The running executable must then be an agent itself, as tend is: Remote
 // starts it on the host as "<binary> agent facts" and as "<binary> agent
-// <command> --input <file> --state <name>", which package agent answers. Nothing checks
+// <command> --state <name>", which package agent answers. Nothing checks
 // that it is one.
 func SelfBinary(binaries map[string]string) AgentBinary {
 	return func(goos, goarch string) (string, error) {
@@ -133,16 +133,11 @@ func (r *Remote) upload(ctx context.Context, path string, bin []byte) error {
 	if _, err := r.output(ctx, "test -x "+path, nil); err == nil {
 		return nil
 	}
-	return r.write(ctx, path, "700", bin)
-}
-
-// write makes the file at path, in remoteDir, with content and mode. cat ends
-// well when its input is cut short, by a cancel or a broken connection: only a
-// whole file gets its name, and nothing stays of another.
-func (r *Remote) write(ctx context.Context, path, mode string, content []byte) error {
+	// cat ends well when its input is cut short by a cancel or a broken
+	// connection. Only a whole binary may get its name.
 	tmp := path + "." + nonce()
-	_, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod %s %s && mv %s %s || { rm -f %s; exit 1; }",
-		remoteDir, tmp, tmp, len(content), mode, tmp, tmp, path, tmp), bytes.NewReader(content))
+	_, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod 700 %s && mv %s %s || { rm -f %s; exit 1; }",
+		remoteDir, tmp, tmp, len(bin), tmp, tmp, path, tmp), bytes.NewReader(bin))
 	return err
 }
 
@@ -213,7 +208,7 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 	}
 	// Facts are gathered as the login user, not root: host.user is the
 	// person's account.
-	m, err := r.agent(ctx, r.bin+" agent facts", "", func(m *agent.Message) bool { return m.Facts != nil }, nil, nil)
+	m, err := r.agent(ctx, r.bin+" agent facts", "", nil, func(m *agent.Message) bool { return m.Facts != nil }, nil, nil)
 	if err != nil {
 		return facts.Facts{}, err
 	}
@@ -283,8 +278,11 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 			return nil, fmt.Errorf("upload provider %s to %s: %w", b.Name, r.Transport, err)
 		}
 	}
-	raw, err := json.Marshal(in)
-	if err != nil {
+	// A separate upload could finish on the host after a cancelled
+	// docker exec returned and cleanup had already run. Keep the input,
+	// which can hold secrets, on the agent's pipe instead.
+	var data bytes.Buffer
+	if err := in.Write(&data); err != nil {
 		return nil, err
 	}
 	password := ""
@@ -299,25 +297,9 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 		}
 		r.sudo = true
 	}
-	// The input can hold secrets: it goes into a file only the login user
-	// can read, and the agent deletes it once read. When there is no agent to
-	// do that, tend does, also after ctx has ended.
-	input := remoteDir + "/input-" + nonce() + ".json"
-	remove := func(err error) error {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if _, left := r.output(ctx, "rm -f "+input, nil); left != nil {
-			return fmt.Errorf("%w\nThe input of the run may still be on the host, in %s: it can hold secrets", err, input)
-		}
-		return err
-	}
-	if err := r.write(ctx, input, "600", raw); err != nil {
-		return nil, remove(fmt.Errorf("upload input to %s: %w", r.Transport, err))
-	}
-	// An older agent would silently ignore a new JSON field and use the
-	// default state. It refuses a flag it does not know. ValidateName above
-	// restricts the name to a single shell word.
-	cmd := fmt.Sprintf("%s agent %s --input %s --state %s", r.bin, command, input, name)
+	// An old agent requires --input and will refuse this command.
+	// ValidateName above restricts the name to a single shell word.
+	cmd := fmt.Sprintf("%s agent %s --state %s", r.bin, command, name)
 	switch {
 	case r.root:
 	case password != "":
@@ -353,12 +335,12 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 		}
 		return agent.Reply{Address: address, Values: values}
 	}
-	m, err := r.agent(ctx, cmd, password, answers, onEvent, reply)
+	m, err := r.agent(ctx, cmd, password, data.Bytes(), answers, onEvent, reply)
 	if err != nil {
 		if command == "apply" && errors.Is(err, ErrUnreachable) {
 			err = fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
 		}
-		return nil, remove(err)
+		return nil, err
 	}
 	return m, nil
 }
@@ -384,7 +366,7 @@ var stopTimeout = 30 * time.Second
 // When ctx ends, the agent is told to stop by the end of its input, and its
 // answer says how far it came. The answer also counts when it is that the
 // command was done.
-func (r *Remote) agent(ctx context.Context, command, password string, answers func(*agent.Message) bool, onEvent func(engine.Event), reply func(string) agent.Reply) (*agent.Message, error) {
+func (r *Remote) agent(ctx context.Context, command, password string, data []byte, answers func(*agent.Message) bool, onEvent func(engine.Event), reply func(string) agent.Reply) (*agent.Message, error) {
 	// Pipes of the operating system, which the client gets as they are: with
 	// a reader or a writer in between, the client would be waited for until
 	// that ends too, and the end of tend itself would not close them.
@@ -428,6 +410,13 @@ func (r *Remote) agent(ctx context.Context, command, password string, answers fu
 		var m agent.Message
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
 			continue // not protocol output
+		}
+		if m.Ready && data != nil && ctx.Err() == nil {
+			if _, err := input.Write(data); err != nil {
+				input.Close()
+			}
+			data = nil
+			continue
 		}
 		if m.Request != "" && reply != nil && ctx.Err() == nil {
 			if err := reply(m.Request).Write(input); err != nil {

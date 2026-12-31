@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,9 +24,7 @@ import (
 // route is one way to reach a host: tend's flags for it, and the transport
 // they stand for.
 type route struct {
-	flags []string
-	// cache is tend's directory in the login user's home.
-	cache     string
+	flags     []string
 	env       []string
 	password  string
 	transport func() target.Transport
@@ -45,7 +44,7 @@ func sshRoute(dest, password string, opts []string) route {
 	for _, o := range opts {
 		flags = append(flags, "--ssh-option="+o)
 	}
-	return route{flags, "/home/*/.cache/tend", []string{"TEND_SUDO_PASSWORD=" + password}, password,
+	return route{flags, []string{"TEND_SUDO_PASSWORD=" + password}, password,
 		func() target.Transport { return &target.SSH{Destination: dest, Options: opts} }}
 }
 
@@ -53,7 +52,6 @@ func sshRoute(dest, password string, opts []string) route {
 func (h *host) route() route {
 	if h.mac {
 		r := sshRoute(os.Getenv("TEND_E2E_MAC"), "", nil)
-		r.cache = "/Users/*/.cache/tend"
 		for platform, file := range agentBinaries {
 			r.flags = append(r.flags, "--agent-binary", platform+"="+file)
 		}
@@ -63,7 +61,7 @@ func (h *host) route() route {
 		return sshRoute(os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD"), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")))
 	}
 	container := h.container()
-	return route{[]string{"--container", container}, "/root/.cache/tend", nil, "", func() target.Transport { return &target.Docker{Container: container} }}
+	return route{[]string{"--container", container}, nil, "", func() target.Transport { return &target.Docker{Container: container} }}
 }
 
 // routes are the ways to reach h: over SSH, as a user whose sudo asks for a
@@ -334,7 +332,41 @@ exec "guard" {
 	}
 }
 
+// Use a cache of this subtest alone. The test can check every file in
+// it and force a fresh upload without clearing anyone else's cache.
+const cancelCache = cancelDir + "/.cache/tend"
+
+type privateHome struct{ target.Transport }
+
+func (tr privateHome) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return tr.Transport.Run(ctx, "export HOME="+cancelDir+"; "+command, stdin, stdout, stderr)
+}
+
+func (r route) privateCache(t *testing.T, h *host) route {
+	tr := r.transport()
+	defer tr.Close()
+	var out bytes.Buffer
+	if err := tr.Run(t.Context(), "id -u", nil, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	uid, err := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.sh("chown " + strconv.Itoa(uid) + " " + cancelDir)
+	open := r.transport
+	r.transport = func() target.Transport { return privateHome{open()} }
+	return r
+}
+
 func cancelConnect(t *testing.T, h *host, r route) {
+	r = r.privateCache(t, h)
+	onlyAgent := func(when string) {
+		t.Helper()
+		if got := strings.Fields(h.sh("ls -A " + cancelCache)); len(got) != 1 || !strings.HasPrefix(got[0], "tend-") {
+			t.Errorf("after %s, expected only the agent in the cache: %q", when, got)
+		}
+	}
 	g := h.graph("")
 	for _, after := range []time.Duration{0, 20 * time.Millisecond, 100 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond} {
 		remote := r.remote()
@@ -352,54 +384,66 @@ func cancelConnect(t *testing.T, h *host, r route) {
 			t.Errorf("after %s, the next plan: %v", after, err)
 		}
 		remote.Close()
+		onlyAgent(after.String())
 	}
-	if got := strings.TrimSpace(h.sh("ls " + r.cache + " | grep input || true")); got != "" {
-		t.Errorf("input left on the host: %s", got)
+
+	// Hit the input itself even when none of the deadlines landed there.
+	// Let sudo read the password and the agent read just a few bytes.
+	remote := r.remote()
+	defer remote.Close()
+	transport := remote.Transport
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	remote.Transport = interrupted{transport, " agent plan ", int64(len(r.password) + 8), cancel}
+	if _, err := remote.Plan(ctx, g); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("interrupted input: %v", err)
 	}
+	onlyAgent("interrupted input")
+	remote.Transport = transport
+	if _, err := remote.Plan(t.Context(), g); err != nil {
+		t.Fatalf("plan after interrupted input: %v", err)
+	}
+	onlyAgent("the next plan")
 }
 
-// interrupted is a transport that cancels a run halfway through the upload
-// of the agent.
+// interrupted cancels the run after a prefix of one command's input.
 type interrupted struct {
 	target.Transport
-	cancel context.CancelFunc
+	command string
+	after   int64
+	cancel  context.CancelFunc
 }
 
 func (i interrupted) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if strings.Contains(command, "chmod 700") {
-		stdin = io.MultiReader(io.LimitReader(stdin, 1<<20), &cancelReader{i.cancel, stdin})
+	if strings.Contains(command, i.command) {
+		stdin = io.MultiReader(io.LimitReader(stdin, i.after), cancelReader{i.cancel})
 	}
 	return i.Transport.Run(ctx, command, stdin, stdout, stderr)
 }
 
-type cancelReader struct {
-	cancel context.CancelFunc
-	io.Reader
-}
+type cancelReader struct{ cancel context.CancelFunc }
 
-func (r *cancelReader) Read(b []byte) (int, error) {
+func (r cancelReader) Read([]byte) (int, error) {
 	r.cancel()
-	time.Sleep(200 * time.Millisecond)
-	return r.Reader.Read(b)
+	return 0, io.EOF
 }
 
 func cancelUpload(t *testing.T, h *host, r route) {
-	h.sh("rm -rf " + r.cache)
-	remote := r.remote()
+	remote := r.privateCache(t, h).remote()
 	defer remote.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	transport := remote.Transport
-	remote.Transport = interrupted{transport, cancel}
+	remote.Transport = interrupted{transport, "chmod 700", 1 << 20, cancel}
 	if _, err := remote.Facts(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
 	time.Sleep(time.Second)
-	if got := strings.TrimSpace(h.sh("ls -A " + r.cache)); got != "" {
+	if got := strings.TrimSpace(h.sh("ls -A " + cancelCache)); got != "" {
 		t.Fatalf("left on the host: %s", got)
 	}
 	remote.Transport = transport
-	if _, err := remote.Facts(context.Background()); err != nil {
+	if _, err := remote.Facts(t.Context()); err != nil {
 		t.Fatalf("the next run: %v", err)
 	}
 }

@@ -36,7 +36,7 @@ func SelfBinary(binaries map[string]string) AgentBinary
 
 `SelfBinary` returns an [`AgentBinary`](/docs/reference/go/target/#agentbinary) that gives the file that binaries has for a host, by `"<goos>/<goarch>"`, such as `"linux/arm64"`, and the running executable for a host of this machine's system and architecture that binaries does not have.
 
-The running executable must then be an agent itself, as tend is: Remote starts it on the host as `"<binary> agent facts"` and as `"<binary> agent <command> --input <file> --state <name>"`, which package agent answers. Nothing checks that it is one.
+The running executable must then be an agent itself, as tend is: Remote starts it on the host as `"<binary> agent facts"` and as `"<binary> agent <command> --state <name>"`, which package agent answers. Nothing checks that it is one.
 
 ## Types
 
