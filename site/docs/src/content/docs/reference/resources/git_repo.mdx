@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes.
 
-A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. For a repository to push to, use `git_bare_repo`.
+A plan that would drop commits made in the checkout fails: push them, or put them on another branch, first. Where people commit in the checkout on purpose, list commit in `ignore_changes`: tend then leaves it where it is, also when the branch gets new commits, until the config changes branch, tag or commit. For a repository to push to, use `git_bare_repo`.
 
 Removing it deletes the checkout, local changes and commits included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.
 
@@ -38,6 +38,17 @@ git_repo "app" {
   path = "/srv/app"
   tag  = "v1.2.0" # or commit = "<full ID>"
   user = user.app.name
+}
+
+# One that people commit in: tend clones it, and then leaves it where it is.
+git_repo "notes" {
+  url  = "https://github.com/example/notes.git"
+  path = "${host.home}/notes"
+  user = host.user
+
+  lifecycle {
+    ignore_changes = ["commit"]
+  }
 }
 ```
 
